@@ -1,0 +1,7 @@
+# Drive the arm to a joint pose (default ARM_Q0) via the NON-torque position lane
+# (servoJ / MoveIt JTC). Routed only when no torque mode is active (single RTDE owner).
+float64[6] q_target      # target joint pose; all-zeros request => node uses its configured ARM_Q0
+bool motion_opt_in false
+---
+bool accepted
+string reason

@@ -1,0 +1,7 @@
+# Arm (or disarm) live motion. Mirrors the repo's motion_opt_in guardrail: the RT
+# node is receive-only / dry-run by default and only commands the arm when armed.
+bool opt_in
+string operator_ack ""   # required non-empty acknowledgement string to arm
+---
+bool armed
+string message

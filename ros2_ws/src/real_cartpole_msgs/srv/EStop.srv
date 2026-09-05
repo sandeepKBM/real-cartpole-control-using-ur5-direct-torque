@@ -1,0 +1,10 @@
+# Request an emergency stop, or (with clear=true) request clearing a latched stop.
+# The RT node honors a trip IMMEDIATELY (routed through the in-process one-way
+# EStopLatch); clearing is only accepted when the control loop is stopped, mirroring
+# that the latch itself is one-way within a run.
+bool clear false          # false = trip now; true = attempt to clear a latched stop
+string operator_ack ""    # required non-empty string to clear (operator acknowledgement)
+---
+bool success
+bool estop_latched        # latch state after the call
+string message

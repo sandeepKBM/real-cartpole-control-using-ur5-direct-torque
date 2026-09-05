@@ -1,0 +1,25 @@
+# Swing the pendulum up and hold it inverted. The mission orchestrator hosts this
+# action; the RT node runs the actual cascade in-loop. Feedback/result are telemetry
+# -- the sub-ms source switch and every guard stay in the RT loop.
+string start_pose_id ""        # named start pose (empty => configured ARM_Q0)
+float64 duration_s 20.0        # max pump+catch time budget
+float64 hold_s 10.0            # required inverted-hold duration to count as held
+float64 s_switch 1.089         # |s| capture-band gate for the pump->catch switch
+float64 phi_switch_max_rad 0.1792   # |phi_up| gate for the switch
+float64 thetadot_switch_max_radps 2.6645  # |thetadot| gate (patient gate; large => off)
+string gains_id "safe"         # which frozen gains/pump-schedule artifact to load
+bool motion_opt_in false
+---
+bool held
+bool switched
+bool guard_fired
+string guard_reason
+float64 final_abs_phi_rad
+string summary_json            # full run summary for logging
+---
+string phase                   # "pump" | "catch" | "hold"
+float64 phi_up
+float64 thetadot
+float64 v_des
+bool switched
+float64 elapsed_s

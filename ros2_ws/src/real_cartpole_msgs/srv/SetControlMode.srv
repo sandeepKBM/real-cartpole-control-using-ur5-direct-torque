@@ -1,0 +1,8 @@
+# Change the RT node's control mode. Honored ONLY at loop boundaries (between runs),
+# never mid-cascade (would strand the v_des accumulator / swap RTDE mode under an
+# active directTorque). The node stops -> reconfigures -> starts.
+string mode              # "idle" | "torque_hold" | "x_transport" | "flip_hold" | "position_servo"
+bool motion_opt_in false # torque/motion stays disabled (dry-run) unless explicitly true
+---
+bool accepted
+string reason            # why rejected (e.g. loop busy, unknown mode, opt-in required)
