@@ -1,0 +1,13 @@
+# P0 receive-only bring-up. Operational knobs ONLY -- controller gains and safety
+# thresholds live in the controller YAML (config_path), never here (single source of
+# truth). Leave rtde_ip empty to run the offline stub source (no robot, no motion).
+rt_control_node:
+  ros__parameters:
+    rtde_ip: ""            # set to the robot IP for a real receive-only session
+    control_rate_hz: 500.0
+    mode: "idle"
+    motion_opt_in: false   # receive-only; nothing commands the arm
+    dry_run: true
+    telemetry_hz: 100.0
+    repo_root: ""          # optional; else REAL_CARTPOLE_REPO env / PYTHONPATH
+    config_path: ""        # controller/safety YAML, used from P1 onward

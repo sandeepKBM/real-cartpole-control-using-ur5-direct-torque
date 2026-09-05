@@ -1,0 +1,34 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>real_cartpole_rt</name>
+  <version>0.1.0</version>
+  <description>
+    Real-time UR5e control node. ONE in-process node owns the RTDE link, the
+    controller_core cascade, the hardware safety monitors, and the E-stop, running
+    the 500 Hz torque / 125 Hz position loop on a dedicated thread. ROS (rclpy) spins
+    on a separate daemon thread for telemetry out and commands in -- never inside the
+    2 ms control cycle. controller_core/ and hardware/ are imported as plain Python
+    libraries (PYTHONPATH / pip install -e the repo), not rewritten into ROS.
+  </description>
+
+  <maintainer email="ss5772@example.com">ss5772</maintainer>
+  <license>MIT</license>
+
+  <buildtool_depend>ament_python</buildtool_depend>
+
+  <depend>rclpy</depend>
+  <depend>std_msgs</depend>
+  <depend>sensor_msgs</depend>
+  <depend>geometry_msgs</depend>
+  <depend>builtin_interfaces</depend>
+  <depend>real_cartpole_msgs</depend>
+
+  <test_depend>ament_copyright</test_depend>
+  <test_depend>ament_flake8</test_depend>
+  <test_depend>ament_pep257</test_depend>
+  <test_depend>python3-pytest</test_depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>
