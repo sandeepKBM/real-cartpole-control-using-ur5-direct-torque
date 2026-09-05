@@ -2,6 +2,22 @@
 <robot xmlns:xacro="http://www.ros.org/wiki/xacro" name="real_cartpole">
   <xacro:property name="pi" value="3.1415926535897931"/>
 
+  <!-- ================================================================= -->
+  <!-- Pendulum parameters (added for flip-hold telemetry visualization). -->
+  <!-- rod_length matches the realrod MuJoCo asset                        -->
+  <!-- (assets/ur5e_pendulum/pendulum_attachment_realrod.xml): the real   -->
+  <!-- 0.12 m rod on a LOCAL-X hinge. See AGENTS.md Goal 1.               -->
+  <!-- Override at expand time, e.g. `xacro ... rod_length:=0.30`.        -->
+  <xacro:arg name="rod_length" default="0.12"/>
+  <xacro:property name="rod_length" value="$(arg rod_length)"/>
+  <!-- Standoff of the hinge axis off the flange face, along the tool     -->
+  <!-- (local +Z) axis: tool-changer stack (0.0445 m) in the MuJoCo asset -->
+  <!-- + the housing length (0.12 m along local X) to reach the rod pivot.-->
+  <xacro:property name="hinge_standoff_z" value="0.0445"/>
+  <xacro:property name="hinge_standoff_x" value="0.12"/>
+  <xacro:property name="rod_radius" value="0.004"/>
+  <xacro:property name="housing_radius" value="0.020"/>
+
   <material name="black">
     <color rgba="0.1 0.1 0.1 1.0"/>
   </material>
@@ -13,6 +29,12 @@
   </material>
   <material name="orange">
     <color rgba="1.0 0.45 0.0 1.0"/>
+  </material>
+  <material name="pole_red">
+    <color rgba="0.85 0.15 0.15 1.0"/>
+  </material>
+  <material name="pole_tip_green">
+    <color rgba="0.15 0.80 0.25 1.0"/>
   </material>
 
   <link name="world"/>
@@ -244,6 +266,115 @@
     <child link="attachment_site_link"/>
     <origin xyz="0 0.1 0" rpy="-${pi / 2.0} 0 0"/>
   </joint>
+
+  <!-- ================================================================= -->
+  <!-- PENDULUM (cartpole "pole")                                         -->
+  <!-- Mirrors assets/ur5e_pendulum/pendulum_attachment_realrod.xml:      -->
+  <!--   * mounted at the tool flange (attachment_site_link == tool0)     -->
+  <!--   * hinge about the tool's LOCAL X axis (local-X hinge asset)      -->
+  <!--   * 0.12 m rod extending along the tool's LOCAL +Z, perpendicular  -->
+  <!--     to the hinge (a rod collinear with its hinge is not a pendulum)-->
+  <!-- Kinematics: the sensor/shaft housing is FIXED to the flange; only  -->
+  <!-- the rod swings on the bearing (joint `pendulum_hinge`). The RT node -->
+  <!-- publishes `pendulum_hinge` in /joint_states to animate the pole.   -->
+  <!-- ================================================================= -->
+
+  <!-- Fixed shaft/sensor housing: static standoff carrying the hinge     -->
+  <!-- clear of the wrist. Cylinder runs along the tool's local X, so it  -->
+  <!-- is coaxial with the hinge and visually static under rotation.      -->
+  <link name="pendulum_housing_link">
+    <visual>
+      <origin xyz="${hinge_standoff_x / 2.0} 0 0" rpy="0 ${pi / 2.0} 0"/>
+      <geometry>
+        <cylinder radius="${housing_radius}" length="${hinge_standoff_x}"/>
+      </geometry>
+      <material name="black"/>
+    </visual>
+    <collision>
+      <origin xyz="${hinge_standoff_x / 2.0} 0 0" rpy="0 ${pi / 2.0} 0"/>
+      <geometry>
+        <cylinder radius="${housing_radius}" length="${hinge_standoff_x}"/>
+      </geometry>
+    </collision>
+    <inertial>
+      <origin xyz="${hinge_standoff_x / 2.0} 0 0" rpy="0 0 0"/>
+      <mass value="0.15"/>
+      <inertia ixx="1e-4" ixy="0.0" ixz="0.0" iyy="1e-4" iyz="0.0" izz="1e-4"/>
+    </inertial>
+  </link>
+
+  <joint name="pendulum_mount_joint" type="fixed">
+    <parent link="attachment_site_link"/>
+    <child link="pendulum_housing_link"/>
+    <!-- Up the tool axis (local +Z) by the tool-changer stack height. -->
+    <origin xyz="0 0 ${hinge_standoff_z}" rpy="0 0 0"/>
+  </joint>
+
+  <!-- The rod. Revolute `pendulum_hinge` spins it about the tool LOCAL X. -->
+  <!-- Rod cylinder lies along local +Z, centered at rod_length/2, so it   -->
+  <!-- sweeps the local Y-Z plane. 0 rad = rod pointing along local +Z.    -->
+  <link name="pendulum_rod_link">
+    <visual>
+      <origin xyz="0 0 ${rod_length / 2.0}" rpy="0 0 0"/>
+      <geometry>
+        <cylinder radius="${rod_radius}" length="${rod_length}"/>
+      </geometry>
+      <material name="pole_red"/>
+    </visual>
+    <collision>
+      <origin xyz="0 0 ${rod_length / 2.0}" rpy="0 0 0"/>
+      <geometry>
+        <cylinder radius="${rod_radius}" length="${rod_length}"/>
+      </geometry>
+    </collision>
+    <inertial>
+      <!-- ~0.05 kg steel rod; thin-rod transverse inertia m*L^2/12 about   -->
+      <!-- the rod center, tiny about its own long (Z) axis.                -->
+      <origin xyz="0 0 ${rod_length / 2.0}" rpy="0 0 0"/>
+      <mass value="0.05"/>
+      <inertia ixx="${0.05 * rod_length * rod_length / 12.0}" ixy="0.0" ixz="0.0"
+               iyy="${0.05 * rod_length * rod_length / 12.0}" iyz="0.0" izz="1e-6"/>
+    </inertial>
+  </link>
+
+  <joint name="pendulum_hinge" type="continuous">
+    <parent link="pendulum_housing_link"/>
+    <child link="pendulum_rod_link"/>
+    <!-- Pivot at the outboard end of the housing, on the local-X axis. -->
+    <origin xyz="${hinge_standoff_x} 0 0" rpy="0 0 0"/>
+    <!-- LOCAL-X hinge (matches the realrod asset). -->
+    <axis xyz="1 0 0"/>
+    <!-- continuous: the pole flips through vertical, so no ±pi clamp; -->
+    <!-- effort/velocity are advisory for a passive, externally-driven joint. -->
+    <limit effort="10.0" velocity="30.0"/>
+    <dynamics damping="0.0001" friction="0.001"/>
+  </joint>
+
+  <!-- Frame at the rod tip (pendulum_tip) so TF carries the pole end. -->
+  <link name="pendulum_tip">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <sphere radius="0.006"/>
+      </geometry>
+      <material name="pole_tip_green"/>
+    </visual>
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <mass value="0.001"/>
+      <inertia ixx="1e-7" ixy="0.0" ixz="0.0" iyy="1e-7" iyz="0.0" izz="1e-7"/>
+    </inertial>
+  </link>
+
+  <joint name="pendulum_tip_joint" type="fixed">
+    <parent link="pendulum_rod_link"/>
+    <child link="pendulum_tip"/>
+    <origin xyz="0 0 ${rod_length}" rpy="0 0 0"/>
+  </joint>
+
+  <!-- NOTE: pendulum_hinge is intentionally NOT declared in <ros2_control>: -->
+  <!-- it is a passive, externally-published state joint (the RT node emits  -->
+  <!-- its angle on /joint_states), not a commanded actuator. -->
 
   <ros2_control name="UR5eMockSystem" type="system">
     <hardware>
