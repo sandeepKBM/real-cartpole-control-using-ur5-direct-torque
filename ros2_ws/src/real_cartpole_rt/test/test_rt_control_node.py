@@ -56,13 +56,13 @@ def test_no_op_cycle_is_well_under_budget(rt_node):
 
 def test_estop_request_latches_one_way(rt_node):
     _spin_briefly(rt_node, 0.1)
-    assert rt_node._estop_latched is False
+    assert rt_node._estop.tripped is False
     rt_node.request_estop()
     _spin_briefly(rt_node, 0.1)
-    assert rt_node._estop_latched is True
-    # one-way: no API clears it on a running loop
+    assert rt_node._estop.tripped is True
+    # one-way: the authoritative EStopLatch has no clear path on a running loop
     _spin_briefly(rt_node, 0.05)
-    assert rt_node._estop_latched is True
+    assert rt_node._estop.tripped is True
 
 
 def test_shutdown_joins_threads(rt_node):

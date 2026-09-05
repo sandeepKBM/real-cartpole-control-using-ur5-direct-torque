@@ -24,8 +24,31 @@ import numpy as np
 import rclpy
 from rclpy.node import Node
 
+from real_cartpole_msgs.srv import ArmMotionOptIn, EStop, Home, SetControlMode
 from real_cartpole_rt.state_source import make_state_source
 from real_cartpole_rt.telemetry_sidecar import TelemetrySidecar
+
+_VALID_MODES = ("idle", "torque_hold", "x_transport", "flip_hold", "position_servo")
+
+
+class _FallbackLatch:
+    """Used only if hardware.safety.EStopLatch cannot be imported (repo not on path)."""
+
+    def __init__(self) -> None:
+        self._tripped = False
+        self._reason = ""
+
+    @property
+    def tripped(self) -> bool:
+        return self._tripped
+
+    @property
+    def reason(self) -> str:
+        return self._reason
+
+    def trip(self, reason: str) -> None:
+        self._tripped = True
+        self._reason = str(reason)
 
 
 class RtControlNode(Node):
@@ -80,7 +103,17 @@ class RtControlNode(Node):
         self.cycles_completed = 0
         self.max_cycle_ms = 0.0
         self.telemetry_published = 0
-        self._estop_latched = False
+        # authoritative one-way in-process E-stop latch (the real hardware latch).
+        try:
+            from hardware.safety import EStopLatch
+            self._estop = EStopLatch()
+        except Exception:
+            self._estop = _FallbackLatch()
+
+        # service servers (P4): the operator interface. They update the command snapshot
+        # or trip the latch; they NEVER gate the per-cycle decision (the loop reads the
+        # latch/snapshot at cycle top). Names match the mission orchestrator's clients.
+        self._init_services()
 
         self._stop = threading.Event()
         self._loop_thread = threading.Thread(target=self._control_loop, name="rt_control_loop", daemon=True)
@@ -92,14 +125,74 @@ class RtControlNode(Node):
             f"motion_opt_in={self._motion_opt_in} dry_run={self._dry_run} (RECEIVE-ONLY)"
         )
 
-    # -- command snapshot API (services in P4 call request_*/set_command) --
-    def request_estop(self) -> None:
-        with self._cmd_lock:
-            self._cmd["estop_request"] = True
+    # -- command snapshot API + service servers (P4) --
+    def request_estop(self, reason: str = "api_request") -> None:
+        """Trip the authoritative in-process latch. One-way; the loop reads it each cycle."""
+        self._estop.trip(reason)
 
     def _snapshot_command(self) -> dict:
         with self._cmd_lock:
             return dict(self._cmd)
+
+    def _init_services(self) -> None:
+        self.create_service(EStop, "/cartpole/estop", self._srv_estop)
+        self.create_service(SetControlMode, "/cartpole/set_control_mode", self._srv_set_mode)
+        self.create_service(ArmMotionOptIn, "/cartpole/arm_motion_opt_in", self._srv_arm)
+        self.create_service(Home, "/cartpole/home", self._srv_home)
+
+    def _srv_estop(self, req, resp):
+        # trip is honored immediately; clearing is refused on a live loop (one-way latch).
+        if not req.clear:
+            self._estop.trip("ros_estop_request")
+            resp.success = True
+            resp.message = "e-stop tripped (one-way latch)"
+        else:
+            resp.success = False
+            resp.message = ("clear refused: EStopLatch is one-way; restart the node "
+                            "(new process) to run again")
+        resp.estop_latched = bool(self._estop.tripped)
+        return resp
+
+    def _srv_set_mode(self, req, resp):
+        mode = str(req.mode)
+        if mode not in _VALID_MODES:
+            resp.accepted = False
+            resp.reason = f"unknown mode {mode!r}; valid: {_VALID_MODES}"
+            return resp
+        if self._estop.tripped:
+            resp.accepted = False
+            resp.reason = "e-stop latched; mode change refused"
+            return resp
+        # honored at the next loop cycle boundary via the snapshot (never mid-cascade)
+        with self._cmd_lock:
+            self._cmd["mode"] = mode
+            self._cmd["motion_opt_in"] = bool(req.motion_opt_in)
+        resp.accepted = True
+        resp.reason = f"mode set to {mode} (motion_opt_in={bool(req.motion_opt_in)})"
+        return resp
+
+    def _srv_arm(self, req, resp):
+        if req.opt_in and not str(req.operator_ack).strip():
+            resp.armed = False
+            resp.message = "arming requires a non-empty operator_ack"
+            return resp
+        if req.opt_in and self._estop.tripped:
+            resp.armed = False
+            resp.message = "e-stop latched; cannot arm"
+            return resp
+        with self._cmd_lock:
+            self._cmd["motion_opt_in"] = bool(req.opt_in)
+        resp.armed = bool(req.opt_in)
+        resp.message = "armed" if req.opt_in else "disarmed (receive-only)"
+        return resp
+
+    def _srv_home(self, req, resp):
+        # Homing is the non-torque position lane; P4 accepts + records intent. The actual
+        # servoJ/MoveIt homing is wired with the position_servo mode (later phase).
+        resp.accepted = not self._estop.tripped
+        resp.reason = ("home accepted (position lane)" if not self._estop.tripped
+                       else "e-stop latched; home refused")
+        return resp
 
     # -- the dedicated-thread control loop --
     def _control_loop(self) -> None:
@@ -110,8 +203,8 @@ class RtControlNode(Node):
         while not self._stop.is_set():
             cycle_start = time.perf_counter_ns()
             cmd = self._snapshot_command()
-            if cmd.get("estop_request"):
-                self._estop_latched = True  # one-way; real EStopLatch wired in P2
+            mode = str(cmd.get("mode", self._mode))   # mode changes honored at cycle boundary
+            tripped = self._estop.tripped
 
             # --- receive-only cycle: read state, never command ---
             try:
@@ -125,14 +218,14 @@ class RtControlNode(Node):
                 state["dt_s"] = dt_s
                 out_dict = None
                 guard_payload = {
-                    "ok": not self._estop_latched, "estop_latched": self._estop_latched,
-                    "monitor": "" if not self._estop_latched else "estop",
-                    "reason": "" if not self._estop_latched else "estop_requested",
+                    "ok": not tripped, "estop_latched": tripped,
+                    "monitor": "" if not tripped else "estop",
+                    "reason": "" if not tripped else (self._estop.reason or "estop"),
                     "detail": [self.max_cycle_ms, dt_s * 1e3],
                 }
                 # P1: run the controller_core compute + safety EVERY cycle (real timing),
                 # but NEVER command the arm here (directTorque write is P2, motion-gated).
-                if self._adapter is not None and self._mode != "idle":
+                if self._adapter is not None and mode != "idle":
                     rc = {
                         "time": cycle_start / 1e9,
                         "q": state["q"], "qd": state["qd"],
@@ -144,15 +237,16 @@ class RtControlNode(Node):
                     try:
                         _tau, out_dict, gd = self._adapter.compute(rc, dt_s)
                         if not gd["ok"]:
-                            self._estop_latched = True
+                            self._estop.trip(gd["reason"] or "guard")
+                        latched = self._estop.tripped
                         guard_payload = {
-                            "ok": bool(gd["ok"]) and not self._estop_latched,
-                            "estop_latched": self._estop_latched,
+                            "ok": bool(gd["ok"]) and not latched,
+                            "estop_latched": latched,
                             "monitor": gd["monitor"], "reason": gd["reason"],
                             "detail": [self.max_cycle_ms, dt_s * 1e3],
                         }
                     except Exception as exc:  # a compute fault is a guard event
-                        self._estop_latched = True
+                        self._estop.trip(f"compute: {exc}")
                         guard_payload = {"ok": False, "estop_latched": True,
                                          "monitor": "compute", "reason": str(exc), "detail": []}
                 if (self.cycles_completed % telem_every) == 0:
@@ -177,7 +271,7 @@ class RtControlNode(Node):
                 time.sleep((next_deadline - now) / 1e9)
 
     def _publish_guard(self, *, ok: bool, monitor: str, reason: str) -> None:
-        self._telemetry.submit({"guard": {"ok": ok, "estop_latched": self._estop_latched,
+        self._telemetry.submit({"guard": {"ok": ok, "estop_latched": self._estop.tripped,
                                           "monitor": monitor, "reason": reason}})
 
     # -- lifecycle --
