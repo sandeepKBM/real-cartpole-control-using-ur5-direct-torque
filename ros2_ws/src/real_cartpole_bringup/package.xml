@@ -1,0 +1,36 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>real_cartpole_bringup</name>
+  <version>0.1.0</version>
+  <description>
+    Aggregation package for the UR5e torque-control + cartpole flip-and-hold ROS system.
+    Ships LAUNCH files and operational param files ONLY -- no node code. It composes the
+    nodes that live in real_cartpole_rt (rt_control_node), real_cartpole_mission
+    (mission_orchestrator_node), and real_cartpole_description (robot_state_publisher / RViz).
+    Controller gains and safety thresholds are NOT set here -- they live in the controller
+    YAML referenced by config_path (single source of truth); the params here are operational
+    knobs only (rtde_ip, mode, motion_opt_in, rates, and path pointers).
+  </description>
+
+  <maintainer email="ss5772@example.com">ss5772</maintainer>
+  <license>MIT</license>
+
+  <buildtool_depend>ament_python</buildtool_depend>
+
+  <exec_depend>real_cartpole_rt</exec_depend>
+  <exec_depend>real_cartpole_mission</exec_depend>
+  <exec_depend>real_cartpole_description</exec_depend>
+  <exec_depend>robot_state_publisher</exec_depend>
+  <exec_depend>rviz2</exec_depend>
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+
+  <test_depend>ament_copyright</test_depend>
+  <test_depend>ament_flake8</test_depend>
+  <test_depend>ament_pep257</test_depend>
+  <test_depend>python3-pytest</test_depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>

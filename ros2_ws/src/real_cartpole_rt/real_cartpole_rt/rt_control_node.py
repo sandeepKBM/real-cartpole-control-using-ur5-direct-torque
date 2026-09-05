@@ -63,6 +63,7 @@ class RtControlNode(Node):
         self.declare_parameter("dry_run", True)          # P0: always receive-only regardless
         self.declare_parameter("repo_root", "")          # locate controller_core/hardware
         self.declare_parameter("config_path", "")        # controller/safety YAML (used from P1)
+        self.declare_parameter("gains_path", "")          # frozen flip-hold LQR/pump gains JSON (consumed when flip_hold mode lands, P6)
         self.declare_parameter("telemetry_hz", 100.0)    # sidecar downsample target
 
         self._rtde_ip = str(self.get_parameter("rtde_ip").value)
@@ -79,6 +80,7 @@ class RtControlNode(Node):
         # -- P1 compute path: build the controller_core adapter if a config is given --
         # (gated: only computes when mode != idle; still NEVER commands the arm here)
         self._config_path = str(self.get_parameter("config_path").value)
+        self._gains_path = str(self.get_parameter("gains_path").value)  # consumed by flip_hold mode (P6)
         self._adapter = None
         if self._config_path:
             try:

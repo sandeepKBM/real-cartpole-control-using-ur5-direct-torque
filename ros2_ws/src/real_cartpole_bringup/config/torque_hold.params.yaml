@@ -1,0 +1,21 @@
+# Operational knobs for a torque_hold bring-up. OPERATIONAL ONLY -- controller gains and
+# safety thresholds live in the controller YAML pointed to by `config_path` (single source
+# of truth), NEVER here.
+#
+# torque_hold commands a static gravity/posture hold at the current pose (no transport, no
+# swing-up). It DOES apply live joint torques, so `motion_opt_in` MUST be flipped true by the
+# operator (via the launch arg) before anything moves -- it defaults false here.
+#
+# Leave `rtde_ip` empty to run the offline stub source (no robot). Set `config_path` to a real
+# controller YAML (e.g. config/ur5e_mujoco_torque_osc_tuned.yaml under repo_root) -- with it
+# empty the node does no controller compute.
+rt_control_node:
+  ros__parameters:
+    rtde_ip: ""             # UR5e IP; empty = offline stub source (no robot)
+    control_rate_hz: 500.0
+    mode: "torque_hold"
+    motion_opt_in: false    # MUST be set true by the operator before live torque
+    dry_run: true           # true = compute + log but do not command; flip for a live hold
+    telemetry_hz: 100.0
+    repo_root: ""           # repo holding controller_core/ + hardware/; else env/PYTHONPATH
+    config_path: ""         # controller/safety YAML (single source of truth for gains)

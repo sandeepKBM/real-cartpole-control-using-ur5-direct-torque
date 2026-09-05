@@ -1,0 +1,29 @@
+# Operational knobs for a flip_hold bring-up (rt_control_node + mission_orchestrator_node).
+# OPERATIONAL ONLY -- controller gains, LQR gains, and safety thresholds live in the
+# controller / gains YAML files pointed to by `config_path` / `gains_path` (single source of
+# truth), NEVER here.
+#
+# flip_hold runs the swing-up -> catch -> LQR-hold cascade and applies live joint torques, so
+# `motion_opt_in` MUST be flipped true by the operator (launch arg) before anything moves --
+# it defaults false here.
+#
+# Leave `rtde_ip` empty for the offline stub source. `config_path` = the controller/safety
+# YAML; `gains_path` = the LQR gains JSON for the hold half. `repo_root` locates
+# controller_core/ + hardware/ + the referenced YAML/JSON when they live in the Python repo.
+rt_control_node:
+  ros__parameters:
+    rtde_ip: ""             # UR5e IP; empty = offline stub source (no robot)
+    control_rate_hz: 500.0
+    mode: "flip_hold"
+    motion_opt_in: false    # MUST be set true by the operator before live torque
+    dry_run: true           # true = compute + log but do not command; flip for a live run
+    telemetry_hz: 100.0
+    repo_root: ""           # repo holding controller_core/ + hardware/ + the YAML/JSON below
+    config_path: ""         # controller/safety YAML (single source of truth for gains)
+    gains_path: ""          # LQR gains JSON for the catch/hold half (single source of truth)
+
+mission_orchestrator_node:
+  ros__parameters:
+    loop_rate_hz: 20.0
+    service_timeout_s: 2.0
+    require_rt_services: false   # true once the RT node's services are known to be up
