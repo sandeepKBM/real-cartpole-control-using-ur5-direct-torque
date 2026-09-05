@@ -20,6 +20,7 @@ from __future__ import annotations
 import threading
 import time
 
+import numpy as np
 import rclpy
 from rclpy.node import Node
 
@@ -51,6 +52,21 @@ class RtControlNode(Node):
         # locate controller_core/hardware (no-op if already importable / no root found)
         from real_cartpole_rt.repo_path import ensure_repo_on_path
         ensure_repo_on_path(str(self.get_parameter("repo_root").value) or None)
+
+        # -- P1 compute path: build the controller_core adapter if a config is given --
+        # (gated: only computes when mode != idle; still NEVER commands the arm here)
+        self._config_path = str(self.get_parameter("config_path").value)
+        self._adapter = None
+        if self._config_path:
+            try:
+                from real_cartpole_rt.controller_adapter import ControllerAdapter
+                self._adapter = ControllerAdapter(self._config_path)
+                self.get_logger().info(f"controller adapter built from {self._config_path}")
+            except Exception as exc:
+                self.get_logger().error(
+                    f"controller adapter build failed ({exc}); staying receive-only"
+                )
+                self._adapter = None
 
         # -- double-buffered inbound command snapshot (services fill this in P4) --
         self._cmd_lock = threading.Lock()
@@ -107,14 +123,43 @@ class RtControlNode(Node):
             if state is not None:
                 dt_s = (cycle_start - prev_ns) / 1e9
                 state["dt_s"] = dt_s
+                out_dict = None
+                guard_payload = {
+                    "ok": not self._estop_latched, "estop_latched": self._estop_latched,
+                    "monitor": "" if not self._estop_latched else "estop",
+                    "reason": "" if not self._estop_latched else "estop_requested",
+                    "detail": [self.max_cycle_ms, dt_s * 1e3],
+                }
+                # P1: run the controller_core compute + safety EVERY cycle (real timing),
+                # but NEVER command the arm here (directTorque write is P2, motion-gated).
+                if self._adapter is not None and self._mode != "idle":
+                    rc = {
+                        "time": cycle_start / 1e9,
+                        "q": state["q"], "qd": state["qd"],
+                        "ee_pos": state["ee_pos"], "ee_quat": state["ee_quat"],
+                        "ee_lin_vel": state["ee_lin_vel"], "ee_ang_vel": state["ee_ang_vel"],
+                        "jacobian": state["jacobian"],
+                        "target_x": float(np.asarray(state["ee_pos"], dtype=np.float64)[0]),
+                    }
+                    try:
+                        _tau, out_dict, gd = self._adapter.compute(rc, dt_s)
+                        if not gd["ok"]:
+                            self._estop_latched = True
+                        guard_payload = {
+                            "ok": bool(gd["ok"]) and not self._estop_latched,
+                            "estop_latched": self._estop_latched,
+                            "monitor": gd["monitor"], "reason": gd["reason"],
+                            "detail": [self.max_cycle_ms, dt_s * 1e3],
+                        }
+                    except Exception as exc:  # a compute fault is a guard event
+                        self._estop_latched = True
+                        guard_payload = {"ok": False, "estop_latched": True,
+                                         "monitor": "compute", "reason": str(exc), "detail": []}
                 if (self.cycles_completed % telem_every) == 0:
-                    self._telemetry.submit({
-                        "state": state,
-                        "guard": {"ok": not self._estop_latched, "estop_latched": self._estop_latched,
-                                  "monitor": "" if not self._estop_latched else "estop",
-                                  "reason": "" if not self._estop_latched else "estop_requested",
-                                  "detail": [self.max_cycle_ms, dt_s * 1e3]},
-                    })
+                    sample = {"state": state, "guard": guard_payload}
+                    if out_dict is not None:
+                        sample["control_output"] = out_dict
+                    self._telemetry.submit(sample)
                     self.telemetry_published += 1
             prev_ns = cycle_start
 
