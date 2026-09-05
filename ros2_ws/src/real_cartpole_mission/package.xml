@@ -1,0 +1,23 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>real_cartpole_mission</name>
+  <version>0.1.0</version>
+  <description>Mission-coordination ROS package: sequences the cartpole flip-and-hold mission and exposes the operator interface. No robot I/O, no controller_core compute.</description>
+
+  <maintainer email="ss5772@example.com">ss5772</maintainer>
+  <license>MIT</license>
+
+  <buildtool_depend>ament_python</buildtool_depend>
+
+  <depend>builtin_interfaces</depend>
+  <depend>launch</depend>
+  <depend>launch_ros</depend>
+  <depend>rclpy</depend>
+  <depend>rclpy_action</depend>
+  <depend>real_cartpole_msgs</depend>
+  <depend>std_msgs</depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>
