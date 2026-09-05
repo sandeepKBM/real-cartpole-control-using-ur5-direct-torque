@@ -210,6 +210,8 @@ def run_energy_scheduled_trial(
     phi_switch_max_rad: float = 0.45,
     hold_s: float = 4.0,
     velocity_hold: bool = False,
+    initial_pendulum_offset_rad: float = 0.0,
+    initial_pendulum_vel_radps: float = 0.0,
     blend_lqr: bool = False,
     # Blend-weight shape (used only when blend_lqr=True). alpha = a_s * a_d, each
     # a tanh gate that is ~1 when its coordinate is small and decays to ~0 past
@@ -247,8 +249,16 @@ def run_energy_scheduled_trial(
         tip_site = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, "pendulum_tip_site")
 
     data.qpos[:6] = arm_q
-    data.qpos[pend_qpos] = hanging_angle
+    # Default 0.0 starts at the hanging equilibrium (the validated start). A
+    # nonzero offset starts the pendulum at a different angle -- used to probe
+    # whether the SAME controller/schedule/LQR flips-and-holds from a range of
+    # initial pendulum positions (a robustness sweep), without changing anything
+    # else about the control path.
+    data.qpos[pend_qpos] = hanging_angle + float(initial_pendulum_offset_rad)
     data.qvel[:] = 0.0
+    # Optional nonzero initial pendulum velocity (default 0 = at rest), for
+    # basin-of-attraction sweeps around the nominal start.
+    data.qvel[pend_dof] = float(initial_pendulum_vel_radps)
     mujoco.mj_forward(model, data)
 
     state0, adapter = build_initial_state_and_adapter(
