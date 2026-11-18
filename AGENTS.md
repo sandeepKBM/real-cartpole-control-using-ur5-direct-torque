@@ -146,8 +146,8 @@ unmeasured, which is still the likeliest silent failure of the handoff.
 ### GOAL 2 FLIP **AND** HOLD ACHIEVED 2026-08-24 — single axis, guards ON, at the SINGULAR pose
 
 First sustained flip-and-hold at the pose Goal 1 always moved AWAY from. On branch
-`exp/singular-velswingup-torquehold` (commit `eae0183`; NOT yet merged into
-`feature/ur5e-mujoco-torque-control`). Architecture: **velocity-swingup -> torque-LQR-hold**,
+`exp/singular-velswingup-torquehold` (commit `eae0183`; MERGED — verified 2026-11-18, `eae0183`
+is an ancestor of `main` and of `feature/ur5e-mujoco-torque-control`). Architecture: **velocity-swingup -> torque-LQR-hold**,
 ONE drive axis (in-plane horizontal), at `ARM_Q0` as-is with `wrist_2` at the singularity
 (`cond(J)=1396`). End-to-end in one continuous rollout, **all guards on, no guards-off path** —
 so unlike the `swingup_flip_pan_lift_elbow_noguard.mp4` reference below, this is a POSITIVE
@@ -192,18 +192,16 @@ Three ingredients, all required together (each landed + independently verified t
    SCORE THE END-TO-END HOLD, not just arrival `|s|` — see the `upright_duration_after_switch_s`
    metric (max|phi| saturates at pi for any eventual fall and gives a hold search no gradient).
 
-Still to do on this result: it is on an unmerged branch; the CLAUDE.md Goal-2 subsections BELOW
-(controller "gated on the CRITIC pass", "nothing independently verified") predate it and describe
-the state before this flip. Reconcile on merge. The `x_task_yz_corridor_qp` critic pass (§5) is
+Still to do on this result: the `x_task_yz_corridor_qp` critic pass (§5) is
 still the gate for any BROADER claim about that controller family beyond this single validated
 single-axis run.
 
 - **Pose**: `ARM_Q0` as-is, wrist_2 at the singularity (`cond(J) = 1395.76`).
 - **Controller**: the 2-axis controller (`controller_core/x_task_yz_corridor_qp/`), which exists
   precisely to survive this pose. **Gated on the CRITIC pass** — §5's no-exceptions rule
-  applies; nothing about that controller is currently independently verified. (Superseded in part
-  by the 2026-08-24 result above — a single-axis run of this controller family now IS verified
-  end-to-end; the critic pass remains the gate for broader claims.)
+  applies for broader claims. The single-axis flip-and-hold run of this controller family IS
+  verified end-to-end (`tests/mujoco/test_pendulum_singular_flip_hold.py`, 2026-08-24 result above);
+  the critic pass remains the gate for anything beyond that run.
 - **Reference behavior**: `outputs/pendulum_renders/swingup_flip_pan_lift_elbow_noguard.mp4`.
 - **Pendulum**: `assets/ur5e_pendulum/pendulum_attachment.xml` (the default 0.12 m, **local-Z
   hinge**). Determined by the same physics as Goal 1's, in the opposite direction: at `ARM_Q0`'s
