@@ -1272,3 +1272,13 @@ unattended background jobs, found the hard way running RL training there:
   matches and kills the command issuing it before it can do anything else. Prefer killing by
   explicit PID, or use the bracket trick (`grep "[m]emtest_probe"`) to exclude the invoking
   process's own literal argument text from matching.
+
+## Hardware & live-service safety
+
+Do NOT open a connection to, or actuate, any real robot/arm/gripper/motor or live cloud/remote machine WITHOUT the user's explicit approval in the CURRENT session — not even "just to verify."
+- Default OFFLINE: mocks, simulation, dry-run, saved data.
+- Never run code that connects to or drives physical hardware — e.g. `ur_rtde` (RTDEControlInterface / RTDEReceiveInterface / directTorque), `XArmAPI`, Viam `RobotClient`/`VisionClient` against a real machine, `connect_machine`, ROS to a real robot, serial/CAN to a motor — unless the user said to connect in THIS session.
+- A real torque/velocity-controlled arm can MOVE and injure people/equipment. Treat any live connection as HIGH-RISK.
+- If a task even COULD connect or actuate, STOP and ask the user first. Approval for one action never carries to the next.
+- When delegating to subagents: pass this rule verbatim, keep their environment offline (no credentials/.env, no network route to the machine) where possible, and VERIFY they didn't connect (check hardware/server logs) — do not just trust their report.
+Why: a subagent once connected to a live robot's vision service "to verify" despite offline-only instructions, caught only in the machine's server logs. Prevent that class of bug.
