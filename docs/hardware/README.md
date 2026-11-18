@@ -83,6 +83,8 @@ python tools/ur5e_direct_torque_height_latency_test.py --robot-ip <IP> \
 | `urscript_gen.py` | Render URScript from tuned YAML | Mode 3 |
 | `urscript_transport.py` | Deploy script + Python supervisor | Mode 3 |
 | `logging.py` | Thin re-export of `controller_core.logging_utils` | Optional |
+| `amt22_stream.py` | Pendulum encoder stream: parse, checksum, unwrap ([`PENDULUM_ENCODER.md`](PENDULUM_ENCODER.md)) | Pendulum |
+| `arduino/amt22_reader/` | Nano ESP32 sketch reading the AMT22 encoder at 1 kHz | Pendulum |
 | `__init__.py` | Public exports | Optional |
 
 ### CLI — `tools/` (active)
@@ -95,6 +97,8 @@ python tools/ur5e_direct_torque_height_latency_test.py --robot-ip <IP> \
 | `ur5e_direct_torque_x_transport.py` | Yes | **Main** X transport CLI (`--control-mode`) |
 | `ur5e_direct_torque_height_latency_test.py` | Yes | Joint move + transport + latency report |
 | `ur5e_urscript_x_transport.py` | Yes | Dedicated Mode 3 entrypoint |
+| `amt22_serial_bridge.py` | **No** | Laptop-side serial -> TCP bridge for the pendulum encoder |
+| `amt22_stream_reader.py` | **No** | Read/log the pendulum encoder stream on the remote host |
 | `_bootstrap.py` | No | Repo-root path helper for tools |
 | `_check_ursim_remote.py` | No | Dashboard status snapshot |
 | `_clear_dashboard_mode_lock.py` | No | Undo dashboard mode lock |
@@ -119,6 +123,7 @@ python tools/ur5e_direct_torque_height_latency_test.py --robot-ip <IP> \
 | [`POLYSCOPE_PANEL_CHECKLIST.md`](POLYSCOPE_PANEL_CHECKLIST.md) | **At the robot** — teach-pendant switches |
 | [`URSIM_REMOTE_CONTROL.md`](URSIM_REMOTE_CONTROL.md) | URSim Docker / remote control / fieldbus |
 | [`URSCRIPT_INNER_LOOP.md`](URSCRIPT_INNER_LOOP.md) | Mode 3 details |
+| [`PENDULUM_ENCODER.md`](PENDULUM_ENCODER.md) | AMT22 pendulum encoder: wiring, bridge, tunnel, bring-up record |
 | [`AUTO_TUNING_PLAN.md`](AUTO_TUNING_PLAN.md) | Design-only plan for sim-gated Bayesian gain calibration on real hardware — not implemented yet |
 
 ### Not hardware (do not confuse)

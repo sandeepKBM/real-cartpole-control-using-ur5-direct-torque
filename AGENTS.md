@@ -897,6 +897,13 @@ CLIs: `tools/ur5e_connect.py` (receive-only; cannot move), `tools/ur5e_move.py`,
 `tools/ur5e_direct_torque_x_transport.py` (main `--control-mode` entry),
 `tools/ur5e_direct_torque_height_latency_test.py`, `tools/ur5e_urscript_x_transport.py`.
 
+**Pendulum encoder (2026-11-18)**: real hinge angle from an AMT22 (14-bit, confirmed) read by an
+Arduino **Nano ESP32** (3.3 V GPIO — not an Uno) at 1 kHz, bridged from the Windows laptop to
+westeros over `ssh -R`. Bench-verified 9910/9910 good samples, 0 lost, period p99 1.001 ms.
+Runbook: `docs/hardware/PENDULUM_ENCODER.md`. That SSH path is for logging/calibration only — a
+closed-loop balance must read the encoder on the RTDE host. Open: encoder supply voltage vs the
+3.3 V board, and `phi` sign/zero vs the sim's hinge convention.
+
 Guardrails enforced in code:
 1. **Receive-only default** — `UR5eLink.connect(with_control=False)` never opens control
    unless asked.
