@@ -80,15 +80,42 @@ class LineBroadcaster:
             self._clients = []
 
 
+COUNTS_PER_REV = 16384  # AMT22 14-bit field (a 12-bit part leaves the low 2 bits zero)
+
+
+def angle_text(line: bytes, zero_pos14: int | None = None) -> str:
+    """Human-readable angle for one stream line, for the status display only.
+
+    Without a zero: absolute encoder angle in [0, 360) deg. With ``zero_pos14``
+    (the count when hanging still): angle from hanging, wrapped to [-180, 180).
+    """
+    fields = line.strip().split(b",")
+    if len(fields) != 5:
+        return "angle=     n/a"
+    if fields[3] != b"1":
+        return "angle=     --- (encoder not answering)"
+    try:
+        pos = int(fields[4])
+    except ValueError:
+        return "angle=     n/a"
+    if zero_pos14 is None:
+        return f"angle={pos * 360.0 / COUNTS_PER_REV:7.2f} deg (absolute)"
+    rel = ((pos - zero_pos14) * 360.0 / COUNTS_PER_REV + 180.0) % 360.0 - 180.0
+    return f"angle={rel:+8.2f} deg (from hanging)"
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--list", action="store_true", help="list serial ports and exit")
     p.add_argument("--port", help="serial port, e.g. COM5 (Windows) or /dev/ttyACM0")
     p.add_argument("--baud", type=int, default=1000000, help="must match the sketch (default 1000000)")
     p.add_argument("--bind", default="127.0.0.1", help="TCP bind address (keep localhost)")
-    p.add_argument("--tcp-port", type=int, default=47022)
+    p.add_argument("--tcp-port", type=int, default=5760,
+                   help="laptop-side port (default 5760; tunnel: ssh -N -R 47022:127.0.0.1:5760 ...)")
     p.add_argument("--log", help="optional: also append every line to this CSV file")
-    p.add_argument("--status-every-s", type=float, default=2.0)
+    p.add_argument("--status-every-s", type=float, default=0.5)
+    p.add_argument("--zero-pos14", type=int, default=None,
+                   help="encoder count when hanging still; status then shows angle from hanging")
     args = p.parse_args(argv)
 
     try:
@@ -134,7 +161,8 @@ def main(argv: list[str] | None = None) -> int:
                 now = time.monotonic()
                 if now - last_status >= args.status_every_s:
                     rate = n_lines / (now - last_status)
-                    print(f"[bridge] {rate:7.1f} lines/s  bad_checksum={n_bad}  clients={bc.n_clients}  "
+                    print(f"[bridge] {angle_text(last_line, args.zero_pos14)}  |  {rate:6.1f} lines/s  "
+                          f"bad_checksum={n_bad}  clients={bc.n_clients}  "
                           f"last={last_line.decode(errors='replace').strip()}", file=sys.stderr)
                     n_lines = n_bad = 0
                     last_status = now

@@ -190,6 +190,20 @@ def test_bridge_broadcasts_lines_that_iter_tcp_lines_parses():
     assert parse_line(received[2]).pos14 == 43
 
 
+def test_bridge_angle_text_absolute_and_from_hanging():
+    bridge = _load_bridge()
+    # values from the 2026-11-18 bench log
+    assert bridge.angle_text(b"318822228,317479,903C,1,4156\r\n") == "angle=  91.32 deg (absolute)"
+    assert bridge.angle_text(b"1,2,C000,1,0\n") == "angle=   0.00 deg (absolute)"
+    assert bridge.angle_text(b"1,2,C000,1,0\n", zero_pos14=4096) == "angle=  -90.00 deg (from hanging)"
+    assert bridge.angle_text(b"1,2,X,1,12288\n", zero_pos14=4096) == "angle= -180.00 deg (from hanging)"
+    assert "not answering" in bridge.angle_text(b"334822228,333479,0,0,0\n")
+    assert bridge.angle_text(b"# header\n") == "angle=     n/a"
+    # consistent with the host-side converter
+    from hardware.amt22_stream import pos14_to_rad
+    assert math.degrees(pos14_to_rad(0, zero_pos14=4096)) == pytest.approx(-90.0)
+
+
 def test_bridge_drops_dead_client_without_raising():
     bridge = _load_bridge()
     bc = bridge.LineBroadcaster("127.0.0.1", 0)

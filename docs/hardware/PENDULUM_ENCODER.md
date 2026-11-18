@@ -47,7 +47,9 @@ counts every sample (gaps = lost lines), `ok` = AMT22 check bits verify, `pos14 
    `,0,16383` / `,0,0` (both correctly rejected). Plugged -> `ok=1`. Close the monitor.
 3. **Bridge** (laptop PowerShell 1):
    `py -m pip install pyserial` then `py amt22_serial_bridge.py --list`, and
-   `py amt22_serial_bridge.py --port COM7 --tcp-port 5760` -> ~1000 lines/s.
+   `py amt22_serial_bridge.py --port COM7` (laptop port defaults to 5760) -> ~1000 lines/s and
+   the live angle every 0.5 s (absolute 0-360 deg; add `--zero-pos14 <count when hanging>` for
+   degrees from hanging).
 4. **Tunnel** (laptop PowerShell 2): `ssh -N -R 47022:127.0.0.1:5760 ss5772@westeros.cs.rutgers.edu`
    — silent by design; leave open. Check on westeros: `ss -ltn | grep 47022`.
 5. **Read** (westeros, pendulum hanging still — the first good sample becomes `phi = 0`):
