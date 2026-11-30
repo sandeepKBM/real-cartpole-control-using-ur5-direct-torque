@@ -1,0 +1,219 @@
+# Goal 1 real cart-pole OSC, TUNED at GOAL1_W2NEG90_Q (sim search, 2026-11-30).
+# Base: config/ur5e_real_pendulum_goal1_osc.yaml (unchanged; still the fallback).
+# Changes vs base, all from sim search outputs/goal1_osc_gain_search_v2_2026-11-30 trial 942
+# (tools/diagnostics/goal1_osc_gain_search.py; 8 cells = +-2/+-5 cm x 1 s/3 s moves at this pose,
+# friction model on, guards unchanged):
+#   * lambda_diagonal_shaping: true  -- removes the X->Z Lambda leak (real run xport_tq_p05 dipped
+#     18 mm in Z on a +5 cm move; sim -15 mm -> -1.5 mm with this flag)
+#   * wrist_orientation_task: true + kp_rot/kd_rot/kp_rot_wrist/kd_rot_wrist -- orientation hold
+#   * task gains (acceleration gains, task_space_inertia_shaping: true), fitted for THIS pose/frame/role
+# Sim result vs base gains: X reached 53-78% -> 86-93%, max Y 15.2 -> 2.4 mm, max Z 3.1 -> 0.6 mm,
+# orientation 0.167 -> 0.148 rad (guard 0.25). Orientation grows ~3 rad/m with move size: the binding limit.
+# NOT yet validated on the real arm. Sim friction is weaker than real (real stalled earlier).
+mujoco:
+  scene_xml: assets/ur5e_torque/scene.xml
+  joint_order:
+  - shoulder_pan_joint
+  - shoulder_lift_joint
+  - elbow_joint
+  - wrist_1_joint
+  - wrist_2_joint
+  - wrist_3_joint
+  actuator_order:
+  - shoulder_pan_torque
+  - shoulder_lift_torque
+  - elbow_torque
+  - wrist_1_torque
+  - wrist_2_torque
+  - wrist_3_torque
+  site_name: attachment_site
+  home_qpos:
+  - 0.0
+  - -1.5707963267948966
+  - 0.0
+  - -1.5707963267948966
+  - 0.0
+  - 0.0
+  use_home_qpos_as_start: true
+  gravity_mode: gravity_comp
+  gravity_source: pinocchio
+  coriolis_feedforward: true
+  default_controller: impedance
+  output_dir: outputs/ur5e_mujoco_torque_transport
+controller:
+  torque_limits_mode: initial
+  torque_limits_initial:
+    shoulder_pan_joint: 150.0
+    shoulder_lift_joint: 150.0
+    elbow_joint: 150.0
+    wrist_1_joint: 28.0
+    wrist_2_joint: 28.0
+    wrist_3_joint: 28.0
+  torque_limits_after_stable:
+    shoulder_pan_joint: 150.0
+    shoulder_lift_joint: 150.0
+    elbow_joint: 150.0
+    wrist_1_joint: 28.0
+    wrist_2_joint: 28.0
+    wrist_3_joint: 28.0
+  gains:
+    kp_x: 1295.653
+    kd_x: 84.131
+    kp_y: 1504.167
+    kd_y: 16.845
+    kp_z: 2427.999
+    kd_z: 130.165
+    kp_rot: 34.072
+    kd_rot: 28.944
+    kp_posture: 37.132
+    kd_posture: 10.419
+    kd_joint: 10.407
+    kp_rot_wrist: 4.177
+    kd_rot_wrist: 28.383
+  task_space_inertia_shaping: true
+  posture_reanchor_on_settle: true
+  nullspace_posture: true
+  lambda_regularization: 0.1
+  jacobian_singular_cond_max: 1.0e18
+  torque_headroom: 0.9
+  task_resample_factor: 0.5
+  task_resample_min_scale: 0.0001
+  task_resample_max_iters: 14
+  qp_posture_regularization: 0.35
+  qp_enforce_velocity_bounds: true
+  friction_feedforward: false
+  friction_ff_qd_deadband: 0.05
+  friction_ff_coulomb_nm:
+    shoulder_pan_joint: 5.0
+    shoulder_lift_joint: 5.0
+    elbow_joint: 5.0
+    wrist_1_joint: 1.0
+    wrist_2_joint: 1.0
+    wrist_3_joint: 1.0
+  friction_ff_viscous:
+    shoulder_pan_joint: 0.4
+    shoulder_lift_joint: 0.4
+    elbow_joint: 0.4
+    wrist_1_joint: 0.15
+    wrist_2_joint: 0.15
+    wrist_3_joint: 0.15
+  safety:
+    max_joint_velocity_radps: 3.0
+    max_abs_y_drift_m: 0.03
+    max_abs_z_drift_m: 0.03
+    max_abs_orthogonal_drift_m: 0.03
+    max_orientation_error_rad: 0.25
+  wrist_orientation_task: true
+  lambda_diagonal_shaping: true
+reward:
+  alive_bonus: 0.5
+  x_hold_weight: 5.0
+  y_hold_weight: 5.0
+  z_hold_weight: 10.0
+  orientation_weight: 5.0
+  torque_smooth_weight: 0.001
+hardware:
+  rtde_frequency_hz: 500
+  dynamics_source: auto
+  friction_comp: true
+  coriolis_feedforward: true
+  robot_ip: 172.16.71.77
+  tcp_offset_in_flange_m:
+  - -0.001
+  - 0.0013
+  - 0.0312
+pendulum:
+  asset: assets/ur5e_pendulum/pendulum_attachment_realrod.xml
+  arm_q:
+  - -2.3688
+  - -2.1801
+  - -1.8838
+  - -0.7962
+  - -1.5707963
+  - 0.0206
+  params_json: config/real_pendulum_goal1_params.json
+  rod_length_m: 0.12
+  hinge_offset_z_m: 0.044
+  expected_payload_kg: null
+  payload_tolerance_kg: 0.05
+  omega_tolerance_frac: 0.05
+envelopes:
+  r0_receive: {}
+  r2_damp:
+    max_joint_velocity_radps: 1.0
+    max_tcp_speed_mps: 0.1
+    max_tcp_accel_mps2: 1.0
+    accel_max_consecutive_violations: 3
+    accel_hard_multiple: 5.0
+    speed_max_consecutive_violations: 3
+    speed_hard_multiple: 5.0
+    accel_gap_cycles: 5
+    speed_lowpass_alpha: 0.2
+    max_drive_travel_m: 0.03
+    max_abs_y_drift_m: 0.03
+    max_abs_z_drift_m: 0.03
+    max_abs_orthogonal_drift_m: 0.03
+    max_orientation_error_rad: 0.25
+    max_waypoint_jump_m: 0.002
+    fall_phi_rad: 0.7
+    min_tip_z_m: 0.05
+    damp_energy_ratio: 1.3
+    damp_energy_window_s: 0.6
+    damp_energy_floor_j: 0.001
+  r3_flip_hold:
+    max_joint_velocity_radps: 3.0
+    max_abs_y_drift_m: 0.03
+    max_abs_z_drift_m: 0.03
+    max_abs_orthogonal_drift_m: 0.03
+    max_orientation_error_rad: 0.25
+    max_tcp_speed_mps: 1.3
+    max_tcp_accel_mps2: 15.0
+    accel_max_consecutive_violations: 3
+    accel_hard_multiple: 5.0
+    speed_max_consecutive_violations: 3
+    speed_hard_multiple: 5.0
+    accel_gap_cycles: 5
+    speed_lowpass_alpha: 0.2
+    max_waypoint_jump_m: 0.005
+    max_drive_travel_m: 0.25
+    fall_phi_rad: 0.7
+    min_tip_z_m: 0.05
+    catch_timeout_s: 30.0
+  r3_catch:
+    max_joint_velocity_radps: 3.0
+    max_abs_y_drift_m: 0.03
+    max_abs_z_drift_m: 0.03
+    max_abs_orthogonal_drift_m: 0.03
+    max_orientation_error_rad: 0.25
+    max_tcp_speed_mps: 1.3
+    max_tcp_accel_mps2: 15.0
+    accel_max_consecutive_violations: 3
+    accel_hard_multiple: 5.0
+    speed_max_consecutive_violations: 3
+    speed_hard_multiple: 5.0
+    accel_gap_cycles: 5
+    speed_lowpass_alpha: 0.2
+    max_waypoint_jump_m: 0.005
+    max_drive_travel_m: 0.25
+    fall_phi_rad: 0.7
+    min_tip_z_m: 0.05
+    catch_timeout_s: 30.0
+  r1_shadow:
+    max_joint_velocity_radps: 3.0
+    max_abs_y_drift_m: 0.03
+    max_abs_z_drift_m: 0.03
+    max_abs_orthogonal_drift_m: 0.03
+    max_orientation_error_rad: 0.25
+    max_tcp_speed_mps: 1.3
+    max_tcp_accel_mps2: 15.0
+    accel_max_consecutive_violations: 3
+    accel_hard_multiple: 5.0
+    speed_max_consecutive_violations: 3
+    speed_hard_multiple: 5.0
+    accel_gap_cycles: 5
+    speed_lowpass_alpha: 0.2
+    max_waypoint_jump_m: 0.005
+    max_drive_travel_m: 0.25
+    fall_phi_rad: 0.7
+    min_tip_z_m: 0.05
+    catch_timeout_s: 30.0

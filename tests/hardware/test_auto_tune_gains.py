@@ -369,6 +369,7 @@ def test_main_declined_confirmation_prints_nothing_real(tmp_path: Path, monkeypa
         "--sim-output-root", str(sim_output_root),
         "--sim-target-x-deltas", "0.15",
         "--robot-ip", "10.0.0.5",
+        "--real-start-q-rad", "0", "0", "0", "0", "0", "0",
     ]
     rc = atg.main(argv)
     assert rc == 2
@@ -397,12 +398,42 @@ def test_main_prints_real_command_with_robot_ip(tmp_path: Path, monkeypatch, cap
         "--sim-output-root", str(sim_output_root),
         "--sim-target-x-deltas", "0.15",
         "--robot-ip", "10.0.0.5",
+        "--sim-start-q-rad", "-2.3688", "-2.1801", "-1.8838", "-0.7962", "-1.5707963", "0.0206",
+        "--config", "config/ur5e_real_pendulum_goal1_osc_diag.yaml",
         "--yes",
     ]
     rc = atg.main(argv)
     assert rc == 0
     out = capsys.readouterr().out
+    for flag in ("--start-q-rad -2.3688 -2.1801", "--skip-joint-move", "--control-mode direct_torque",
+                 "--config config/ur5e_real_pendulum_goal1_osc_diag.yaml", "--noise-robust-guards",
+                 "--accel-variable-tolerance", "--speed-variable-tolerance", "--dynamics-source local"):
+        assert flag in out, flag
     assert "tools/ur5e_direct_torque_x_transport.py" in out
     assert "--robot-ip 10.0.0.5" in out
     assert "--i-understand-this-moves-the-robot" in out
     assert "--yes" not in out.split("Ready-to-copy")[1]  # never auto-skips the real script's own MOVE prompt
+
+
+def test_main_refuses_real_command_without_start_pose(tmp_path: Path, monkeypatch, capsys):
+    monkeypatch.setattr(atg.subprocess, "run", lambda *a, **k: pytest.fail("sim gate must not run"))
+    rc = atg.main(["--trials-dir", str(tmp_path), "--search-space-json", '{"kp_x": [200, 800]}',
+                   "--sim-target-x-deltas", "0.15", "--robot-ip", "10.0.0.5", "--yes"])
+    assert rc == 3
+    assert "--robot-ip requires" in capsys.readouterr().err
+
+
+def test_validate_sim_deltas_opt_in_allows_small_both_signs():
+    atg.validate_sim_target_x_deltas([-0.05, -0.02, 0.02, 0.05], allow_out_of_range=True)
+    with pytest.raises(ValueError):
+        atg.validate_sim_target_x_deltas([-0.05, 0.05])
+
+
+def test_recover_config_gains_from_config_path(tmp_path: Path):
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text("controller:\n  gains:\n    kp_x: 400.0\n    kd_x: 40.0\n    bogus: 1\n", encoding="utf-8")
+    out = atg.recover_config_gains({"gain_overrides": {}, "config_path": str(cfg)}, tmp_path)
+    assert out["gain_overrides"] == {"kp_x": 400.0, "kd_x": 40.0}
+    keep = {"gain_overrides": {"kp_x": 1.0}, "config_path": str(cfg)}
+    assert atg.recover_config_gains(keep, tmp_path) is keep
+    assert atg.recover_config_gains({"gain_overrides": {}}, tmp_path)["gain_overrides"] == {}

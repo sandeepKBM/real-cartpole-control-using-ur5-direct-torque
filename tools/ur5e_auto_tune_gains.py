@@ -81,10 +81,13 @@ def _default_output_root() -> Path:
     return REPO_ROOT / "outputs" / "ur5e_mujoco_torque_transport" / f"auto_tune_gains_{stamp}"
 
 
-def validate_sim_target_x_deltas(deltas: list[float]) -> None:
+def validate_sim_target_x_deltas(deltas: list[float], *, allow_out_of_range: bool = False) -> None:
     """Raise if any requested sim-gate displacement falls outside the
     already-proven-safe dx=0.10-0.20m range (AUTO_TUNING_PLAN.md decision --
     not something this tool should silently widen)."""
+    if allow_out_of_range:
+        # Explicit opt-in (e.g. real cart-pole pose, +-0.02..0.05 m with both signs). Default unchanged.
+        return
     low, high = PROVEN_SAFE_DX_RANGE_M
     eps = 1.0e-9
     bad = [d for d in deltas if not (low - eps <= float(d) <= high + eps)]
@@ -94,6 +97,23 @@ def validate_sim_target_x_deltas(deltas: list[float]) -> None:
             f"[{low}, {high}] m (docs/hardware/AUTO_TUNING_PLAN.md). This tool "
             "only proposes real-hardware candidates within that range."
         )
+
+
+def recover_config_gains(summary: dict[str, Any], repo_root: Path) -> dict[str, Any]:
+    """If summary has no gain_overrides, fill them from its config_path YAML's controller.gains
+    (restricted to GAIN_FIELDS). Returns a new dict; input untouched. Missing/unreadable -> unchanged."""
+    if summary.get("gain_overrides") or not summary.get("config_path"):
+        return summary
+    try:
+        import yaml
+        path = Path(summary["config_path"])
+        path = path if path.is_absolute() else repo_root / path
+        gains = (yaml.safe_load(path.read_text(encoding="utf-8")) or {}).get("controller", {}).get("gains", {})
+    except Exception:
+        return summary
+    from transport_metrics import GAIN_FIELDS
+    rec = {k: float(v) for k, v in gains.items() if k in GAIN_FIELDS}
+    return {**summary, "gain_overrides": rec} if rec else summary
 
 
 def propose_batch(study: Any, search_space: dict[str, tuple[float, float]], batch_size: int) -> list[dict[str, float]]:
@@ -213,16 +233,32 @@ def _fmt_gains(gains: dict[str, float]) -> str:
     return ", ".join(f"{name}={value:.4g}" for name, value in gains.items())
 
 
-def _real_command(*, robot_ip: str, gains: dict[str, float]) -> str:
+def _real_command(
+    *,
+    robot_ip: str,
+    gains: dict[str, float],
+    start_q_rad: list[float] | None = None,
+    config: Path | None = None,
+) -> str:
     """Mirror tools/ur5e_suggest_gains.py's own ready-to-copy command block.
     Deliberately omits --yes: the printed command still requires its own
     typed-MOVE confirmation when a human actually runs it, on top of this
     tool's own batch-approval confirmation -- two independent human gates,
     not one gate presented twice."""
+    pose = ""
+    if start_q_rad is not None:
+        # --start-q-rad + --skip-joint-move: the arm is ALREADY at this pose (human-verified); without these the
+        # CLI's default moveJs to HEIGHT_ALPHA_0_5_Q. Guard flags mirror the real-hardware-validated preset.
+        pose = (
+            f"    --start-q-rad {' '.join(str(float(v)) for v in start_q_rad)} --skip-joint-move \\\n"
+            + (f"    --config {config} \\\n" if config is not None else "")
+            + "    --noise-robust-guards --accel-variable-tolerance --speed-variable-tolerance \\\n"
+        )
     return (
         "  python tools/ur5e_direct_torque_x_transport.py "
         f"--robot-ip {robot_ip} --control-mode direct_torque --dynamics-source local \\\n"
-        f"    --gain-overrides-json '{json.dumps(gains)}' \\\n"
+        + pose
+        + f"    --gain-overrides-json '{json.dumps(gains)}' \\\n"
         "    --i-understand-this-moves-the-robot"
     )
 
@@ -240,6 +276,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--sim-torque-limit-scale", type=float, default=1.0)
     p.add_argument("--sim-start-q-rad", nargs=6, type=float, default=None, metavar=("Q1", "Q2", "Q3", "Q4", "Q5", "Q6"), help="Optional start pose passthrough to the sim gate.")
     p.add_argument("--sim-output-root", type=Path, default=None, help="Where per-candidate sim-gate runs are written. Defaults under outputs/ur5e_mujoco_torque_transport/.")
+    p.add_argument("--allow-out-of-range-sim-deltas", action="store_true", help="Opt out of the proven-safe [0.10, 0.20] m sim-delta check (needed for small +-X deltas at the real cart-pole pose). Default off.")
+    p.add_argument("--real-start-q-rad", nargs=6, type=float, default=None, metavar=("Q1", "Q2", "Q3", "Q4", "Q5", "Q6"), help="Pose the REAL arm is already at; printed with --skip-joint-move. Defaults to --sim-start-q-rad. REQUIRED with --robot-ip.")
+    p.add_argument("--trials-from-config-gains", action="store_true", help="For past trials whose summary.json has empty gain_overrides, recover gains from the summary's config_path YAML (controller.gains).")
     p.add_argument("--robot-ip", default=None, help="If given, also print ready-to-copy tools/ur5e_direct_torque_x_transport.py commands for the approved batch.")
     p.add_argument("--yes", action="store_true", help="Skip the typed CONFIRM prompt before printing real-hardware commands (for scripted/test use only).")
     return p.parse_args(argv)
@@ -247,10 +286,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    validate_sim_target_x_deltas(args.sim_target_x_deltas)
+    validate_sim_target_x_deltas(args.sim_target_x_deltas, allow_out_of_range=args.allow_out_of_range_sim_deltas)
+    real_start_q = args.real_start_q_rad if args.real_start_q_rad is not None else args.sim_start_q_rad
+    if args.robot_ip and real_start_q is None:
+        print("--robot-ip requires --real-start-q-rad (or --sim-start-q-rad): refusing to print a real command that "
+              "would moveJ the arm to the default pose.", file=sys.stderr)
+        return 3
 
     search_space = _parse_search_space(args.search_space_json)
     summaries = _load_trial_summaries(args.trials_dir)
+    if args.trials_from_config_gains:
+        summaries = [recover_config_gains(s, REPO_ROOT) for s in summaries]
     study, skipped = build_study(search_space, summaries, seed=args.seed)
 
     print(
@@ -321,7 +367,7 @@ def main(argv: list[str] | None = None) -> int:
     for i, r in enumerate(passing, start=1):
         print(f"\n  Candidate {i}: {_fmt_gains(r['gains'])}")
         if args.robot_ip:
-            print(_real_command(robot_ip=args.robot_ip, gains=r["gains"]))
+            print(_real_command(robot_ip=args.robot_ip, gains=r["gains"], start_q_rad=real_start_q, config=args.config))
         else:
             print(f"  --gain-overrides-json '{json.dumps(r['gains'])}'")
             print("  (pass --robot-ip to also print the full ready-to-copy command)")
