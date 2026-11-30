@@ -28,7 +28,7 @@ from hardware.link import RTDELinkError  # noqa: E402
 from hardware.poses import HEIGHT_ALPHA_0_5_CLEARANCE_Q, q_for_height_alpha  # noqa: E402
 from hardware.safety import EStopLatch  # noqa: E402
 
-POSE_NAMES = ("height_alpha_0_5", "active_origin")
+POSE_NAMES = ("height_alpha_0_5", "active_origin", "goal1_w2neg90")
 
 
 def _resolve_pose(name: str, height_alpha: float | None, shoulder_pan_override_rad: float | None) -> list[float]:
@@ -38,6 +38,10 @@ def _resolve_pose(name: str, height_alpha: float | None, shoulder_pan_override_r
         from hardware.poses import ACTIVE_ORIGIN_Q
 
         q = ACTIVE_ORIGIN_Q.tolist()
+    elif name == "goal1_w2neg90":
+        from hardware.poses import GOAL1_W2NEG90_Q
+
+        q = GOAL1_W2NEG90_Q.tolist()
     elif name == "height_alpha_0_5":
         # Defaults to the real-lab wall-clearance rotation (shoulder_pan =
         # -45deg), visually confirmed 2026-07-31 for this exact pose in this

@@ -117,6 +117,48 @@ def _wrap_pi(a: float) -> float:
     return float((a + math.pi) % (2.0 * math.pi) - math.pi)
 
 
+#: Max TCP-vs-FK rotation mismatch before the translation-only TCP correction is refused.
+TCP_ROTATION_TOL_RAD = math.radians(2.0)
+
+
+def rotvec_to_matrix(rotvec) -> np.ndarray:
+    """UR axis-angle (Rodrigues) -> 3x3 rotation matrix."""
+    rv = np.asarray(rotvec, dtype=np.float64).reshape(3)
+    th = float(np.linalg.norm(rv))
+    if th < 1e-12:
+        return np.eye(3)
+    k = rv / th
+    kx = np.array([[0.0, -k[2], k[1]], [k[2], 0.0, -k[0]], [-k[1], k[0], 0.0]])
+    return np.eye(3) + math.sin(th) * kx + (1.0 - math.cos(th)) * (kx @ kx)
+
+
+def _offset_vec(offset) -> np.ndarray:
+    v = np.zeros(3) if offset is None else np.asarray(offset, dtype=np.float64).reshape(-1)
+    if v.shape != (3,) or not np.all(np.isfinite(v)):
+        raise ValueError(f"tcp_offset_in_flange_m must be 3 finite numbers; got {offset!r}")
+    return v
+
+
+def tcp_pose_to_flange_pose(tcp_pose6, offset_in_flange_m3) -> np.ndarray:
+    """PolyScope TCP pose -> flange pose: ``p_flange = p_tcp - R(rotvec) @ offset``.
+
+    ``offset_in_flange_m3`` is the TCP position expressed in the flange frame. The offset is
+    translation-only, so the rotation (axis-angle) is returned unchanged.
+    """
+    pose = np.asarray(tcp_pose6, dtype=np.float64).reshape(6).copy()
+    pose[:3] = pose[:3] - rotvec_to_matrix(pose[3:]) @ _offset_vec(offset_in_flange_m3)
+    return pose
+
+
+def _flange_state(state, offset):
+    """Return ``state`` with ``tcp_pose`` replaced by the flange pose. A zero offset returns the
+    same object (byte-identical legacy behavior)."""
+    off = _offset_vec(offset)
+    if not np.any(off):
+        return state
+    return replace(state, tcp_pose=tcp_pose_to_flange_pose(state.tcp_pose, off))
+
+
 def _np_default(obj: Any) -> Any:
     if isinstance(obj, np.generic):
         return obj.item()
@@ -166,6 +208,7 @@ class PendulumOscConfig:
     payload_tolerance_kg: float = DEFAULT_PAYLOAD_TOL_KG
     omega_tolerance_frac: float = DEFAULT_OMEGA_TOL_FRAC
     dynamics_source_requested: str = "auto"
+    tcp_offset_in_flange_m: tuple = (0.0, 0.0, 0.0)
 
     def envelope_for(self, stage: str) -> StageEnvelope:
         return build_stage_envelope(self.controller_safety_raw, self.envelopes_raw.get(stage) or {})
@@ -242,6 +285,7 @@ def load_pendulum_osc_config(config_path: Path, stage: Optional[str] = None) -> 
         payload_tolerance_kg=float(pend.get("payload_tolerance_kg", DEFAULT_PAYLOAD_TOL_KG)),
         omega_tolerance_frac=float(pend.get("omega_tolerance_frac", DEFAULT_OMEGA_TOL_FRAC)),
         dynamics_source_requested=requested,
+        tcp_offset_in_flange_m=tuple(float(v) for v in _offset_vec(hw.get("tcp_offset_in_flange_m"))),
     )
 
 
@@ -323,7 +367,21 @@ def _default_fk_fn() -> Callable[[np.ndarray], np.ndarray]:
     from .local_dynamics import LocalMujocoDynamics
 
     dyn = LocalMujocoDynamics()
-    return lambda q: np.asarray(dyn.fk_and_jacobian(q)[0], dtype=np.float64)
+
+    def fk(q):
+        return np.asarray(dyn.fk_and_jacobian(q)[0], dtype=np.float64)
+
+    def rotation(q):  # flange rotation matrix; enables the TCP-vs-FK rotation pre-flight check
+        quat = np.asarray(dyn.fk_and_jacobian(q)[1], dtype=np.float64)
+        w, x, y, z = quat
+        return np.array([
+            [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+            [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+            [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+        ])
+
+    fk.rotation = rotation
+    return fk
 
 
 def _check(name: str, ok: bool, detail: str, **extra: Any) -> dict:
@@ -405,15 +463,39 @@ def pose_checks(state, config: PendulumOscConfig, fk_fn: Callable[[np.ndarray], 
     )
     flange = np.asarray(fk_fn(np.asarray(state.q, dtype=np.float64)), dtype=np.float64).reshape(3)
     off = float(np.linalg.norm(np.asarray(state.tcp_pose[:3]) - flange))
-    checks.append(
-        _check(
-            "tcp_offset_zero" + suffix,
-            off <= TCP_OFFSET_TOL_M,
-            f"|tcp_pose[:3]-FK_flange(q)|={off * 1e3:.2f} mm (tol {TCP_OFFSET_TOL_M * 1e3:.0f} mm)"
-            + ("" if off <= TCP_OFFSET_TOL_M else "; set the PolyScope TCP to the FLANGE (zero offset)"),
-            offset_m=off,
-        )
+    ok = off <= TCP_OFFSET_TOL_M
+    r_tcp = rotvec_to_matrix(state.tcp_pose[3:6])
+    cfg_off = _offset_vec(getattr(config, "tcp_offset_in_flange_m", None))
+    detail = (
+        f"|flange_pose[:3]-FK_flange(q)|={off * 1e3:.2f} mm (tol {TCP_OFFSET_TOL_M * 1e3:.0f} mm; "
+        f"configured tcp_offset_in_flange_m={cfg_off.tolist()})"
     )
+    extra: dict[str, Any] = {"offset_m": off}
+    if not ok:
+        # raw RTDE TCP position = corrected + R @ configured offset; implied offset in the flange frame
+        p_tcp_raw = np.asarray(state.tcp_pose[:3], dtype=np.float64) + r_tcp @ cfg_off
+        implied = r_tcp.T @ (p_tcp_raw - flange)
+        extra["implied_tcp_offset_in_flange_m"] = implied.tolist()
+        detail += (
+            f"; implied TCP offset in the flange frame = [{implied[0]:.4f}, {implied[1]:.4f}, {implied[2]:.4f}] m "
+            "-- set hardware.tcp_offset_in_flange_m (or --tcp-offset-in-flange-m) to it, or set the PolyScope "
+            "TCP to the FLANGE (zero offset)"
+        )
+    checks.append(_check("tcp_offset_zero" + suffix, ok, detail, **extra))
+    rot_fn = getattr(fk_fn, "rotation", None)
+    if rot_fn is not None:
+        r_fk = np.asarray(rot_fn(np.asarray(state.q, dtype=np.float64)), dtype=np.float64).reshape(3, 3)
+        cosang = float(np.clip((np.trace(r_tcp.T @ r_fk) - 1.0) / 2.0, -1.0, 1.0))
+        ang = math.acos(cosang)
+        checks.append(
+            _check(
+                "tcp_rotation_matches_fk" + suffix,
+                ang <= TCP_ROTATION_TOL_RAD,
+                f"TCP-vs-FK rotation differs by {math.degrees(ang):.2f} deg (tol {math.degrees(TCP_ROTATION_TOL_RAD):.0f}); "
+                "a rotational TCP offset invalidates the translation-only correction",
+                rotation_diff_rad=ang,
+            )
+        )
     return checks
 
 
@@ -681,6 +763,7 @@ def run_pendulum_osc(
     params_bundle: Optional[dict] = None,
     expected_payload_kg: Optional[float] = None,
     payload_unverifiable_ok: bool = False,
+    tcp_offset_in_flange_m=None,
 ) -> PendulumOscResult:
     if stage not in STAGES:
         raise ValueError(f"stage must be one of {STAGES}; got {stage!r}")
@@ -693,6 +776,9 @@ def run_pendulum_osc(
     if duration_s > MAX_DURATION_S:
         raise ValueError(f"duration_s {duration_s} > {MAX_DURATION_S} s cap (trace memory is bounded by it)")
     config = load_pendulum_osc_config(Path(config_path), stage=stage)
+    if tcp_offset_in_flange_m is not None:  # CLI override of hardware.tcp_offset_in_flange_m
+        config = replace(config, tcp_offset_in_flange_m=tuple(float(v) for v in _offset_vec(tcp_offset_in_flange_m)))
+    tcp_offset = _offset_vec(config.tcp_offset_in_flange_m)
     envelope = config.envelope_for(stage)
     payload_expected = check_motion_prerequisites(
         stage, config, calibration=calibration, params_bundle=params_bundle,
@@ -774,7 +860,8 @@ def run_pendulum_osc(
     try:
         link.connect(with_control=is_motion)
         sensor.start()
-        state0 = link.read_state()
+        raw_state0 = link.read_state()
+        state0 = _flange_state(raw_state0, tcp_offset)
         last_link_state = state0
         preflight = run_preflight(
             stage=stage,
@@ -792,7 +879,7 @@ def run_pendulum_osc(
         )
         # The preflight window is 0.5 s: everything below (x0, drift references, controller/cascade
         # reset) must come from state read AFTER it, and the arm must be at rest.
-        fresh = link.read_state()
+        fresh = _flange_state(link.read_state(), tcp_offset)
         last_link_state = fresh
         fresh_qd = float(np.max(np.abs(np.asarray(fresh.qd, dtype=np.float64))))
         fresh_checks = pose_checks(fresh, config, fk_fn, suffix="_fresh")
@@ -844,7 +931,9 @@ def run_pendulum_osc(
                     trips.append(("deadline", r))
 
                 t_read = monotonic_ns()
-                link_state = link.read_state()
+                raw_link_state = link.read_state()
+                raw_tcp = np.asarray(raw_link_state.tcp_pose, dtype=np.float64)
+                link_state = _flange_state(raw_link_state, tcp_offset)
                 last_link_state = link_state
                 if phases is not None:
                     phases.record("read_state_ns", monotonic_ns() - t_read)
@@ -874,6 +963,8 @@ def run_pendulum_osc(
                     "q": link_state.q.tolist(),
                     "qd": link_state.qd.tolist(),
                     "tcp_pose": tcp.tolist(),
+                    "tcp_pose_rtde": raw_tcp.tolist(),
+                    "flange_pose": tcp.tolist(),
                     "theta": theta,
                     "thetadot": thetadot,
                     "encoder_seq": None if latest is None else latest.seq,
@@ -1132,6 +1223,7 @@ def run_pendulum_osc(
         "would_have_tripped_log_only": would_trip,
         "dynamics_source": config.dynamics_source,
         "friction_comp": config.friction_comp,
+        "tcp_offset_in_flange_m": tcp_offset.tolist(),
         "t_switch_s": t_switch_s,
         "catch_achieved": catch_achieved,
         "max_abs_phi_up_after_switch": max_phi_up_after_switch if t_switch_s is not None else None,

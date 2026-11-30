@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
@@ -69,6 +70,9 @@ def parse_args(argv=None) -> argparse.Namespace:
                    help="expected rig payload (overrides pendulum.expected_payload_kg); REQUIRED for motion stages")
     p.add_argument("--payload-unverifiable-ok", action="store_true",
                    help="motion stages: proceed even if the robot payload cannot be read (logged loudly)")
+    p.add_argument("--tcp-offset-in-flange-m", type=float, nargs=3, default=None, metavar=("X", "Y", "Z"),
+                   help="PolyScope TCP position in the FLANGE frame (m); overrides hardware.tcp_offset_in_flange_m. "
+                   "Pose/guards/x are corrected to the flange. 0 0 0 = TCP is the flange.")
     p.add_argument("--output-dir", type=Path, default=None)
     p.add_argument("--i-understand-this-moves-the-robot", dest="motion_opt_in", action="store_true")
     p.add_argument("--yes", action="store_true", help="skip the typed MOVE confirmation (motion stages)")
@@ -86,13 +90,16 @@ def _resolve(path: Path | None, config_value: str | None) -> Path | None:
 
 
 def describe_plan(stage: str, config, envelope, duration_s: float, robot_ip: str) -> str:
+    off = [float(v) for v in config.tcp_offset_in_flange_m]
     lim, sc = envelope.move_limits, envelope.safety_cfg
     lines = [
         f"STAGE {stage}: {STAGE_BLURB[stage]}",
         f"  robot_ip={robot_ip}  duration={duration_s:.1f} s  loop=500 Hz  dynamics={config.dynamics_source}  "
         f"friction_comp={config.friction_comp}  coriolis_ff={config.coriolis_feedforward}",
-        "  pre-flight (before any torque): pose within 0.03 rad of pendulum.arm_q; PolyScope TCP offset is ZERO "
-        "(within 5 mm of flange FK); encoder clean for 0.5 s; robot safety status normal; pendulum start angle "
+        f"  TCP offset in flange frame (corrected out of every RTDE tcp_pose): {off} m"
+        + ("  [none: TCP assumed = flange]" if not any(off) else ""),
+        "  pre-flight (before any torque): pose within 0.03 rad of pendulum.arm_q; flange-corrected TCP within "
+        "5 mm of flange FK and TCP/FK rotation within 2 deg; encoder clean for 0.5 s; robot safety status normal; pendulum start angle "
         + ("(> 0.6 rad from upright)" if stage == "r3_catch" else "(within 15 deg of hanging)")
         + "; payload logged.",
     ]
@@ -143,6 +150,8 @@ def main(argv=None) -> int:
 
     try:
         config = load_pendulum_osc_config(args.config, stage=stage)
+        if args.tcp_offset_in_flange_m is not None:
+            config = replace(config, tcp_offset_in_flange_m=tuple(args.tcp_offset_in_flange_m))
         envelope = config.envelope_for(stage)
         robot_ip = args.robot_ip or config.robot_ip
         if not robot_ip:
@@ -206,6 +215,7 @@ def main(argv=None) -> int:
                 dynamics=objs.get("dynamics"), fk_fn=objs["fk_fn"], params_bundle=params,
                 expected_payload_kg=args.expected_payload_kg,
                 payload_unverifiable_ok=args.payload_unverifiable_ok,
+                tcp_offset_in_flange_m=config.tcp_offset_in_flange_m,
             )
     except KeyboardInterrupt:
         print(f"interrupted: torque zeroed and stop sent; artifacts in {output_dir}", file=sys.stderr)

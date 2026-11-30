@@ -148,6 +148,13 @@ hardware:
   # Needs a local dynamics source (satisfied above).
   coriolis_feedforward: true
   robot_ip: 172.16.71.77
+  # PolyScope TCP position expressed in the FLANGE frame (m). Measured on the real arm 2026-11-30
+  # (receive-only) at q=[-0.7897,-1.573,0.0005,1.5686,-0.0018,-0.0019]: RTDE tcp_pose xyz
+  # [-0.1872,-0.1863,0.8813] vs standard UR5e DH flange FK [-0.1644,-0.165,0.88]; offset in flange frame
+  # [-0.0010, 0.0013, 0.0312] m, rotation offset 0.26 deg (treated as zero). PolyScope TCP cannot be
+  # changed 2026-11-30; set to [0, 0, 0] if the TCP is later set to the flange. Every RTDE tcp_pose is
+  # corrected to the flange (p_flange = p_tcp - R @ offset) before x, guards, and pre-flight see it.
+  tcp_offset_in_flange_m: [-0.0010, 0.0013, 0.0312]
 
 pendulum:
   asset: assets/ur5e_pendulum/pendulum_attachment_realrod.xml

@@ -38,7 +38,23 @@ from hardware.local_dynamics import LocalMujocoDynamics, LocalPinocchioFastDynam
 from hardware.pendulum_encoder import PendulumSensorLimits, PendulumSensorMonitor  # noqa: E402
 from hardware.safety import NOISE_ROBUST_GUARD_OVERRIDES, UR5eSafetyLimits  # noqa: E402
 
-CONFIG = REPO / "config" / "ur5e_real_pendulum_goal1_osc.yaml"
+REAL_CONFIG = REPO / "config" / "ur5e_real_pendulum_goal1_osc.yaml"
+
+
+def _zero_offset_copy(src: Path) -> Path:
+    """The shipped YAML sets hardware.tcp_offset_in_flange_m (real PolyScope TCP). The fake links
+    here report tcp == flange, so the legacy scenarios run on a copy with that key removed
+    (== the previous behavior); the offset tests use REAL_CONFIG / explicit overrides."""
+    import tempfile
+
+    cfg = yaml.safe_load(src.read_text())
+    cfg["hardware"].pop("tcp_offset_in_flange_m", None)
+    out = Path(tempfile.mkdtemp(prefix="pot_cfg_")) / src.name
+    out.write_text(yaml.safe_dump(cfg))
+    return out
+
+
+CONFIG = _zero_offset_copy(REAL_CONFIG)
 ARM_Q = np.array([-2.3688, -2.1801, -1.8838, -0.7962, -1.5707963, 0.0206])
 HAVE_CASCADE = importlib.util.find_spec("controller_core.cartpole.goal1_cascade") is not None
 
@@ -893,3 +909,112 @@ def test_cli_duration_cap_and_default_bundle(forbid_connect, capsys):
     assert "--duration-s" in capsys.readouterr().err
     cfg = pot.load_pendulum_osc_config(CONFIG)
     assert cfg.params_json == "config/real_pendulum_goal1_params.json"  # item 14: default bundle unchanged
+
+
+# ------------------------------------------------------------------ PolyScope TCP -> flange correction
+MEAS_Q = np.array([-0.7897, -1.573, 0.0005, 1.5686, -0.0018, -0.0019])
+MEAS_TCP = np.array([-0.1872, -0.1863, 0.8813, 1.4824, -0.6152, -0.624])
+MEAS_OFFSET = np.array([-0.0010, 0.0013, 0.0312])
+MEAS_DH_FLANGE = np.array([-0.1644, -0.165, 0.88])
+
+
+def test_tcp_to_flange_roundtrip_matches_fk_and_dh_within_tol(fk):
+    flange = pot.tcp_pose_to_flange_pose(MEAS_TCP, MEAS_OFFSET)
+    # sim site vs measured data: 1.11 mm (inputs are rounded to 0.1 mm); well inside the 5 mm pre-flight tol
+    assert np.linalg.norm(flange[:3] - fk(MEAS_Q)) < 1.5e-3
+    assert np.linalg.norm(flange[:3] - MEAS_DH_FLANGE) < 1e-3
+    np.testing.assert_array_equal(flange[3:], MEAS_TCP[3:])  # rotation untouched
+    # raw (uncorrected) TCP really is ~31 mm off
+    assert np.linalg.norm(MEAS_TCP[:3] - fk(MEAS_Q)) > 0.025
+
+
+def test_tcp_to_flange_inverse_with_nontrivial_rotation():
+    pose = np.array([0.1, -0.2, 0.5, 0.3, -0.9, 0.4])
+    off = np.array([0.01, -0.02, 0.03])
+    fl = pot.tcp_pose_to_flange_pose(pose, off)
+    np.testing.assert_allclose(fl[:3] + pot.rotvec_to_matrix(pose[3:]) @ off, pose[:3], atol=1e-12)
+
+
+def _read_link_state(link):
+    link.connect(with_control=False)
+    return link.read_state()
+
+
+def test_offset_configured_passes_preflight_and_all_consumers_see_flange(tmp_path, fk, dyn, monkeypatch):
+    off = (-0.0010, 0.0013, 0.0312)  # fake link has R = I, so world offset == flange-frame offset
+    link = make_link(fk, tcp_offset=off)
+    starts = []
+    orig = pot.CartesianMoveMonitor.set_start
+
+    def spy(self, pose, *a, **k):
+        starts.append(np.asarray(pose, dtype=float).copy())
+        return orig(self, pose, *a, **k)
+
+    monkeypatch.setattr(pot.CartesianMoveMonitor, "set_start", spy)
+    res = run("r1_shadow", link, FakeSensor(), CONFIG, tmp_path, dyn=dyn, fk=fk, tcp_offset_in_flange_m=off)
+    assert res.ok, res.reason
+    assert res.summary["preflight"]["ok"]
+    flange = fk(ARM_Q)
+    np.testing.assert_allclose(res.summary["initial_ee_pos"], flange, atol=1e-9)           # safety/drift refs
+    np.testing.assert_allclose(starts[0][:3], flange, atol=1e-9)                           # move monitor start
+    assert res.summary["tcp_offset_in_flange_m"] == pytest.approx(list(off))
+    row = [json.loads(l) for l in (tmp_path / "out" / "trace.jsonl").read_text().splitlines()][0]
+    np.testing.assert_allclose(row["flange_pose"][:3], flange, atol=1e-9)
+    np.testing.assert_allclose(row["tcp_pose_rtde"][:3], flange + np.asarray(off), atol=1e-9)
+    assert row["x_cart"] == pytest.approx(flange[0], abs=1e-9)
+    np.testing.assert_allclose(row["ee_pos"], flange, atol=1e-9)                           # compose_robot_state
+
+
+def test_offset_via_yaml_default_without_override(tmp_path, fk, dyn):
+    link = make_link(fk, tcp_offset=tuple(pot.load_pendulum_osc_config(REAL_CONFIG).tcp_offset_in_flange_m))
+    res = run("r1_shadow", link, FakeSensor(), REAL_CONFIG, tmp_path, dyn=dyn, fk=fk)
+    assert res.ok, res.reason
+
+
+def test_no_offset_configured_refuses_and_prints_implied_offset(tmp_path, fk, dyn):
+    link = make_link(fk, tcp_offset=(-0.0010, 0.0013, 0.0312))
+    res = run("r2_damp", link, FakeSensor(), CONFIG, tmp_path, dyn=dyn, fk=fk)
+    assert not res.ok and "tcp_offset_zero" in res.reason and "FLANGE" in res.reason
+    chk = [c for c in res.summary["preflight"]["checks"] if c["name"] == "tcp_offset_zero"][0]
+    assert chk["implied_tcp_offset_in_flange_m"][2] == pytest.approx(0.0312, abs=1e-6)
+    assert "0.0312" in res.reason and link.log["torque"] == []
+
+
+def test_zero_offset_is_byte_identical_to_legacy(tmp_path, fk, dyn):
+    st = _read_link_state(make_link(fk))
+    assert pot._flange_state(st, (0.0, 0.0, 0.0)) is st
+    assert pot._flange_state(st, None) is st
+    r1 = run("r1_shadow", make_link(fk), FakeSensor(), CONFIG, tmp_path / "a", dyn=dyn, fk=fk)
+    r2 = run("r1_shadow", make_link(fk), FakeSensor(), CONFIG, tmp_path / "b", dyn=dyn, fk=fk,
+             tcp_offset_in_flange_m=(0.0, 0.0, 0.0))
+    assert r1.ok and r2.ok
+    assert r1.summary["initial_ee_pos"] == r2.summary["initial_ee_pos"] == fk(ARM_Q).tolist()
+    row1 = json.loads((tmp_path / "a" / "out" / "trace.jsonl").read_text().splitlines()[0])
+    assert row1["tcp_pose"] == row1["tcp_pose_rtde"] == row1["flange_pose"]
+
+
+def test_rotation_mismatch_over_2deg_refuses(tmp_path, fk, dyn):
+    def fk_rot(angle_deg):
+        f = lambda q: fk(q)  # noqa: E731
+        c, sn = np.cos(np.radians(angle_deg)), np.sin(np.radians(angle_deg))
+        f.rotation = lambda q: np.array([[c, -sn, 0.0], [sn, c, 0.0], [0.0, 0.0, 1.0]])
+        return f
+
+    ok = run("r1_shadow", make_link(fk), FakeSensor(), CONFIG, tmp_path / "ok", dyn=dyn, fk=fk_rot(1.0))
+    assert ok.ok, ok.reason  # fake link reports identity rotation; 1 deg < 2 deg tol
+    bad = run("r2_damp", make_link(fk), FakeSensor(), CONFIG, tmp_path / "bad", dyn=dyn, fk=fk_rot(5.0))
+    assert not bad.ok and "tcp_rotation_matches_fk" in bad.reason
+
+
+def test_yaml_offset_reparsed_through_loader():
+    cfg = pot.load_pendulum_osc_config(REAL_CONFIG)
+    assert cfg.tcp_offset_in_flange_m == pytest.approx((-0.0010, 0.0013, 0.0312))
+    assert pot.load_pendulum_osc_config(CONFIG).tcp_offset_in_flange_m == (0.0, 0.0, 0.0)  # missing key -> zero
+
+
+def test_cli_offset_override_reaches_plan(forbid_connect, capsys):
+    import ur5e_pendulum_osc as cli
+
+    rc = cli.main(["--stage", "r0_receive", "--duration-s", "1", "--dry-run", "--config", str(CONFIG),
+                   "--tcp-offset-in-flange-m", "0.001", "0.002", "0.03"])
+    assert rc == 0 and "[0.001, 0.002, 0.03]" in capsys.readouterr().out

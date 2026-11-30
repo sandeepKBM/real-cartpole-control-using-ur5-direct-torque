@@ -26,6 +26,16 @@ HEIGHT_ALPHA_0_5_Q = (0.5 * ACTIVE_ORIGIN_Q + 0.5 * LOWER_B_Q).astype(np.float64
 HEIGHT_ALPHA_0_5_CLEARANCE_Q = HEIGHT_ALPHA_0_5_Q.copy()
 HEIGHT_ALPHA_0_5_CLEARANCE_Q[0] = -0.7853981633974483
 
+# Goal 1 cart-pole start pose: ARM_Q0 with wrist_2 = -90 deg (cond(J) ~7.2), used with
+# assets/ur5e_pendulum/pendulum_attachment_realrod.xml (local-X hinge, horizontal here).
+# Same values as config/ur5e_real_pendulum_goal1_osc.yaml pendulum.arm_q. shoulder_pan is
+# -135.7 deg, NOT the -45 deg wall-clearance rotation above: confirm real clearance
+# visually before the first move. Sim: flange at base-frame (-0.519, -0.318, 0.283) m,
+# rod tip >= 0.197 m above the base plane along a joint-linear moveJ from straight-up.
+GOAL1_W2NEG90_Q = np.array(
+    [-2.3688, -2.1801, -1.8838, -0.7962, -1.5707963267948966, 0.0206], dtype=np.float64
+)
+
 
 # height_alpha=0.5 with wrist_2 nudged off exactly 0 (added 2026-08-02). HEIGHT_ALPHA_0_5_Q
 # sits exactly at wrist_2=0, the UR-family wrist singularity (cond(full 6x6 J) ~7.28e16 at
