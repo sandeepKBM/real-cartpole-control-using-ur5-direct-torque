@@ -1,0 +1,1191 @@
+"""Real Goal 1 cart-pole loop: Goal1 cascade + plain OSC + ``directTorque()``.
+
+Staged real-rig runner (stages in ``controller_core.cartpole.real_contracts.STAGES``):
+
+* ``r0_receive``  RTDE receive-only + encoder logging. Control interface never opened.
+* ``r1_shadow``   500 Hz loop computes cascade + OSC torque every cycle, SENDS NOTHING
+                  (control interface never opened; J/M from local Pinocchio). Every guard
+                  is evaluated in log-only mode (what WOULD have tripped is recorded).
+* ``r2_damp`` / ``r3_catch`` / ``r3_flip_hold``  live torque. Require ``motion_opt_in``
+                  (refused BEFORE any connection), pre-flight checks, armed encoder monitor
+                  and the extra pendulum guards below.
+
+The cycle skeleton is copied from
+``hardware/direct_torque_transport.py::run_x_transport_direct_torque`` (that file is not
+modified). Frames: sim world == UR base frame, so ``tcp_pose[0]`` IS the sim cart ``x``
+provided the PolyScope TCP offset is zero -- verified in pre-flight.
+
+Guards in motion stages (each a separate reason string, each trips the one-way ``EStopLatch``):
+the three standard monitors (``ImpedanceSafetyMonitor``, ``CartesianMoveMonitor``, deadline,
+stale-state, robot safety bits) built from the STAGE ENVELOPE in the YAML, plus
+``pendulum_sensor:`` (encoder monitor), ``drive_travel``, ``pendulum_fell``,
+``damp_pumping`` (r2 only), ``tip_floor`` and ``estimator_not_ready``. ``r3_catch`` ends
+cleanly with ``catch_timeout`` if the pendulum never enters the capture band.
+"""
+from __future__ import annotations
+
+import contextlib
+import gc
+import json
+import math
+import signal
+import time
+import traceback
+from collections import deque
+from dataclasses import dataclass, field, fields, replace
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+import numpy as np
+import yaml
+
+from controller_core.cartpole.real_contracts import (
+    CONTRACT_VERSION,
+    MOTION_STAGES,
+    STAGES,
+    CascadeOutput,
+    PendulumCalibration,
+)
+from controller_core.dynamics_residual import joint_acceleration_residual, predict_joint_acceleration
+from controller_core.model_dynamics import PinocchioUR5eDynamics
+from controller_core.safety import ImpedanceSafetyConfig, ImpedanceSafetyMonitor
+from controller_core.x_axis_cartesian_impedance import (
+    CartesianImpedanceConfig,
+    XAxisCartesianImpedanceController,
+)
+from observability.run_logger import RunLogger
+
+from .joint_accel_estimator import JointAccelEstimator
+from .latency import PhaseLatencyRecorder
+from .link import RTDEStateError
+from .local_dynamics import LocalMujocoDynamics, LocalPinocchioFastDynamics, normalize_dynamics_source
+from .safety import (
+    CartesianMoveLimits,
+    CartesianMoveMonitor,
+    DeadlineMonitor,
+    EStopLatch,
+    StaleStateMonitor,
+    UR5eSafetyLimits,
+    is_robot_safety_normal,
+)
+from .timing import TimingTracker, monotonic_ns
+from .transport_common import impedance_safety_config_from_section
+
+#: Pre-flight thresholds (user-specified for the real rig).
+POSE_TOL_RAD = 0.03
+TCP_OFFSET_TOL_M = 0.005
+HANGING_TOL_RAD = math.radians(15.0)
+CATCH_MIN_PHI_UP_RAD = 0.6
+ENCODER_PREFLIGHT_WINDOW_S = 0.5
+ENCODER_PREFLIGHT_MIN_SAMPLES = 50
+#: Re-read RTDE state after the (0.5 s) encoder preflight window; the arm must be at rest.
+FRESH_QD_TOL_RADPS = 0.02
+#: Longest run accepted (bounds trace memory: every cycle is buffered until exit).
+MAX_DURATION_S = 120.0
+DEFAULT_PAYLOAD_TOL_KG = 0.05
+DEFAULT_OMEGA_TOL_FRAC = 0.05
+FLIP_HOLD_NOT_ROBUST_MSG = (
+    'r3_flip_hold refused: the params bundle does not have "flip_hold_validated_robust": true. '
+    "The sim swing-up rides the 0.25 rad orientation guard with 1% margin and fails under realistic "
+    "sensing latency; use a robust-validated bundle (e.g. config/real_pendulum_goal1_params_robust.json)."
+)
+
+_SAFETY_KEYS = frozenset(
+    {
+        "max_abs_y_drift_m",
+        "max_abs_z_drift_m",
+        "max_abs_orthogonal_drift_m",
+        "max_orientation_error_rad",
+        "max_joint_velocity_radps",
+    }
+)
+_MOVE_KEYS = frozenset(f.name for f in fields(CartesianMoveLimits))
+_EXTRA_KEYS = frozenset(
+    {
+        "max_drive_travel_m",
+        "fall_phi_rad",
+        "min_tip_z_m",
+        "catch_timeout_s",
+        "damp_energy_ratio",
+        "damp_energy_window_s",
+        "damp_energy_floor_j",
+    }
+)
+
+
+def _wrap_pi(a: float) -> float:
+    return float((a + math.pi) % (2.0 * math.pi) - math.pi)
+
+
+def _np_default(obj: Any) -> Any:
+    if isinstance(obj, np.generic):
+        return obj.item()
+    if isinstance(obj, np.ndarray):
+        return obj.tolist()
+    if isinstance(obj, Path):
+        return str(obj)
+    raise TypeError(f"not JSON serializable: {type(obj).__name__}")
+
+
+# ----------------------------------------------------------------------------------------
+# Config
+# ----------------------------------------------------------------------------------------
+@dataclass(frozen=True)
+class StageEnvelope:
+    """Guard thresholds for one stage, built from the YAML ``envelopes:`` section."""
+
+    safety_cfg: ImpedanceSafetyConfig
+    move_limits: CartesianMoveLimits
+    max_drive_travel_m: Optional[float] = None
+    fall_phi_rad: float = 0.7
+    min_tip_z_m: Optional[float] = None
+    catch_timeout_s: Optional[float] = None
+    damp_energy_ratio: float = 1.3
+    damp_energy_window_s: float = 0.6
+    damp_energy_floor_j: float = 1.0e-3
+    raw: dict = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class PendulumOscConfig:
+    impedance_cfg: CartesianImpedanceConfig
+    controller_safety_raw: dict
+    frequency_hz: float
+    dynamics_source: str
+    friction_comp: bool
+    coriolis_feedforward: bool
+    robot_ip: Optional[str]
+    arm_q: np.ndarray
+    asset: Optional[str]
+    params_json: Optional[str]
+    rod_length_m: float
+    hinge_offset_z_m: float
+    expected_payload_kg: Optional[float]
+    envelopes_raw: dict
+    raw: dict
+    payload_tolerance_kg: float = DEFAULT_PAYLOAD_TOL_KG
+    omega_tolerance_frac: float = DEFAULT_OMEGA_TOL_FRAC
+    dynamics_source_requested: str = "auto"
+
+    def envelope_for(self, stage: str) -> StageEnvelope:
+        return build_stage_envelope(self.controller_safety_raw, self.envelopes_raw.get(stage) or {})
+
+
+def build_stage_envelope(controller_safety_raw: dict, env_raw: dict) -> StageEnvelope:
+    unknown = set(env_raw) - _SAFETY_KEYS - _MOVE_KEYS - _EXTRA_KEYS
+    if unknown:
+        raise ValueError(f"unknown envelope keys {sorted(unknown)}")
+    merged_safety = dict(controller_safety_raw or {})
+    merged_safety.update({k: v for k, v in env_raw.items() if k in _SAFETY_KEYS})
+    safety_cfg = impedance_safety_config_from_section(merged_safety)
+    limits = CartesianMoveLimits.from_impedance_safety_config(safety_cfg)
+    move_over = {k: v for k, v in env_raw.items() if k in _MOVE_KEYS}
+    typed: dict[str, Any] = {}
+    for k, v in move_over.items():
+        cur = getattr(limits, k)
+        typed[k] = bool(v) if isinstance(cur, bool) else (int(v) if isinstance(cur, int) else float(v))
+    if typed:
+        limits = replace(limits, **typed)
+    kw: dict[str, Any] = {}
+    for k in _EXTRA_KEYS:
+        if k in env_raw and env_raw[k] is not None:
+            kw[k] = float(env_raw[k])
+    return StageEnvelope(safety_cfg=safety_cfg, move_limits=limits, raw=dict(env_raw), **kw)
+
+
+def resolve_dynamics_source(requested: str) -> str:
+    """``auto`` -> ``local_pinocchio`` if pinocchio imports, else ``local`` (MuJoCo-backed)."""
+    req = str(requested).strip().lower()
+    if req != "auto":
+        return normalize_dynamics_source(req)
+    try:
+        import pinocchio  # noqa: F401
+    except Exception:  # noqa: BLE001 - ImportError or a broken install
+        return "local"
+    return "local_pinocchio"
+
+
+def load_pendulum_osc_config(config_path: Path, stage: Optional[str] = None) -> PendulumOscConfig:
+    cfg = yaml.safe_load(Path(config_path).read_text(encoding="utf-8")) or {}
+    ctrl = cfg.get("controller", {}) or {}
+    hw = cfg.get("hardware", {}) or {}
+    pend = cfg.get("pendulum", {}) or {}
+    arm_q = np.asarray(pend.get("arm_q", []), dtype=np.float64).reshape(-1)
+    if arm_q.shape[0] != 6:
+        raise ValueError("config pendulum.arm_q must have 6 entries")
+    frequency_hz = float(hw.get("rtde_frequency_hz", 500.0))
+    if abs(frequency_hz - 500.0) > 1.0:
+        raise ValueError(f"direct_torque loop expects ~500 Hz; config requested {frequency_hz}")
+    payload = pend.get("expected_payload_kg")
+    requested = str(hw.get("dynamics_source", "auto")).strip().lower()
+    if requested == "rtde" and (stage is None or stage in MOTION_STAGES):
+        raise ValueError(
+            "hardware.dynamics_source=rtde is not supported by the pendulum loop in a motion stage "
+            "(no RTDE J/M path here); use local, local_pinocchio or auto"
+        )
+    return PendulumOscConfig(
+        impedance_cfg=CartesianImpedanceConfig.from_controller_yaml_section(ctrl),
+        controller_safety_raw=dict(ctrl.get("safety", {}) or {}),
+        frequency_hz=frequency_hz,
+        dynamics_source=resolve_dynamics_source(requested),
+        friction_comp=bool(hw.get("friction_comp", True)),
+        coriolis_feedforward=bool(hw.get("coriolis_feedforward", False)),
+        robot_ip=hw.get("robot_ip"),
+        arm_q=arm_q,
+        asset=pend.get("asset"),
+        params_json=pend.get("params_json"),
+        rod_length_m=float(pend.get("rod_length_m", 0.12)),
+        hinge_offset_z_m=float(pend.get("hinge_offset_z_m", 0.0)),
+        expected_payload_kg=None if payload is None else float(payload),
+        envelopes_raw=dict(cfg.get("envelopes", {}) or {}),
+        raw=cfg,
+        payload_tolerance_kg=float(pend.get("payload_tolerance_kg", DEFAULT_PAYLOAD_TOL_KG)),
+        omega_tolerance_frac=float(pend.get("omega_tolerance_frac", DEFAULT_OMEGA_TOL_FRAC)),
+        dynamics_source_requested=requested,
+    )
+
+
+# ----------------------------------------------------------------------------------------
+# Params bundle -> cascade factory / estimator (lazy imports of the parallel WPs)
+# ----------------------------------------------------------------------------------------
+STAGE_CASCADE_MODE = {
+    "r1_shadow": "flip_hold",
+    "r2_damp": "damp",
+    "r3_catch": "catch_only",
+    "r3_flip_hold": "flip_hold",
+}
+
+
+def _numeric(d: dict) -> dict:
+    """Drop non-numeric annotation keys (e.g. 'provenance') from a bundle section."""
+    return {k: v for k, v in d.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
+
+
+def load_params_bundle(path: Path) -> dict:
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def cascade_factory_from_params(
+    params: dict, calibration: PendulumCalibration, dt: float = 1.0 / 500.0
+) -> Callable[[str], Any]:
+    """Return ``factory(mode) -> Goal1Cascade`` (imported lazily; WP-B module)."""
+    if abs(float(params["hanging_angle_sim"]) - float(calibration.hanging_angle_sim)) > 1e-6:
+        raise ValueError("params bundle hanging_angle_sim != calibration.hanging_angle_sim")
+    if abs(float(params["inverted_angle_sim"]) - float(calibration.inverted_angle_sim)) > 1e-6:
+        raise ValueError("params bundle inverted_angle_sim != calibration.inverted_angle_sim")
+
+    def factory(mode: str):
+        from controller_core.cartpole.goal1_cascade import Goal1Cascade
+
+        c, lqr, sw = params["constants"], params["lqr"], params["switch"]
+        return Goal1Cascade(
+            hanging_angle=calibration.hanging_angle_sim,
+            inverted_angle=calibration.inverted_angle_sim,
+            omega=c["omega"],
+            i_pivot=c["i_pivot"],
+            mgr=c["mgr"],
+            e_top=c["e_top"],
+            swingup=_numeric(params["swingup"]),
+            K=lqr["K"],
+            lqr_a_max=lqr["a_max"],
+            v_max=lqr["v_max"],
+            s_switch=sw["s_switch"],
+            phi_switch_max_rad=sw["phi_switch_max_rad"],
+            dt=dt,
+            mode=mode,
+            damp=None if params.get("damp") is None else _numeric(params["damp"]),
+        )
+
+    return factory
+
+
+def estimator_from_params(params: dict):
+    from controller_core.cartpole.velocity_estimators import CausalLSSlope
+
+    est = params.get("estimator", {}) or {}
+    return CausalLSSlope(n=int(est.get("n", 8)), order=int(est.get("order", 1)))
+
+
+# ----------------------------------------------------------------------------------------
+# Result + pre-flight
+# ----------------------------------------------------------------------------------------
+@dataclass
+class PendulumOscResult:
+    ok: bool
+    reason: str
+    summary: dict[str, Any]
+    trace_path: Optional[Path]
+    output_dir: Optional[Path]
+    stage: str
+
+
+def _default_fk_fn() -> Callable[[np.ndarray], np.ndarray]:
+    from .local_dynamics import LocalMujocoDynamics
+
+    dyn = LocalMujocoDynamics()
+    return lambda q: np.asarray(dyn.fk_and_jacobian(q)[0], dtype=np.float64)
+
+
+def _check(name: str, ok: bool, detail: str, **extra: Any) -> dict:
+    return {"name": name, "ok": bool(ok), "detail": detail, **extra}
+
+
+class _EncoderFeed:
+    """Drains new encoder samples in order, feeds the estimator, buffers the log."""
+
+    def __init__(self, sensor, estimator, calibration, rows: list[dict]) -> None:
+        self.sensor = sensor
+        self.estimator = estimator
+        self.calibration = calibration
+        self.rows = rows
+        self.last_seq: Optional[int] = None
+        self.last_counts: Optional[float] = None
+        self.last_rate_counts: Optional[float] = None
+        self.last_t_ard_us: Optional[int] = None
+        self.n_clock_stalls = 0
+        self.n_new_total = 0
+
+    def poll(self):
+        """Return (latest_sample, n_new_this_poll)."""
+        latest = self.sensor.latest()
+        drain = getattr(self.sensor, "drain", None)
+        if drain is not None:
+            new = list(drain())
+        else:
+            new = [latest] if (latest is not None and latest.seq != self.last_seq) else []
+        for s in new:
+            if not getattr(s, "ok", True):
+                continue
+            self.last_seq = s.seq
+            self.last_counts = float(s.counts_unwrapped)
+            if self.estimator is not None:
+                if self.last_t_ard_us is not None and s.t_ard_us <= self.last_t_ard_us:
+                    # NEW seq but the Arduino clock did not advance (reset / stuck): the window is
+                    # not a time series any more. Never keep serving the last rate.
+                    self.n_clock_stalls += 1
+                    self.estimator.reset()
+                    rate = None
+                else:
+                    rate = self.estimator.update(s.t_ard_us * 1e-6, s.counts_unwrapped)
+                # None must propagate (estimator_not_ready trip), not leave a stale rate behind.
+                self.last_rate_counts = None if rate is None else float(rate)
+            self.last_t_ard_us = s.t_ard_us
+            self.rows.append(
+                {
+                    "seq": s.seq,
+                    "t_ard_us": s.t_ard_us,
+                    "t_rx_ns": s.t_rx_ns,
+                    "pos14": s.pos14,
+                    "counts_unwrapped": s.counts_unwrapped,
+                }
+            )
+        self.n_new_total += len(new)
+        if latest is not None and (self.last_counts is None):
+            self.last_counts = float(latest.counts_unwrapped)
+        return latest, len(new)
+
+    def theta_thetadot(self):
+        if self.calibration is None or self.last_counts is None:
+            return None, None
+        theta = self.calibration.theta_sim(self.last_counts)
+        thetadot = (
+            None
+            if self.last_rate_counts is None
+            else self.calibration.thetadot_sim(self.last_rate_counts)
+        )
+        return float(theta), None if thetadot is None else float(thetadot)
+
+
+def pose_checks(state, config: PendulumOscConfig, fk_fn: Callable[[np.ndarray], np.ndarray], suffix: str = "") -> list[dict]:
+    """Pose-vs-``arm_q`` and PolyScope-TCP-offset checks on one RTDE state snapshot."""
+    checks: list[dict] = []
+    dq = float(np.max(np.abs(np.asarray(state.q) - config.arm_q)))
+    checks.append(
+        _check("pose" + suffix, dq <= POSE_TOL_RAD, f"max|q-arm_q|={dq:.4f} rad (tol {POSE_TOL_RAD})", max_dq_rad=dq)
+    )
+    flange = np.asarray(fk_fn(np.asarray(state.q, dtype=np.float64)), dtype=np.float64).reshape(3)
+    off = float(np.linalg.norm(np.asarray(state.tcp_pose[:3]) - flange))
+    checks.append(
+        _check(
+            "tcp_offset_zero" + suffix,
+            off <= TCP_OFFSET_TOL_M,
+            f"|tcp_pose[:3]-FK_flange(q)|={off * 1e3:.2f} mm (tol {TCP_OFFSET_TOL_M * 1e3:.0f} mm)"
+            + ("" if off <= TCP_OFFSET_TOL_M else "; set the PolyScope TCP to the FLANGE (zero offset)"),
+            offset_m=off,
+        )
+    )
+    return checks
+
+
+def payload_check(
+    link,
+    *,
+    is_motion: bool,
+    expected_payload_kg: Optional[float],
+    tolerance_kg: float,
+    unverifiable_ok: bool,
+) -> dict:
+    """Compare the robot's configured payload mass with the expected rig payload.
+
+    Motion stages: FAIL on mismatch, on a read error, and when no ``getPayload()`` is exposed
+    (unless ``unverifiable_ok``, which is logged loudly). r0/r1: log only (always ok).
+    """
+    info: dict[str, Any] = {"expected_payload_kg": expected_payload_kg, "tolerance_kg": tolerance_kg}
+    values: dict[str, Any] = {}
+    for iface_name in ("_receive", "_control"):
+        iface = getattr(link, iface_name, None)
+        for name in ("getPayload", "getPayloadCog"):
+            fn = getattr(iface, name, None)
+            if fn is None or name in values:
+                continue
+            try:
+                values[name] = fn()
+            except Exception as exc:  # noqa: BLE001
+                values[name] = f"error: {exc!r}"
+    info.update(values)
+    if not is_motion:
+        return _check("payload_logged", True, "logged only (not a motion stage)", **info)
+    raw = values.get("getPayload")
+    if raw is None:
+        if unverifiable_ok:
+            msg = "robot payload NOT readable (no getPayload()); proceeding ONLY because --payload-unverifiable-ok"
+            print(f"[pendulum_osc] WARNING: {msg}", flush=True)
+            return _check("payload", True, msg, unverifiable=True, **info)
+        return _check(
+            "payload", False,
+            "robot payload not readable (no getPayload() exposed); verify it by hand, then pass --payload-unverifiable-ok",
+            unverifiable=True, **info,
+        )
+    try:
+        measured = float(raw)
+    except (TypeError, ValueError):
+        return _check("payload", False, f"getPayload() returned {raw!r}", **info)
+    ok = expected_payload_kg is not None and abs(measured - expected_payload_kg) <= tolerance_kg
+    return _check(
+        "payload", ok,
+        f"robot payload {measured:.3f} kg vs expected {expected_payload_kg} kg (tol {tolerance_kg} kg)",
+        measured_payload_kg=measured, **info,
+    )
+
+
+def run_preflight(
+    *,
+    stage: str,
+    state0,
+    link,
+    config: PendulumOscConfig,
+    feed: _EncoderFeed,
+    sensor_monitor,
+    sensor,
+    fk_fn: Callable[[np.ndarray], np.ndarray],
+    calibration: Optional[PendulumCalibration],
+    encoder_window_s: float = ENCODER_PREFLIGHT_WINDOW_S,
+    expected_payload_kg: Optional[float] = None,
+    payload_unverifiable_ok: bool = False,
+) -> dict:
+    checks: list[dict] = pose_checks(state0, config, fk_fn)
+
+    t_end = time.monotonic() + float(encoder_window_s)
+    n0 = feed.n_new_total
+    reason = None
+    while time.monotonic() < t_end:
+        latest, _ = feed.poll()
+        r = sensor_monitor.record(latest, monotonic_ns(), sensor.stats())
+        if r is not None:
+            reason = r
+            break
+        time.sleep(0.001)
+    n_samples = feed.n_new_total - n0
+    last = getattr(sensor_monitor, "last_reason", None)
+    enc_ok = reason is None and last is None and n_samples >= ENCODER_PREFLIGHT_MIN_SAMPLES
+    checks.append(
+        _check(
+            "encoder_clean",
+            enc_ok,
+            f"{n_samples} samples in {encoder_window_s:.2f} s, monitor reason={reason or last}",
+            n_samples=n_samples,
+        )
+    )
+
+    checks.append(
+        _check(
+            "robot_safety_status",
+            is_robot_safety_normal(state0.safety_status),
+            f"safety_status={state0.safety_status}",
+        )
+    )
+
+    theta, _ = feed.theta_thetadot()
+    if calibration is None or theta is None:
+        checks.append(_check("pendulum_start_angle", True, "skipped (no calibration / no sample)", skipped=True))
+    else:
+        phi_sw = _wrap_pi(theta - calibration.hanging_angle_sim)
+        phi_up = _wrap_pi(theta - calibration.inverted_angle_sim)
+        if stage == "r3_catch":
+            ok = abs(phi_up) > CATCH_MIN_PHI_UP_RAD
+            detail = f"|phi_up|={abs(phi_up):.3f} rad must be > {CATCH_MIN_PHI_UP_RAD} (pendulum not yet presented)"
+        else:
+            ok = abs(phi_sw) <= HANGING_TOL_RAD
+            detail = f"|phi_sw|={math.degrees(abs(phi_sw)):.1f} deg must be <= 15 (hanging at rest)"
+        checks.append(_check("pendulum_start_angle", ok, detail, phi_sw=phi_sw, phi_up=phi_up))
+
+    checks.append(
+        payload_check(
+            link,
+            is_motion=stage in MOTION_STAGES,
+            expected_payload_kg=expected_payload_kg,
+            tolerance_kg=config.payload_tolerance_kg,
+            unverifiable_ok=payload_unverifiable_ok,
+        )
+    )
+
+    return {"ok": all(c["ok"] for c in checks), "checks": checks}
+
+
+def check_motion_prerequisites(
+    stage: str,
+    config: PendulumOscConfig,
+    *,
+    calibration: Optional[PendulumCalibration],
+    params_bundle: Optional[dict],
+    expected_payload_kg: Optional[float],
+) -> Optional[float]:
+    """Refusals that need no connection. Returns the effective expected payload (kg).
+
+    Used by the loop AND by the CLI ``--dry-run`` so a dry run fails exactly where a real run would.
+    """
+    if stage not in MOTION_STAGES:
+        return expected_payload_kg if expected_payload_kg is not None else config.expected_payload_kg
+    payload = expected_payload_kg if expected_payload_kg is not None else config.expected_payload_kg
+    if payload is None:
+        raise ValueError(
+            "motion stages require the expected rig payload: set pendulum.expected_payload_kg in the YAML "
+            "or pass --expected-payload-kg (weigh the tool-changer + rod)"
+        )
+    if calibration is None or calibration.omega_measured_radps is None:
+        raise ValueError(
+            "motion stages require calibration.omega_measured_radps (free-swing omega from "
+            "tools/pendulum_calibrate.py); it is not set"
+        )
+    if params_bundle is None:
+        raise ValueError("motion stages require the params bundle (model omega, validation flags)")
+    omega_model = float(params_bundle["constants"]["omega"])
+    omega_meas = float(calibration.omega_measured_radps)
+    rel = abs(omega_meas - omega_model) / omega_model
+    print(
+        f"[pendulum_osc] model-vs-real omega gate: measured {omega_meas:.4f} rad/s vs bundle "
+        f"{omega_model:.4f} rad/s (rel diff {rel:.3%}, tol {config.omega_tolerance_frac:.1%})",
+        flush=True,
+    )
+    if rel > config.omega_tolerance_frac:
+        raise ValueError(
+            f"model-vs-real gate: measured omega {omega_meas:.4f} rad/s differs from the bundle's "
+            f"{omega_model:.4f} rad/s by {rel:.1%} > {config.omega_tolerance_frac:.1%}; the bundle's physics "
+            "does not describe this rod -- re-derive the bundle"
+        )
+    if stage == "r3_flip_hold" and params_bundle.get("flip_hold_validated_robust") is not True:
+        raise ValueError(FLIP_HOLD_NOT_ROBUST_MSG)
+    return payload
+
+
+@contextlib.contextmanager
+def termination_signal_handlers():
+    """SIGTERM/SIGHUP raise :class:`TerminationSignal` once so the loop's ``finally`` runs
+    (zero torque, stop, sensor close). Previous handlers are restored on exit. Main thread only."""
+    fired = {"n": 0}
+
+    def handler(signum, frame):  # noqa: ARG001
+        fired["n"] += 1
+        if fired["n"] == 1:  # idempotent: a repeat must not interrupt the cleanup itself
+            raise TerminationSignal(signal.Signals(signum).name)
+
+    previous = {}
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        previous[sig] = signal.signal(sig, handler)
+    try:
+        yield
+    finally:
+        for sig, prev in previous.items():
+            signal.signal(sig, prev)
+
+
+class TerminationSignal(Exception):
+    """Raised from the SIGTERM/SIGHUP handler."""
+
+
+# ----------------------------------------------------------------------------------------
+# Main loop
+# ----------------------------------------------------------------------------------------
+def build_dynamics(source: str):
+    """J/M(/C) provider. ``local`` = MuJoCo-backed (supports Coriolis via qfrc_bias differencing),
+    ``local_pinocchio`` = Pinocchio-backed (needs ``pinocchio``; ImportError propagates)."""
+    if source == "local":
+        return LocalMujocoDynamics()
+    if source == "local_pinocchio":
+        return LocalPinocchioFastDynamics()
+    raise ValueError(f"no local dynamics provider for dynamics_source={source!r}")
+
+
+_build_dynamics = build_dynamics  # back-compat name
+
+
+def construct_run_objects(stage: str, config: PendulumOscConfig, *, cascade_factory=None, estimator=None) -> dict:
+    """Build every object a real run would build (dynamics, FK, controller, cascade, encoder monitor,
+    stage monitors) WITHOUT connecting to anything. ``--dry-run`` calls this so it fails where a run would."""
+    from .pendulum_encoder import PendulumSensorLimits, PendulumSensorMonitor
+
+    is_motion = stage in MOTION_STAGES
+    envelope = config.envelope_for(stage)
+    objs: dict[str, Any] = {
+        "sensor_monitor": PendulumSensorMonitor(PendulumSensorLimits(), armed=is_motion),
+        "fk_fn": _default_fk_fn(),
+        "safety": ImpedanceSafetyMonitor(envelope.safety_cfg),
+        "move_monitor": CartesianMoveMonitor(envelope.move_limits),
+    }
+    if stage != "r0_receive":
+        objs["dynamics"] = build_dynamics(config.dynamics_source)
+        objs["controller"] = XAxisCartesianImpedanceController(config.impedance_cfg)
+        if cascade_factory is not None:
+            objs["cascade"] = cascade_factory(STAGE_CASCADE_MODE[stage])
+        objs["estimator"] = estimator
+    return objs
+
+
+def _percentiles(values: list[float]) -> dict:
+    if not values:
+        return {"n": 0, "p50": None, "p99": None, "max": None}
+    a = np.asarray(values, dtype=np.float64)
+    return {"n": int(a.size), "p50": float(np.percentile(a, 50)), "p99": float(np.percentile(a, 99)),
+            "max": float(a.max())}
+
+
+def run_pendulum_osc(
+    link,
+    sensor,
+    *,
+    stage: str,
+    config_path: Path,
+    calibration: Optional[PendulumCalibration] = None,
+    cascade_factory: Optional[Callable[[str], Any]] = None,
+    estimator=None,
+    duration_s: float,
+    output_dir: Optional[Path] = None,
+    motion_opt_in: bool = False,
+    sensor_monitor=None,
+    dynamics=None,
+    fk_fn: Optional[Callable[[np.ndarray], np.ndarray]] = None,
+    enable_residual_observer: bool = True,
+    encoder_window_s: float = ENCODER_PREFLIGHT_WINDOW_S,
+    params_path: Optional[Path] = None,
+    record_latency: bool = True,
+    params_bundle: Optional[dict] = None,
+    expected_payload_kg: Optional[float] = None,
+    payload_unverifiable_ok: bool = False,
+) -> PendulumOscResult:
+    if stage not in STAGES:
+        raise ValueError(f"stage must be one of {STAGES}; got {stage!r}")
+    is_motion = stage in MOTION_STAGES
+    if is_motion and not motion_opt_in:
+        raise ValueError(f"stage {stage!r} sends live torque: motion_opt_in must be True")
+    duration_s = float(duration_s)
+    if duration_s <= 0.0:
+        raise ValueError("duration_s must be positive")
+    if duration_s > MAX_DURATION_S:
+        raise ValueError(f"duration_s {duration_s} > {MAX_DURATION_S} s cap (trace memory is bounded by it)")
+    config = load_pendulum_osc_config(Path(config_path), stage=stage)
+    envelope = config.envelope_for(stage)
+    payload_expected = check_motion_prerequisites(
+        stage, config, calibration=calibration, params_bundle=params_bundle,
+        expected_payload_kg=expected_payload_kg,
+    )
+    needs_control_law = stage != "r0_receive"
+    if needs_control_law and (calibration is None or cascade_factory is None or estimator is None):
+        raise ValueError(f"stage {stage!r} requires calibration, cascade_factory and estimator")
+    if stage == "r1_shadow" and config.dynamics_source == "rtde":
+        raise ValueError("r1_shadow cannot use dynamics_source=rtde (no control interface); use local_pinocchio")
+    if is_motion and getattr(sensor_monitor, "armed", True) is False:
+        raise ValueError("motion stages require an ARMED pendulum sensor monitor")
+    if config.coriolis_feedforward and config.dynamics_source not in ("local", "local_pinocchio"):
+        raise ValueError("coriolis_feedforward requires a local dynamics source")
+    print(
+        f"[pendulum_osc] dynamics_source requested={config.dynamics_source_requested!r} -> "
+        f"{config.dynamics_source!r} (coriolis_feedforward={config.coriolis_feedforward}; both local "
+        "providers implement Coriolis, so it is not forced off)",
+        flush=True,
+    )
+
+    if sensor_monitor is None:
+        from .pendulum_encoder import PendulumSensorLimits, PendulumSensorMonitor  # lazy: WP-A
+
+        sensor_monitor = PendulumSensorMonitor(PendulumSensorLimits(), armed=is_motion)
+    if fk_fn is None:
+        fk_fn = _default_fk_fn()
+
+    dt_s = 1.0 / config.frequency_hz
+    controller = None
+    local_dynamics = dynamics
+    cascade = None
+    if needs_control_law:
+        controller = XAxisCartesianImpedanceController(config.impedance_cfg)
+        if local_dynamics is None:
+            local_dynamics = build_dynamics(config.dynamics_source)
+        cascade = cascade_factory(STAGE_CASCADE_MODE[stage])
+
+    residual_dynamics = residual_est = None
+    if is_motion and enable_residual_observer:
+        try:
+            residual_dynamics = PinocchioUR5eDynamics()
+            residual_est = JointAccelEstimator(gap_cycles=1, lowpass_alpha=1.0)
+        except Exception as exc:  # noqa: BLE001 - diagnostic only
+            print(f"[pendulum_osc] WARNING: residual observer disabled ({exc!r})", flush=True)
+            residual_dynamics = residual_est = None
+
+    safety = ImpedanceSafetyMonitor(envelope.safety_cfg)
+    move_monitor = CartesianMoveMonitor(envelope.move_limits)
+    estop = EStopLatch()
+    tracker = TimingTracker(config.frequency_hz)
+    phases = PhaseLatencyRecorder() if record_latency else None
+    safety_limits = getattr(link, "limits", None) or UR5eSafetyLimits()
+    deadline_monitor = DeadlineMonitor(
+        min(safety_limits.max_deadline_ms, safety_limits.max_deadline_fraction_of_period * dt_s * 1000.0)
+    )
+    stale_monitor = StaleStateMonitor()
+
+    enc_rows: list[dict] = []
+    trace_rows: list[dict] = []
+    feed = _EncoderFeed(sensor, estimator if needs_control_law else None, calibration, enc_rows)
+    would_trip: dict[str, dict] = {}
+    termination_reason = "duration_complete"
+    preflight: dict = {"ok": False, "checks": []}
+    steps = 0
+    t_s = 0.0
+    state0 = None
+    last_link_state = None
+    catch_achieved: Optional[bool] = None
+    t_switch_s: Optional[float] = None
+    max_phi_up_after_switch = 0.0
+    max_drive_travel = 0.0
+    exception_text: Optional[str] = None
+    gc_was_enabled = gc.isenabled()
+    torque_sent_any = False
+    enc_ages_ms: list[float] = []
+    pending_raise: Optional[BaseException] = None
+
+    try:
+        link.connect(with_control=is_motion)
+        sensor.start()
+        state0 = link.read_state()
+        last_link_state = state0
+        preflight = run_preflight(
+            stage=stage,
+            state0=state0,
+            link=link,
+            config=config,
+            feed=feed,
+            sensor_monitor=sensor_monitor,
+            sensor=sensor,
+            fk_fn=fk_fn,
+            calibration=calibration,
+            encoder_window_s=encoder_window_s,
+            expected_payload_kg=payload_expected,
+            payload_unverifiable_ok=payload_unverifiable_ok,
+        )
+        # The preflight window is 0.5 s: everything below (x0, drift references, controller/cascade
+        # reset) must come from state read AFTER it, and the arm must be at rest.
+        fresh = link.read_state()
+        last_link_state = fresh
+        fresh_qd = float(np.max(np.abs(np.asarray(fresh.qd, dtype=np.float64))))
+        fresh_checks = pose_checks(fresh, config, fk_fn, suffix="_fresh")
+        fresh_checks.append(
+            _check("qd_fresh", fresh_qd <= FRESH_QD_TOL_RADPS,
+                   f"max|qd|={fresh_qd:.4f} rad/s after preflight (tol {FRESH_QD_TOL_RADPS})", max_qd=fresh_qd)
+        )
+        preflight["checks"].extend(fresh_checks)
+        preflight["ok"] = all(c["ok"] for c in preflight["checks"])
+        state0 = fresh
+        if is_motion and not preflight["ok"]:
+            failed = [c["name"] + ": " + c["detail"] for c in preflight["checks"] if not c["ok"]]
+            termination_reason = "preflight_failed: " + " | ".join(failed)
+        else:
+            x0 = float(state0.tcp_pose[0])
+            transport_axis = 0
+            if needs_control_law:
+                J0, M0 = local_dynamics.jacobian_and_mass_matrix(state0.q)
+                init_state = link.compose_robot_state(
+                    state0, jacobian=J0, mass_matrix=M0, time_s=0.0, target_x=x0, target_x_vel=0.0,
+                    transport_axis_index=transport_axis,
+                )
+                controller.reset_from_state(init_state)
+                cascade.reset(x0)
+                if residual_est is not None:
+                    residual_est.reset(state0.qd)
+            safety.reset()
+            safety.set_initial_position(np.asarray(state0.tcp_pose[:3], dtype=np.float64), move_axis=transport_axis)
+            move_monitor.set_start(state0.tcp_pose, move_axis_index=transport_axis)
+            target_x, target_x_vel, target_x_accel = x0, 0.0, 0.0
+            energy_hist: deque = deque(maxlen=max(1, int(round(envelope.damp_energy_window_s / dt_s))))
+            energy_ref: Optional[float] = None
+            prev_cycle_start_ns: Optional[int] = None
+            next_deadline_ns = monotonic_ns() + tracker.period_ns
+            gc.disable()
+
+            while t_s < duration_s - 1e-12:
+                if estop.tripped:
+                    termination_reason = estop.reason or "estop"
+                    break
+                cycle_start_ns = monotonic_ns()
+                interval_ns = None if prev_cycle_start_ns is None else cycle_start_ns - prev_cycle_start_ns
+                real_dt_s = dt_s if interval_ns is None else max(dt_s, interval_ns / 1e9)
+                lateness_ns = max(0, cycle_start_ns - next_deadline_ns)
+                trips: list[tuple[str, str]] = []
+
+                r = deadline_monitor.record(lateness_ns)
+                if r:
+                    trips.append(("deadline", r))
+
+                t_read = monotonic_ns()
+                link_state = link.read_state()
+                last_link_state = link_state
+                if phases is not None:
+                    phases.record("read_state_ns", monotonic_ns() - t_read)
+                r = stale_monitor.record(link_state.robot_timestamp_s, link_state.host_stamp_ns)
+                if r:
+                    trips.append(("stale_state", r))
+                if not is_robot_safety_normal(link_state.safety_status):
+                    trips.append(("robot_safety_status", f"robot_safety_status_abnormal: {link_state.safety_status}"))
+
+                # ---- encoder ---------------------------------------------------------
+                latest, n_new = feed.poll()
+                now_ns = monotonic_ns()
+                r = sensor_monitor.record(latest, now_ns, sensor.stats())
+                if r is not None:
+                    trips.append(("sensor", r))
+                sensor_last_reason = getattr(sensor_monitor, "last_reason", None)
+                enc_age_ms = None if latest is None else (now_ns - latest.t_rx_ns) * 1e-6
+                if enc_age_ms is not None:
+                    enc_ages_ms.append(enc_age_ms)
+                theta, thetadot = feed.theta_thetadot()
+
+                tcp = np.asarray(link_state.tcp_pose, dtype=np.float64)
+                x_cart = float(tcp[0])
+                row: dict[str, Any] = {
+                    "time_s": t_s,
+                    "stage": stage,
+                    "q": link_state.q.tolist(),
+                    "qd": link_state.qd.tolist(),
+                    "tcp_pose": tcp.tolist(),
+                    "theta": theta,
+                    "thetadot": thetadot,
+                    "encoder_seq": None if latest is None else latest.seq,
+                    "encoder_age_ms": enc_age_ms,
+                    "encoder_new_samples": n_new,
+                    "sensor_last_reason": sensor_last_reason,
+                    "phase": "receive",
+                }
+
+                tau = None
+                tau_controller = None
+                out: Optional[CascadeOutput] = None
+                if needs_control_law:
+                    t_jac = monotonic_ns()
+                    tau_coriolis = np.zeros(6)
+                    if config.coriolis_feedforward:
+                        jacobian, mass_matrix, tau_coriolis = local_dynamics.jacobian_mass_and_coriolis(
+                            link_state.q, link_state.qd
+                        )
+                    else:
+                        jacobian, mass_matrix = local_dynamics.jacobian_and_mass_matrix(link_state.q)
+                    if phases is not None:
+                        phases.record("local_dynamics_ns", monotonic_ns() - t_jac)
+                    v_cart = float((jacobian @ link_state.qd)[0])
+
+                    if theta is None or thetadot is None:
+                        trips.append(("estimator_not_ready", "estimator_not_ready: no theta/thetadot yet"))
+                    else:
+                        out = cascade.step(t=t_s, theta=theta, thetadot=thetadot, x_cart=x_cart, v_cart=v_cart)
+                        target_x, target_x_vel, target_x_accel = out.target_x, out.target_x_vel, out.target_x_accel
+                        row.update(
+                            phase=out.phase, phi_up=out.phi_up, phi_sw=out.phi_sw, s=out.s,
+                            energy_j=out.energy_j, switched=out.switched,
+                        )
+                        if out.switched and t_switch_s is None:
+                            t_switch_s = t_s
+                        if out.phase == "lqr":
+                            max_phi_up_after_switch = max(max_phi_up_after_switch, abs(out.phi_up))
+
+                    robot_state = link.compose_robot_state(
+                        link_state, jacobian=jacobian, mass_matrix=mass_matrix, time_s=t_s,
+                        target_x=target_x, target_x_vel=target_x_vel, dt_s=real_dt_s,
+                        target_x_accel=target_x_accel, transport_axis_index=transport_axis,
+                    )
+                    t_ctrl = monotonic_ns()
+                    output = controller.compute(robot_state)
+                    tau_controller = np.asarray(output.tau, dtype=np.float64).reshape(6)
+                    tau = tau_controller + tau_coriolis
+                    if phases is not None:
+                        phases.record("controller_ns", monotonic_ns() - t_ctrl)
+
+                    d = safety.check(
+                        robot_state, x_error=float(output.x_error),
+                        orientation_error_norm=float(output.orientation_error_norm), axis_target_moving=True,
+                    )
+                    if not d.ok:
+                        trips.append(("safety", d.reason or "safety_stop"))
+                    target_tcp_pose = state0.tcp_pose.copy()
+                    target_tcp_pose[transport_axis] = target_x
+                    md = move_monitor.check(
+                        q=link_state.q, qd=link_state.qd, tcp_pose=link_state.tcp_pose,
+                        target_tcp_pose=target_tcp_pose,
+                        orientation_error_rad=float(output.orientation_error_norm),
+                        axis_target_moving=True, dt_s=real_dt_s,
+                    )
+                    if not md.ok:
+                        trips.append(("cartesian", md.reason or "cartesian_move_stop"))
+
+                    # ---- pendulum / drive guards -------------------------------------
+                    travel = abs(x_cart - x0)
+                    max_drive_travel = max(max_drive_travel, travel)
+                    if envelope.max_drive_travel_m is not None and travel > envelope.max_drive_travel_m:
+                        trips.append(
+                            ("drive_travel", f"drive_travel: |x-x0|={travel:.4f} m > {envelope.max_drive_travel_m} m")
+                        )
+                    if out is not None:
+                        if out.phase == "lqr" and abs(out.phi_up) > envelope.fall_phi_rad:
+                            trips.append(
+                                ("pendulum_fell", f"pendulum_fell: |phi_up|={abs(out.phi_up):.3f} rad > {envelope.fall_phi_rad}")
+                            )
+                        if envelope.min_tip_z_m is not None:
+                            hinge_z = float(tcp[2]) + config.hinge_offset_z_m
+                            tip_z = hinge_z - config.rod_length_m * math.cos(out.phi_sw)
+                            row["tip_z_m"] = tip_z
+                            if tip_z < envelope.min_tip_z_m:
+                                trips.append(
+                                    ("tip_floor", f"tip_floor: tip_z={tip_z:.4f} m < {envelope.min_tip_z_m} m")
+                                )
+                        if stage == "r2_damp":
+                            if energy_ref is None:
+                                energy_ref = out.energy_j
+                            energy_hist.append(out.energy_j)
+                            limit = envelope.damp_energy_ratio * max(energy_ref, envelope.damp_energy_floor_j)
+                            roll_max = max(energy_hist)
+                            row["energy_roll_max_j"] = roll_max
+                            if roll_max > limit:
+                                trips.append(
+                                    ("damp_pumping", f"damp_pumping: energy rolling max {roll_max:.5f} J > {limit:.5f} J")
+                                )
+                        if stage == "r3_catch" and out.phase == "wait_catch":
+                            if envelope.catch_timeout_s is not None and t_s > envelope.catch_timeout_s:
+                                trips.append(("catch_timeout", "catch_timeout"))
+
+                    row.update(
+                        target_x=target_x, target_x_vel=target_x_vel, target_x_accel=target_x_accel,
+                        x_cart=x_cart, v_cart=v_cart, x_error=float(output.x_error),
+                        orientation_error_norm=float(output.orientation_error_norm),
+                        jacobian_cond=float(output.jacobian_cond),
+                        tau_controller=tau_controller.tolist(), tau_applied=tau.tolist(),
+                        ee_pos=robot_state["ee_pos"].tolist(),
+                    )
+
+                # ---- trip handling ----------------------------------------------------
+                row["guard_reasons"] = [r for _, r in trips]
+                if sensor_last_reason is not None and not is_motion:
+                    trips_log = trips + [("sensor", sensor_last_reason)]
+                else:
+                    trips_log = trips
+                if is_motion:
+                    clean = [t for t in trips if t[0] != "catch_timeout"]
+                    timeout = [t for t in trips if t[0] == "catch_timeout"]
+                    if clean:
+                        termination_reason = clean[0][1]
+                        row["tripped"] = termination_reason
+                        trace_rows.append(row)
+                        estop.trip(termination_reason)
+                        break
+                    if timeout:
+                        termination_reason = "catch_timeout"
+                        catch_achieved = False
+                        trace_rows.append(row)
+                        break
+                else:
+                    for label, reason in trips_log:
+                        rec = would_trip.setdefault(label, {"first_time_s": t_s, "reason": reason, "count": 0})
+                        rec["count"] += 1
+
+                if is_motion:
+                    t_torque = monotonic_ns()
+                    torque_sent_any = True
+                    link.direct_torque(tau, friction_comp=config.friction_comp)
+                    if phases is not None:
+                        phases.record("direct_torque_ns", monotonic_ns() - t_torque)
+
+                cycle_end_ns = monotonic_ns()
+                work_ns = cycle_end_ns - cycle_start_ns
+                next_deadline_ns += tracker.period_ns
+                sleep_ns = max(0, next_deadline_ns - cycle_end_ns)
+                if sleep_ns > 0:
+                    time.sleep(sleep_ns / 1e9)
+                if phases is not None:
+                    phases.record("lateness_ns", lateness_ns)
+                    phases.record("total_work_ns", work_ns)
+                    phases.record("sleep_ns", sleep_ns)
+                tracker.add_sample(
+                    cycle_index=steps, start_ns=cycle_start_ns,
+                    deadline_ns=next_deadline_ns - tracker.period_ns, end_ns=cycle_end_ns,
+                    sleep_ns=sleep_ns, interval_ns=interval_ns,
+                )
+                prev_cycle_start_ns = cycle_start_ns
+
+                qdd_pred = qdd_meas = qdd_res = None
+                if residual_dynamics is not None and residual_est is not None and tau is not None:
+                    cor = residual_dynamics.coriolis(link_state.q, link_state.qd)
+                    qdd_pred = predict_joint_acceleration(mass_matrix, tau, cor)
+                    qdd_meas = residual_est.update(link_state.qd, real_dt_s)
+                    if qdd_meas is not None:
+                        qdd_res = joint_acceleration_residual(qdd_meas, qdd_pred)
+                row.update(
+                    qdd_pred=None if qdd_pred is None else qdd_pred.tolist(),
+                    qdd_measured=None if qdd_meas is None else qdd_meas.tolist(),
+                    qdd_residual=None if qdd_res is None else qdd_res.tolist(),
+                    cycle_work_ms=work_ns / 1e6, lateness_ms=lateness_ns / 1e6,
+                )
+                trace_rows.append(row)
+                steps += 1
+                t_s += dt_s
+
+            if stage == "r3_catch" and catch_achieved is None:
+                catch_achieved = t_switch_s is not None
+    except RTDEStateError as exc:
+        termination_reason = f"rtde_state_error: {exc}"
+        estop.trip(termination_reason)
+    except Exception as exc:  # noqa: BLE001 - record then fail closed
+        termination_reason = f"exception: {type(exc).__name__}: {exc}"
+        exception_text = traceback.format_exc()
+        estop.trip(termination_reason)
+    except BaseException as exc:  # KeyboardInterrupt / SystemExit: finally + artifacts, then re-raise
+        termination_reason = f"interrupted: {type(exc).__name__}: {exc}"
+        exception_text = traceback.format_exc()
+        estop.trip(termination_reason)
+        pending_raise = exc
+    finally:
+        if gc_was_enabled:
+            gc.enable()
+        if is_motion and torque_sent_any:  # never enter torque mode just to say "zero"
+            try:
+                # friction_comp=False: firmware joint friction would otherwise brake the arm (and keep it
+                # in torque mode) until stopJ; the RUN used friction_comp from the YAML.
+                link.direct_torque(np.zeros(6), friction_comp=False)
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            link.safe_stop("pendulum_osc_exit")
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            sensor_stats = dict(sensor.stats())
+        except Exception:  # noqa: BLE001
+            sensor_stats = {}
+        try:
+            sensor.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    # ------------------------------------------------------------------------------------
+    clean_end = termination_reason in ("duration_complete", "catch_timeout")
+    ok = bool(clean_end and not estop.tripped)
+    if stage == "r3_flip_hold":
+        success = bool(ok and termination_reason == "duration_complete" and t_switch_s is not None)
+    elif stage == "r3_catch":
+        success = bool(ok and termination_reason == "duration_complete" and t_switch_s is not None)
+    else:
+        success = bool(ok and termination_reason == "duration_complete")
+    qd_arr = np.asarray([r["qd"] for r in trace_rows], dtype=np.float64).reshape(-1, 6)
+    tcp_arr = np.asarray([r["tcp_pose"] for r in trace_rows], dtype=np.float64).reshape(-1, 6)
+    init_pos = None if state0 is None else np.asarray(state0.tcp_pose[:3], dtype=np.float64)
+    summary: dict[str, Any] = {
+        "backend": "real_rtde_direct_torque_pendulum" if is_motion else "real_rtde_receive_pendulum",
+        "contract_version": CONTRACT_VERSION,
+        "stage": stage,
+        "config_path": str(config_path),
+        "params_path": None if params_path is None else str(params_path),
+        "controller_kind": "impedance",
+        "trajectory_profile": "cascade",
+        "termination_reason": termination_reason,
+        "ok": ok,
+        "success": success,
+        "steps": steps,
+        "frequency_hz": config.frequency_hz,
+        "dt_s": dt_s,
+        "duration_s": duration_s,
+        "sim_time_s": min(t_s, duration_s),
+        "motion_stage": is_motion,
+        "torque_sent": torque_sent_any,
+        "preflight": preflight,
+        "envelope": envelope.raw,
+        "envelope_resolved": {
+            "safety_cfg": {k: getattr(envelope.safety_cfg, k) for k in sorted(_SAFETY_KEYS)},
+            "move_limits": {f.name: getattr(envelope.move_limits, f.name) for f in fields(envelope.move_limits)},
+            "max_drive_travel_m": envelope.max_drive_travel_m,
+            "fall_phi_rad": envelope.fall_phi_rad,
+            "min_tip_z_m": envelope.min_tip_z_m,
+            "catch_timeout_s": envelope.catch_timeout_s,
+        },
+        "would_have_tripped_log_only": would_trip,
+        "dynamics_source": config.dynamics_source,
+        "friction_comp": config.friction_comp,
+        "t_switch_s": t_switch_s,
+        "catch_achieved": catch_achieved,
+        "max_abs_phi_up_after_switch": max_phi_up_after_switch if t_switch_s is not None else None,
+        "max_drive_travel_m": max_drive_travel,
+        "initial_ee_pos": None if init_pos is None else init_pos.tolist(),
+        "max_abs_qd_radps": float(np.max(np.abs(qd_arr))) if qd_arr.size else 0.0,
+        "max_abs_y_drift_m": float(np.max(np.abs(tcp_arr[:, 1] - init_pos[1]))) if qd_arr.size else 0.0,
+        "max_abs_z_drift_m": float(np.max(np.abs(tcp_arr[:, 2] - init_pos[2]))) if qd_arr.size else 0.0,
+        "max_abs_orientation_error_rad": float(
+            max([r.get("orientation_error_norm") or 0.0 for r in trace_rows] or [0.0])
+        ),
+        "calibration": None if calibration is None else {
+            "zero_counts": calibration.zero_counts, "sign": calibration.sign, "source": calibration.source,
+            "hanging_angle_sim": calibration.hanging_angle_sim,
+        },
+        "encoder_stats": sensor_stats,
+        "encoder_samples_logged": len(enc_rows),
+        "encoder_age_ms": _percentiles(enc_ages_ms),
+        "encoder_rx_period_ms": _percentiles(
+            [(b["t_rx_ns"] - a["t_rx_ns"]) * 1e-6 for a, b in zip(enc_rows, enc_rows[1:])]
+        ),
+        "encoder_clock_stalls": feed.n_clock_stalls,
+        "dynamics_source_requested": config.dynamics_source_requested,
+        "payload_expected_kg": payload_expected,
+        "omega_measured_radps": None if calibration is None else calibration.omega_measured_radps,
+        "omega_bundle_radps": None if params_bundle is None else params_bundle.get("constants", {}).get("omega"),
+        "flip_hold_validated_robust": None if params_bundle is None else params_bundle.get("flip_hold_validated_robust"),
+        "timing": tracker.summary(),
+        "exception": exception_text,
+    }
+    if phases is not None:
+        summary["latency_phases"] = phases.summary()
+
+    trace_path = None
+    out_dir = None if output_dir is None else Path(output_dir)
+    if out_dir is not None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        trace_path = out_dir / "trace.jsonl"
+        with trace_path.open("w", encoding="utf-8") as fh:
+            for row in trace_rows:
+                fh.write(json.dumps(row, default=_np_default) + "\n")
+        with (out_dir / "encoder.jsonl").open("w", encoding="utf-8") as fh:
+            for row in enc_rows:
+                fh.write(json.dumps(row) + "\n")
+        summary["summary_path"] = str(out_dir / "summary.json")
+        (out_dir / "summary.json").write_text(json.dumps(summary, indent=2, default=_np_default), encoding="utf-8")
+        RunLogger(
+            output_root=out_dir, source_script="hardware/pendulum_osc_transport.py",
+            backend=summary["backend"], safety_cfg=envelope.safety_cfg,
+        ).log_run(summary, run_dir=out_dir, seed=0, config_path=config_path, run_label=f"{stage}")
+
+    reason = "" if ok and termination_reason == "duration_complete" else termination_reason
+    result = PendulumOscResult(ok=ok, reason=reason, summary=summary, trace_path=trace_path,
+                               output_dir=out_dir, stage=stage)
+    if pending_raise is not None:
+        raise pending_raise
+    return result

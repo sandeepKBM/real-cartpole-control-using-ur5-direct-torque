@@ -1,0 +1,235 @@
+# REAL cart-pole Goal 1 config (hardware/pendulum_osc_transport.py, tools/ur5e_pendulum_osc.py).
+# Copied from config/ur5e_mujoco_torque_osc_tuned_friction_ff.yaml (the sim config that produced the
+# Goal 1 flip-and-hold, AGENTS.md sec 0) -- controller gains/lambda/posture settings UNCHANGED from it.
+# Differences are marked "CHANGED" or live in the hardware:/pendulum:/envelopes: sections appended below.
+# The mujoco: section is inherited verbatim and is NOT read by the real loop.
+# config/ur5e_mujoco_torque_osc_tuned.yaml (unmodified) with friction_feedforward: true
+# added (controller_core/x_axis_cartesian_impedance.py's CartesianImpedanceConfig).
+#
+# Why: real UR5e hardware tonight (2026-07-31) only achieved ~55-72% of a small commanded
+# X displacement at the plain tuned config (kp_x=400, no overrides), with steady-state
+# hold-phase torque that never decayed toward zero -- a friction/stiction signature. A
+# same-night sim smoke test (after a separate background task added real joint friction to
+# assets/ur5e_torque/ur5e_torque.xml -- see docs/status/ur5e_sim_friction_modeling_2026-07-31.md)
+# confirmed pure proportional gain cannot close this: closed-loop kp_x alone still recovered
+# ~99% of displacement in sim even with friction added, far short of the real shortfall --
+# a friction-like disturbance needs feedforward cancellation or integral action to fully
+# zero out at steady state, not more gain.
+#
+# Coulomb/viscous values below mirror the friction model's own landed MJCF values as a
+# starting point (size3 joints -- shoulder_pan/shoulder_lift/elbow -- 5.0 Nm / 0.4 Nm*s/rad;
+# size1 joints -- wrist_1/wrist_2/wrist_3 -- 1.0 Nm / 0.15 Nm*s/rad), independently tunable
+# since the real robot's true friction need not match the sim model exactly.
+#
+# friction_ff_qd_deadband validated at 0.05 (NOT the initial 0.01 guess) -- a real closed-
+# loop instability was found and fixed before this config was used for anything further:
+# at deadband=0.01, hold-phase qd (which sits ~0.005-0.02 rad/s in practice) lands right in
+# the tanh term's steep transition region (slope ~coulomb/deadband = 500 Nm per rad/s at
+# that setting), acting like a large local negative-damping gain -- measured smoke test
+# (dx=0.04m) showed a genuine growing limit cycle (elbow qd oscillating and NOT decaying,
+# x_error diverging instead of settling). At deadband=0.05, the same smoke test shows clean
+# monotonic settling: x_error 0.00175->0.000046 over the 2s hold (5.7x lower steady-state
+# error than the friction-only/no-feedforward baseline's 0.00026), with LESS commanded
+# torque throughout (tau_l1 2.84->0.19 vs the no-FF baseline's 6.10->0.36) -- real evidence
+# the feedforward is compensating friction efficiently, not just adding gain.
+#
+# NOT YET VALIDATED beyond this one smoke test as of authoring -- see docs/status/ (dated
+# entry once the height_alpha 0.2/0.3 sim sweep and, if that looks solid, real-hardware
+# smoke test land) for real pass/fail numbers before trusting this broadly or on the real
+# robot.
+mujoco:
+  scene_xml: "assets/ur5e_torque/scene.xml"
+  joint_order:
+    - shoulder_pan_joint
+    - shoulder_lift_joint
+    - elbow_joint
+    - wrist_1_joint
+    - wrist_2_joint
+    - wrist_3_joint
+  actuator_order:
+    - shoulder_pan_torque
+    - shoulder_lift_torque
+    - elbow_torque
+    - wrist_1_torque
+    - wrist_2_torque
+    - wrist_3_torque
+  site_name: "attachment_site"
+  home_qpos: [0.0, -1.5707963267948966, 0.0, -1.5707963267948966, 0.0, 0.0]
+  use_home_qpos_as_start: true
+  gravity_mode: "gravity_comp"
+  gravity_source: "pinocchio"
+  coriolis_feedforward: true
+  default_controller: "impedance"
+  output_dir: "outputs/ur5e_mujoco_torque_transport"
+
+controller:
+  torque_limits_mode: "initial"
+  torque_limits_initial:
+    shoulder_pan_joint: 150.0
+    shoulder_lift_joint: 150.0
+    elbow_joint: 150.0
+    wrist_1_joint: 28.0
+    wrist_2_joint: 28.0
+    wrist_3_joint: 28.0
+  torque_limits_after_stable:
+    shoulder_pan_joint: 150.0
+    shoulder_lift_joint: 150.0
+    elbow_joint: 150.0
+    wrist_1_joint: 28.0
+    wrist_2_joint: 28.0
+    wrist_3_joint: 28.0
+  gains:
+    kp_x: 400.0
+    kd_x: 40.0
+    kp_y: 80.0
+    kd_y: 15.0
+    kp_z: 120.0
+    kd_z: 20.0
+    kp_rot: 0.0
+    kd_rot: 10.0
+    kp_posture: 25.0
+    kd_posture: 6.0
+    kd_joint: 4.0
+  task_space_inertia_shaping: true
+  posture_reanchor_on_settle: true
+  nullspace_posture: true
+  lambda_regularization: 0.1
+  jacobian_singular_cond_max: 1.0e18
+  torque_headroom: 0.9
+  task_resample_factor: 0.5
+  task_resample_min_scale: 0.0001
+  task_resample_max_iters: 14
+  qp_posture_regularization: 0.35
+  qp_enforce_velocity_bounds: true
+  # CHANGED vs ur5e_mujoco_torque_osc_tuned_friction_ff.yaml (true -> false).
+  # UR firmware friction_comp=True (hardware.friction_comp below) carries friction on the real arm;
+  # enabling both double-compensates -- orchestrator/user decision pending, flip both together.
+  friction_feedforward: false
+  friction_ff_qd_deadband: 0.05
+  friction_ff_coulomb_nm:
+    shoulder_pan_joint: 5.0
+    shoulder_lift_joint: 5.0
+    elbow_joint: 5.0
+    wrist_1_joint: 1.0
+    wrist_2_joint: 1.0
+    wrist_3_joint: 1.0
+  friction_ff_viscous:
+    shoulder_pan_joint: 0.4
+    shoulder_lift_joint: 0.4
+    elbow_joint: 0.4
+    wrist_1_joint: 0.15
+    wrist_2_joint: 0.15
+    wrist_3_joint: 0.15
+  safety:
+    max_joint_velocity_radps: 3.0
+    max_abs_y_drift_m: 0.03
+    max_abs_z_drift_m: 0.03
+    max_abs_orthogonal_drift_m: 0.03
+    max_orientation_error_rad: 0.25
+
+reward:
+  alive_bonus: 0.5
+  x_hold_weight: 5.0
+  y_hold_weight: 5.0
+  z_hold_weight: 10.0
+  orientation_weight: 5.0
+  torque_smooth_weight: 0.001
+
+# ---------------------------------------------------------------------------------------------
+# Real-rig sections (new; not in the sim config)
+# ---------------------------------------------------------------------------------------------
+hardware:
+  rtde_frequency_hz: 500          # direct_torque loop is 500 Hz (hardware/direct_torque_transport.py)
+  # auto = local_pinocchio if `import pinocchio` works, else local (MuJoCo-backed J/M/Coriolis, same MJCF;
+  # thinkrobot has mujoco but NO pinocchio). rtde is rejected at config load in motion stages.
+  dynamics_source: auto             # J/M(/C) from a LOCAL provider so r1_shadow computes EXACTLY what r2/r3 would
+  friction_comp: true             # PolyScope firmware friction compensation inside directTorque()
+  # Sim config has mujoco.coriolis_feedforward: true and the Goal 1 result was obtained with it; mirrored here.
+  # Needs a local dynamics source (satisfied above).
+  coriolis_feedforward: true
+  robot_ip: 172.16.71.77
+
+pendulum:
+  asset: assets/ur5e_pendulum/pendulum_attachment_realrod.xml
+  # ARM_Q0 with wrist_2 = -90 deg (AGENTS.md sec 0 Goal 1 / contract docstring).
+  arm_q: [-2.3688, -2.1801, -1.8838, -0.7962, -1.5707963, 0.0206]
+  params_json: config/real_pendulum_goal1_params.json
+  # realrod asset: pendulum_rod_geom fromto "0 0 0  0 0 0.12" / pendulum_tip_site pos "0 0 0.12".
+  rod_length_m: 0.12
+  # Hinge offset above the flange along tool Z is 0.0445 m (pendulum_hub pos "0 0 0.0445"). Measured with
+  # LocalMujocoDynamics FK at arm_q: tool Z world-z component = 0.98911 -> 0.0445*0.98911 = 0.0440 m.
+  # Assumes the hinge is horizontal (0.2 deg tilt at this pose per AGENTS.md).
+  hinge_offset_z_m: 0.0440
+  expected_payload_kg: null   # TODO(human): set after weighing the tool-changer + rod. REQUIRED for motion stages
+                              # (or pass --expected-payload-kg); pre-flight compares it to the robot's getPayload().
+  payload_tolerance_kg: 0.05  # motion stages refuse when |getPayload() - expected| > this
+  omega_tolerance_frac: 0.05  # motion stages refuse unless |omega_measured - bundle omega| / bundle omega <= this
+                              # (calibration.omega_measured_radps, from tools/pendulum_calibrate.py free-swing fit)
+
+# Per-stage guard envelopes. Keys are real ImpedanceSafetyConfig fields (max_abs_*_drift_m,
+# max_orientation_error_rad, max_joint_velocity_radps), real CartesianMoveLimits fields
+# (hardware/safety.py), or the extra guards: max_drive_travel_m, fall_phi_rad, min_tip_z_m,
+# catch_timeout_s, damp_energy_ratio / damp_energy_window_s / damp_energy_floor_j.
+envelopes:
+  r0_receive: {}   # nothing is commanded; no guards evaluated
+
+  # r2_damp: stock real defaults (CartesianMoveLimits defaults + 0.03 drift/0.25 rad from controller.safety)
+  # except the four overrides marked "R2".
+  r2_damp:
+    max_joint_velocity_radps: 1.0      # R2
+    max_tcp_speed_mps: 0.10            # R2
+    max_tcp_accel_mps2: 1.0            # R2 (stock single-cycle accel estimate at 500 Hz nuisance-trips, so the
+                                       #     noise-robust preset below is applied, same as r3)
+    # = NOISE_ROBUST_GUARD_OVERRIDES in hardware/safety.py (asserted equal in the tests):
+    accel_max_consecutive_violations: 3
+    accel_hard_multiple: 5.0
+    speed_max_consecutive_violations: 3
+    speed_hard_multiple: 5.0
+    accel_gap_cycles: 5
+    speed_lowpass_alpha: 0.2
+    max_drive_travel_m: 0.03           # R2
+    max_abs_y_drift_m: 0.03
+    max_abs_z_drift_m: 0.03
+    max_abs_orthogonal_drift_m: 0.03
+    max_orientation_error_rad: 0.25
+    max_waypoint_jump_m: 0.002         # CartesianMoveLimits stock default
+    fall_phi_rad: 0.7
+    min_tip_z_m: 0.05
+    damp_energy_ratio: 1.3             # trip when 0.6 s rolling max of pendulum energy > 1.3x energy at start ...
+    damp_energy_window_s: 0.6
+    damp_energy_floor_j: 1.0e-3        # ... with the start energy floored here so encoder noise at rest cannot trip it
+                                       # (ASSUMED: ~2% of e_top for the 0.12 m rod; re-size from the params bundle)
+
+  # r3 numbers: PROVISIONAL: sized from AGENTS sec 0 Goal 1 sim (x 0.187, y 0.024, z 0.0095 m, ~1.02 m/s,
+  # a_max 7.14/9.99); to be replaced by sim_envelope from the params bundle.
+  r3_flip_hold: &r3
+    max_joint_velocity_radps: 3.0      # = sim guard
+    max_abs_y_drift_m: 0.03
+    max_abs_z_drift_m: 0.03
+    max_abs_orthogonal_drift_m: 0.03
+    max_orientation_error_rad: 0.25
+    max_tcp_speed_mps: 1.3             # sim peak ~1.02 m/s (+27% margin)
+    max_tcp_accel_mps2: 15.0           # sim a_max 7.14 swing-up / 9.99 LQR
+    # = NOISE_ROBUST_GUARD_OVERRIDES in hardware/safety.py (asserted equal in the tests):
+    accel_max_consecutive_violations: 3
+    accel_hard_multiple: 5.0
+    speed_max_consecutive_violations: 3
+    speed_hard_multiple: 5.0
+    accel_gap_cycles: 5
+    speed_lowpass_alpha: 0.2
+    # CartesianMoveLimits stock max_waypoint_jump_m=0.002 m is a PER-CYCLE step: at 1.02 m/s and 2 ms that is
+    # 2.04 mm, i.e. it would trip on a healthy flip. Raised to 5 mm (~2.5 cycles at peak); the speed guard
+    # above is the real velocity ceiling. PROVISIONAL, same provenance as above.
+    max_waypoint_jump_m: 0.005
+    max_drive_travel_m: 0.25           # sim max |x-x0| 0.187 m
+    fall_phi_rad: 0.7
+    min_tip_z_m: 0.05                  # sim tip min world z 0.195 m
+    catch_timeout_s: 30.0
+
+  r3_catch:
+    <<: *r3
+    catch_timeout_s: 30.0
+
+  # r1_shadow evaluates the r3_flip_hold envelope in LOG-ONLY mode (what the next stage would trip on).
+  r1_shadow:
+    <<: *r3
