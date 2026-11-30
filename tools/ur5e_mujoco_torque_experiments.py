@@ -174,6 +174,26 @@ def parse_args() -> argparse.Namespace:
         help="Scale the per-joint torque limits before clipping. Default is 1.0.",
     )
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument(
+        "--actuation-delay-steps",
+        type=int,
+        default=0,
+        help=(
+            "controller-rollout/x-transport-minjerk only: delay the CONTROLLER torque by N "
+            "control steps (control period = model timestep, 2 ms for the UR5e scene), FIFO, "
+            "zero controller torque for the first N steps. Gravity/coriolis terms are NOT "
+            "delayed (real directTorque: PolyScope adds gravity live). Default 0 = byte-identical."
+        ),
+    )
+    p.add_argument(
+        "--state-delay-steps",
+        type=int,
+        default=0,
+        help=(
+            "Controller sees q/qd/ee state from M control steps ago (the first M steps see the "
+            "initial state). Target/time fields are also those of M steps ago. Default 0 = off."
+        ),
+    )
     p.add_argument("--no-plot", action="store_true")
     p.add_argument(
         "--q-noise-std-rad",
@@ -744,6 +764,8 @@ def run() -> int:
     torque_noise_std = max(float(args.torque_noise_std_nm), 0.0)
     telemetry_duplicate_prob = min(max(float(args.telemetry_duplicate_prob), 0.0), 1.0)
     last_delivered_controller_state = None
+    state_delay_steps = max(int(args.state_delay_steps), 0)
+    state_delay_fifo: list = []
 
     cfg = _load_yaml(args.config)
     mujoco_cfg = cfg["mujoco"]
@@ -775,6 +797,8 @@ def run() -> int:
         "hold_duration_s": None,
         "success": False,
         "failure_reason": "",
+        "actuation_delay_steps": int(args.actuation_delay_steps),
+        "state_delay_steps": int(args.state_delay_steps),
     }
 
     if trajectory_profile in _MOVE_DURATION_PROFILES:
@@ -902,6 +926,8 @@ def run() -> int:
         torque_limit_scale=float(args.torque_limit_scale),
         gravity_scratch_data=gravity_scratch,
     )
+    adapter.actuation_delay_steps = max(int(args.actuation_delay_steps), 0)
+    summary["control_period_s"] = float(model.opt.timestep)
     dt = float(model.opt.timestep)
     steps = max(1, int(np.ceil(float(args.duration) / max(dt, 1e-9))))
     trace_rows: list[dict[str, Any]] = []
@@ -1050,6 +1076,12 @@ def run() -> int:
                     qd=controller_state.qd + (noise_rng.normal(0.0, qd_noise_std, size=6) if qd_noise_std > 0.0 else 0.0),
                 )
             last_delivered_controller_state = controller_state
+            if state_delay_steps > 0:
+                state_delay_fifo.append(controller_state)
+                if len(state_delay_fifo) <= state_delay_steps:
+                    controller_state = state_delay_fifo[0]
+                else:
+                    controller_state = state_delay_fifo.pop(0)
 
             if args.mode in ("single-joint-pulse", "constant-small-torque", "sinusoidal-torque", "safety-clipping"):
                 tau_raw = _direct_torque_profile(args.mode, args, float(data.time))
@@ -1152,6 +1184,7 @@ def run() -> int:
                     "qfrc_actuator": np.asarray(data.qfrc_actuator[:6], dtype=np.float64).tolist(),
                     "qfrc_bias": np.asarray(data.qfrc_bias[:6], dtype=np.float64).tolist(),
                     "tau_controller": tau_controller.tolist(),
+                    **({"tau_controller_commanded": diag["tau_controller_commanded"]} if "tau_controller_commanded" in diag else {}),
                     "tau_controller_clipped": np.asarray(diag.get("tau_controller_clipped", tau_controller), dtype=np.float64).tolist(),
                     "tau_controller_saturated": np.asarray(diag.get("tau_controller_saturated", [False] * 6), dtype=bool).tolist(),
                     "tau_controller_clip_fraction": float(diag.get("tau_controller_clip_fraction", diag.get("controller_torque_clip_fraction", 0.0))),
@@ -1326,6 +1359,7 @@ def run() -> int:
                 "qfrc_actuator": np.asarray(data.qfrc_actuator[:6], dtype=np.float64).tolist(),
                 "qfrc_bias": np.asarray(data.qfrc_bias[:6], dtype=np.float64).tolist(),
                 "tau_controller": tau_controller.tolist(),
+                **({"tau_controller_commanded": diag["tau_controller_commanded"]} if "tau_controller_commanded" in diag else {}),
                 "tau_controller_clipped": np.asarray(diag.get("tau_controller_clipped", tau_controller), dtype=np.float64).tolist(),
                 "tau_controller_saturated": np.asarray(diag.get("tau_controller_saturated", [False] * 6), dtype=bool).tolist(),
                 "tau_controller_clip_fraction": float(diag.get("tau_controller_clip_fraction", diag.get("controller_torque_clip_fraction", 0.0))),

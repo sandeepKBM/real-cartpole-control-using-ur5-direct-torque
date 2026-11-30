@@ -21,7 +21,12 @@ fired) costs 100. Otherwise per cell:
                                                              pendulum needs X)
   + max_abs_y_drift/5mm + max_abs_z_drift/5mm + max_abs_orientation_error/0.1rad
   + 20*max(0, max_abs_orientation_error - 0.15rad)/0.1rad   (margin to the 0.25 guard)
-averaged over cells. On resume / --warm-start, stored trials are RE-SCORED from their
+averaged over cells, plus a fast-oscillation term (real arm, 2026-11-30: sim-tuned gains
+went into a ~40 Hz oscillation that sim without actuation delay could not see):
+  hf = max over 1 s windows of the max-joint rms of (qd - 25 ms moving average)
+  + hf/0.005 + 50*max(0, hf - 0.01)/0.01      [rad/s]
+With --delays, every cell also runs at each actuation delay (control steps) and with the
+sim TCP-accel guard (noise-robust preset) on, as on the real arm. On resume / --warm-start, stored trials are RE-SCORED from their
 cells with the current formula, so a scoring change never mixes two objectives.
 
 Offline only: never connects to hardware.
@@ -74,8 +79,23 @@ def write_trial_config(base: dict, gains: dict, diag: bool, path: Path) -> None:
     path.write_text(yaml.safe_dump(cfg, sort_keys=False))
 
 
+def hf_osc_rms(trace: Path, period_s: float = 0.002, half_win: int = 12, win: int = 500) -> float:
+    import numpy as np
+
+    qd = np.array([json.loads(line)["qd"] for line in trace.read_text().splitlines()])
+    if len(qd) < 2 * half_win + 2:
+        return 0.0
+    k = 2 * half_win + 1
+    pad = np.pad(qd, ((half_win, half_win), (0, 0)), mode="edge")
+    c = np.cumsum(np.vstack([np.zeros((1, qd.shape[1])), pad]), axis=0)
+    hp = qd - (c[k:] - c[:-k]) / k
+    win = min(win, len(hp))
+    return float(max(np.sqrt(np.mean(hp[i:i + win] ** 2, axis=0)).max()
+                     for i in range(0, len(hp) - win + 1, 100)))
+
+
 def run_cell(cfg_path: Path, dx: float, move_s: float, hold_s: float, out: Path, seed: int,
-             keep_traces: bool = False) -> dict:
+             keep_traces: bool = False, delay: int = 0) -> dict:
     out.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, OMP_NUM_THREADS="1", MKL_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1",
                NUMEXPR_NUM_THREADS="1", MUJOCO_GL="egl")
@@ -83,6 +103,8 @@ def run_cell(cfg_path: Path, dx: float, move_s: float, hold_s: float, out: Path,
            "--config", str(cfg_path), "--start-q-rad", *[str(v) for v in GOAL1_Q],
            "--target-x-delta", str(dx), "--move-duration", str(move_s),
            "--duration", str(move_s + hold_s), "--seed", str(seed), "--no-plot", "--output-dir", str(out)]
+    if delay:
+        cmd += ["--actuation-delay-steps", str(delay), "--enable-tcp-accel-guard", "--tcp-accel-guard-noise-robust"]
     p = subprocess.run(cmd, cwd=REPO, env=env, capture_output=True, text=True, timeout=1800)
     summaries = sorted(out.glob("**/summary.json"))
     if not summaries:  # rc=1 alone is NOT an error: the rollout exits 1 when a guard fires
@@ -92,6 +114,9 @@ def run_cell(cfg_path: Path, dx: float, move_s: float, hold_s: float, out: Path,
             "max_abs_y_drift_m", "max_abs_z_drift_m", "max_abs_orientation_error_rad", "max_abs_qd_radps")
     r = {k: s.get(k) for k in keys}
     r["ok"] = s.get("termination_reason") == "duration_complete"
+    traces = sorted(out.glob("**/trace.jsonl"))
+    r["hf_qd_rms"] = hf_osc_rms(traces[-1]) if traces else None
+    r["delay"] = delay
     if not keep_traces:  # per-step traces are ~1 MB/cell; a search keeps summaries only (re-run a trial for its trace)
         for tr in out.glob("**/trace.jsonl"):
             tr.unlink()
@@ -103,9 +128,11 @@ def cell_cost(dx: float, r: dict) -> float:
         return FAIL_PENALTY
     a = abs(dx)
     orient = abs(r["max_abs_orientation_error_rad"])
+    hf = float(r.get("hf_qd_rms") or 0.0)
     return (3.0 * abs(r["final_x_error_m"]) / a + 1.5 * abs(r["max_abs_x_error_m"]) / a
             + abs(r["max_abs_y_drift_m"]) / 0.005 + abs(r["max_abs_z_drift_m"]) / 0.005
-            + orient / 0.1 + 20.0 * max(0.0, orient - 0.15) / 0.1)
+            + orient / 0.1 + 20.0 * max(0.0, orient - 0.15) / 0.1
+            + hf / 0.005 + 50.0 * max(0.0, hf - 0.01) / 0.01)
 
 
 def rescore(rec: dict) -> float:
@@ -120,15 +147,16 @@ def evaluate(trial_id: int, gains: dict, args_d: dict) -> dict:
     write_trial_config(base, gains, args_d["diag"], cfg_path)
     cells, costs = [], []
     t0 = time.time()
-    for move_s in args_d["move_durations"]:
-        for mag in args_d["deltas"]:
-            for sign in (1, -1):
-                dx = sign * mag
-                r = run_cell(cfg_path, dx, move_s, args_d["hold_s"], out / f"dx{dx:+.3f}_T{move_s:g}", args_d["seed"],
-                             args_d["keep_traces"])
-                r.update(dx=dx, move_s=move_s)
-                cells.append(r)
-                costs.append(cell_cost(dx, r))
+    for delay in args_d["delays"]:
+        for move_s in args_d["move_durations"]:
+            for mag in args_d["deltas"]:
+                for sign in (1, -1):
+                    dx = sign * mag
+                    r = run_cell(cfg_path, dx, move_s, args_d["hold_s"], out / f"d{delay}_dx{dx:+.3f}_T{move_s:g}",
+                                 args_d["seed"], args_d["keep_traces"], delay)
+                    r.update(dx=dx, move_s=move_s)
+                    cells.append(r)
+                    costs.append(cell_cost(dx, r))
     return {"trial": trial_id, "gains": gains, "score": sum(costs) / len(costs),
             "n_fail": sum(1 for c in cells if not c.get("ok")), "cells": cells, "wall_s": time.time() - t0}
 
@@ -145,6 +173,10 @@ def main(argv=None) -> int:
     ap.add_argument("--move-durations", type=float, nargs="+", default=[1.0, 3.0])
     ap.add_argument("--hold-s", type=float, default=3.0)
     ap.add_argument("--keep-traces", action="store_true", help="keep per-cell trace.jsonl (~1 MB each)")
+    ap.add_argument("--delays", type=int, nargs="+", default=[0],
+                    help="actuation delays (control steps) every cell is run at; >0 also enables the sim TCP-accel guard")
+    ap.add_argument("--enqueue-config", type=Path, nargs="*", default=[],
+                    help="configs whose gains are evaluated first as reference trials")
     ap.add_argument("--warm-start", type=Path, nargs="*", default=[],
                     help="other trials.jsonl files to re-score and seed TPE with (gains outside SPACE are skipped)")
     args = ap.parse_args(argv)
@@ -156,7 +188,7 @@ def main(argv=None) -> int:
     log = args.out / "trials.jsonl"
     args_d = {"out": str(args.out), "base_config": str(args.base_config), "diag": not args.no_diag,
               "deltas": args.deltas, "move_durations": args.move_durations, "hold_s": args.hold_s, "seed": args.seed,
-              "keep_traces": args.keep_traces}
+              "keep_traces": args.keep_traces, "delays": args.delays}
     (args.out / "search_args.json").write_text(json.dumps({**args_d, "n_trials": args.n_trials,
                                                           "workers": args.workers, "space": SPACE}, indent=2))
     dists = {k: optuna.distributions.FloatDistribution(lo, hi, log=lg) for k, (lo, hi, lg) in SPACE.items()}
@@ -189,6 +221,10 @@ def main(argv=None) -> int:
         base_gains = yaml.safe_load(args.base_config.read_text())["controller"]["gains"]
         study.enqueue_trial({**{k: float(base_gains.get(k, DEFAULTS_FOR_OLD_TRIALS.get(k, 0.0))) for k in SPACE},
                              "wrist_orientation_task": False})
+        for ec in args.enqueue_config:
+            c = yaml.safe_load(ec.read_text())["controller"]
+            study.enqueue_trial({**{k: float(c["gains"].get(k, DEFAULTS_FOR_OLD_TRIALS.get(k, 0.0))) for k in SPACE},
+                                 "wrist_orientation_task": bool(c.get("wrist_orientation_task", False))})
 
     pending: dict = {}
     with cf.ProcessPoolExecutor(max_workers=args.workers) as pool:

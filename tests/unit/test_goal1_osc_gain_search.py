@@ -48,3 +48,18 @@ def test_trial_config_reaches_controller(tmp_path):
     assert cfg.wrist_orientation_task and cfg.lambda_diagonal_shaping and not cfg.friction_feedforward
     # safety section untouched
     assert yaml.safe_load(p.read_text())["controller"]["safety"] == base["controller"]["safety"]
+
+
+def test_hf_oscillation_metric_separates_smooth_from_40hz(tmp_path):
+    import json as _json
+
+    import numpy as np
+
+    t = np.arange(0, 2.0, 0.002)
+    smooth = 0.05 * np.sin(2 * np.pi * 0.5 * t)
+    osc = smooth + 0.02 * np.sin(2 * np.pi * 40 * t)
+    for name, sig, lo, hi in (("s", smooth, 0.0, 1e-4), ("o", osc, 0.010, 0.016)):
+        p = tmp_path / f"{name}.jsonl"
+        p.write_text("\n".join(_json.dumps({"qd": [float(v), 0, 0, 0, 0, 0]}) for v in sig))
+        assert lo <= gs.hf_osc_rms(p) <= hi, name
+    assert gs.cell_cost(0.05, _cell(0.05, hf_qd_rms=0.02)) == pytest.approx(4.0 + 50.0)

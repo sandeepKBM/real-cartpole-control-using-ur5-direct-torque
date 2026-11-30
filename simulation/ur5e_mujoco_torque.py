@@ -554,6 +554,11 @@ class MujocoUR5eTorqueAdapter:
         self._initial_pos: np.ndarray | None = None
         self._initial_quat: np.ndarray | None = None
         self._prev_tau: np.ndarray | None = None
+        # Opt-in actuation delay (control steps) on the CONTROLLER torque only;
+        # gravity/coriolis terms stay live (real directTorque: PolyScope adds
+        # gravity itself). 0 = byte-identical legacy behavior.
+        self.actuation_delay_steps: int = 0
+        self._delay_fifo: list[np.ndarray] = []
         # Task-frame drift checking. All three default to None, which is the
         # historical world-frame guard behavior, byte-for-byte.
         self._task_rotation: np.ndarray | None = None
@@ -772,6 +777,18 @@ class MujocoUR5eTorqueAdapter:
         if not self._initialized:
             self.reset(state)
         tau_controller, controller_diag = self._controller_step(state)
+        n_delay = int(self.actuation_delay_steps)
+        if n_delay > 0:
+            # FIFO: torque computed at step k is applied at step k+N; zeros
+            # (i.e. gravity-only hold) for the first N steps.
+            if not self._delay_fifo:
+                self._delay_fifo = [np.zeros(6, dtype=np.float64) for _ in range(n_delay)]
+            self._delay_fifo.append(np.asarray(tau_controller, dtype=np.float64).reshape(6).copy())
+            tau_applied_ctrl = self._delay_fifo.pop(0)
+            tau, diag = self.apply_torque_components(state=state, tau_controller=tau_applied_ctrl, controller_diag=controller_diag)
+            diag["tau_controller_commanded"] = np.asarray(tau_controller, dtype=np.float64).reshape(6).tolist()
+            diag["actuation_delay_steps"] = n_delay
+            return tau, diag
         return self.apply_torque_components(state=state, tau_controller=tau_controller, controller_diag=controller_diag)
 
 
