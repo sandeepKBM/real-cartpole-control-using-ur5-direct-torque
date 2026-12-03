@@ -4,6 +4,7 @@ User rulings, newest first. Only the user's own words count as a ruling.
 
 | date | ruling (user's words / selected option) | replaces |
 |---|---|---|
+| 2026-12-03 | Guards: "our guards are too hard and bad ... I want to overhaul in fact delete them" / "and rewrite them" / "they are being a impedance to our development"; group 4 (timing, stale state, connection, e-stop latch, NaN, robot safety status, joint limits, torque clip) "okay" to keep. Path-relative tube guards (Y/Z/orthogonal drift, orientation error, axis-error growth, waypoint jump, drive travel) stop tripping by default (`guard_profile: workspace`); spatial safety = absolute workspace volume in the robot base frame; old tube kept as `guard_profile: legacy_tube` | CLAUDE.md §4 "do not weaken" for the tube guards; 0.03 m drift / 0.25 rad orientation as trip limits |
 | 2026-11-30 | Real experiment uses "the osc one not reduced space controller" (`XAxisCartesianImpedanceController`), rig = Goal 1: `ARM_Q0` with `wrist_2=-90 deg`, `pendulum_attachment_realrod.xml` | — |
 | 2026-11-30 | Encoder: "USB into UR5e PC" — Nano ESP32 read by pyserial on thinkrobot (RTDE host); laptop TCP bridge is logging-only | 2026-11-18 laptop bridge path for control use |
 | 2026-11-30 | Scope: "everything okay all authorised" — build stages r0_receive, r1_shadow, r2_damp, r3_catch, r3_flip_hold; each stage is still run by the user on thinkrobot | plan stopping at R2 (encoder plan Q6) |

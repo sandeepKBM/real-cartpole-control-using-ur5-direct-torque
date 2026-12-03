@@ -844,6 +844,15 @@ an MP4 or a bare exit code as success evidence — read the run record.
 
 ## 4. Safety & guardrails (hardware — do not weaken)
 
+**Guard profiles (user ruling 2026-12-03, `docs/status/decisions.md`).** Default
+`controller.safety.guard_profile: workspace`: the path-relative tube checks (Y/Z/orthogonal drift,
+orientation error, axis-error growth, waypoint jump, pendulum drive travel) are logged as advisories
+and do not trip. Spatial safety is `controller.safety.workspace_volume` (keep-in half-spaces, robot
+base frame, checked on the TCP and pendulum tip); every real motion entry point refuses to start
+without one. `guard_profile: legacy_tube` restores the tube trips. "Do not weaken" applies to the
+workspace volume, rate guards (joint/TCP speed, accel) and integrity guards (deadline, stale state,
+connection, e-stop latch, NaN, robot safety status, joint limits, torque clip).
+
 `hardware/` is the real-UR5e RTDE lane (rewritten 2026-07-07; older lane in
 `archive/superseded/hardware_rtde_v1/`). **Learning map:** `docs/hardware/README.md`.
 
