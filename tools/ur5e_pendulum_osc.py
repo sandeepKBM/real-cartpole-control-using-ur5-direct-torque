@@ -107,13 +107,26 @@ def describe_plan(stage: str, config, envelope, duration_s: float, robot_ip: str
         lines.append("  abort conditions: none are commanded; the run ends on RTDE read error or duration.")
         return "\n".join(lines)
     mode = "LOG-ONLY (recorded, never stops)" if stage == "r1_shadow" else "ABORT: zero torque, safe stop, latch"
+    tube_note = "" if sc.tube_trips else "  [ADVISORY ONLY under guard_profile=workspace: logged, never trips]"
+    volume = sc.workspace_volume
+    if volume is None:
+        volume_line = "    workspace volume: NOT CONFIGURED (controller.safety.workspace_volume)"
+    else:
+        planes = ", ".join(
+            f"{p.name}: n={list(p.normal)} . p <= {p.offset_m:.4f}" for p in volume.planes
+        )
+        volume_line = (
+            f"    workspace volume (base frame, margin {volume.margin_m} m; TCP and pendulum tip): {planes}"
+        )
     lines += [
+        f"  guard profile: {sc.guard_profile}",
         f"  guards [{mode}]:",
         f"    joint speed |qd| > {sc.max_joint_velocity_radps} rad/s",
-        f"    drift  |Y-Y0|,|Z-Z0| > {sc.max_abs_orthogonal_drift_m} m; orientation error > {sc.max_orientation_error_rad} rad",
-        f"    TCP speed > {lim.max_tcp_speed_mps} m/s; TCP accel > {lim.max_tcp_accel_mps2} m/s^2; "
-        f"waypoint jump > {lim.max_waypoint_jump_m} m per cycle",
-        f"    drive travel |x-x0| > {envelope.max_drive_travel_m} m",
+        f"    TCP speed > {lim.max_tcp_speed_mps} m/s; TCP accel > {lim.max_tcp_accel_mps2} m/s^2",
+        volume_line,
+        f"    tube{tube_note}:",
+        f"      drift  |Y-Y0|,|Z-Z0| > {sc.max_abs_orthogonal_drift_m} m; orientation error > {sc.max_orientation_error_rad} rad",
+        f"      waypoint jump > {lim.max_waypoint_jump_m} m per cycle; drive travel |x-x0| > {envelope.max_drive_travel_m} m",
         f"    pendulum fell (LQR phase, |phi_up| > {envelope.fall_phi_rad} rad)",
         f"    tip below floor (tip_z < {envelope.min_tip_z_m} m)",
         "    encoder stale / lost / out-of-range (PendulumSensorMonitor), loop deadline miss, stale RTDE state, "

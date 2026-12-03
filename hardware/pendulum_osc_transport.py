@@ -48,7 +48,7 @@ from controller_core.cartpole.real_contracts import (
 )
 from controller_core.dynamics_residual import joint_acceleration_residual, predict_joint_acceleration
 from controller_core.model_dynamics import PinocchioUR5eDynamics
-from controller_core.safety import ImpedanceSafetyConfig, ImpedanceSafetyMonitor
+from controller_core.safety import ImpedanceSafetyConfig, ImpedanceSafetyMonitor, guard_profile_summary
 from controller_core.x_axis_cartesian_impedance import (
     CartesianImpedanceConfig,
     XAxisCartesianImpedanceController,
@@ -67,6 +67,7 @@ from .safety import (
     StaleStateMonitor,
     UR5eSafetyLimits,
     is_robot_safety_normal,
+    require_workspace_volume_for_live_torque,
 )
 from .timing import TimingTracker, monotonic_ns
 from .transport_common import impedance_safety_config_from_section
@@ -99,7 +100,9 @@ _SAFETY_KEYS = frozenset(
         "max_joint_velocity_radps",
     }
 )
-_MOVE_KEYS = frozenset(f.name for f in fields(CartesianMoveLimits))
+#: guard_profile / workspace_volume come from controller.safety for every stage, never from an envelope.
+_GUARD_KEYS = frozenset({"guard_profile", "workspace_volume"})
+_MOVE_KEYS = frozenset(f.name for f in fields(CartesianMoveLimits)) - _GUARD_KEYS
 _EXTRA_KEYS = frozenset(
     {
         "max_drive_travel_m",
@@ -667,6 +670,12 @@ def check_motion_prerequisites(
         )
     if stage == "r3_flip_hold" and params_bundle.get("flip_hold_validated_robust") is not True:
         raise ValueError(FLIP_HOLD_NOT_ROBUST_MSG)
+    safety_cfg = config.envelope_for(stage).safety_cfg
+    require_workspace_volume_for_live_torque(
+        safety_cfg.guard_profile,
+        safety_cfg.workspace_volume,
+        entry_point=f"pendulum stage {stage!r}",
+    )
     return payload
 
 
@@ -1016,9 +1025,20 @@ def run_pendulum_osc(
                     if phases is not None:
                         phases.record("controller_ns", monotonic_ns() - t_ctrl)
 
+                    # Pendulum tip for the workspace volume: below the hinge by L*cos(phi_sw); its
+                    # horizontal offset (L*|sin(phi_sw)|, direction set by the uncalibrated hinge axis)
+                    # is covered by a ball of that radius.
+                    tip_points = tip_radii = None
+                    if out is not None:
+                        hinge = np.array([float(tcp[0]), float(tcp[1]), float(tcp[2]) + config.hinge_offset_z_m])
+                        tip_points = {
+                            "pendulum_tip": hinge - np.array([0.0, 0.0, config.rod_length_m * math.cos(out.phi_sw)])
+                        }
+                        tip_radii = {"pendulum_tip": abs(config.rod_length_m * math.sin(out.phi_sw))}
                     d = safety.check(
                         robot_state, x_error=float(output.x_error),
                         orientation_error_norm=float(output.orientation_error_norm), axis_target_moving=True,
+                        extra_points=tip_points, point_radii=tip_radii,
                     )
                     if not d.ok:
                         trips.append(("safety", d.reason or "safety_stop"))
@@ -1034,12 +1054,19 @@ def run_pendulum_osc(
                         trips.append(("cartesian", md.reason or "cartesian_move_stop"))
 
                     # ---- pendulum / drive guards -------------------------------------
+                    tube_advisories = [r for r in (d.advisory_reason, md.advisory_reason) if r]
                     travel = abs(x_cart - x0)
                     max_drive_travel = max(max_drive_travel, travel)
                     if envelope.max_drive_travel_m is not None and travel > envelope.max_drive_travel_m:
-                        trips.append(
-                            ("drive_travel", f"drive_travel: |x-x0|={travel:.4f} m > {envelope.max_drive_travel_m} m")
-                        )
+                        travel_reason = f"drive_travel: |x-x0|={travel:.4f} m > {envelope.max_drive_travel_m} m"
+                        if envelope.safety_cfg.tube_trips:
+                            trips.append(("drive_travel", travel_reason))
+                        else:
+                            tube_advisories.append(travel_reason)
+                    if tube_advisories:
+                        row["tube_advisory"] = "; ".join(tube_advisories)
+                    if d.workspace_min_clearance_m is not None:
+                        row["workspace_min_clearance_m"] = d.workspace_min_clearance_m
                     if out is not None:
                         if out.phase == "lqr" and abs(out.phi_up) > envelope.fall_phi_rad:
                             trips.append(
@@ -1214,13 +1241,18 @@ def run_pendulum_osc(
         "envelope": envelope.raw,
         "envelope_resolved": {
             "safety_cfg": {k: getattr(envelope.safety_cfg, k) for k in sorted(_SAFETY_KEYS)},
-            "move_limits": {f.name: getattr(envelope.move_limits, f.name) for f in fields(envelope.move_limits)},
+            "move_limits": {
+                f.name: getattr(envelope.move_limits, f.name)
+                for f in fields(envelope.move_limits)
+                if f.name not in _GUARD_KEYS
+            },
             "max_drive_travel_m": envelope.max_drive_travel_m,
             "fall_phi_rad": envelope.fall_phi_rad,
             "min_tip_z_m": envelope.min_tip_z_m,
             "catch_timeout_s": envelope.catch_timeout_s,
         },
         "would_have_tripped_log_only": would_trip,
+        **guard_profile_summary(envelope.safety_cfg, trace_rows),
         "dynamics_source": config.dynamics_source,
         "friction_comp": config.friction_comp,
         "tcp_offset_in_flange_m": tcp_offset.tolist(),

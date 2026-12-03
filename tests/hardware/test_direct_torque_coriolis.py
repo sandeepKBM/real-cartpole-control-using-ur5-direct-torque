@@ -26,7 +26,10 @@ from hardware.link import UR5eState  # noqa: E402
 from hardware.poses import HEIGHT_ALPHA_0_5_Q  # noqa: E402
 from hardware.safety import UR5eSafetyLimits  # noqa: E402
 
-CONFIG = REPO_ROOT / "config" / "ur5e_mujoco_torque_osc_tuned.yaml"
+from _guard_profile_configs import legacy_tube_copy  # noqa: E402
+
+# legacy_tube copy: the live-torque loop refuses the shipped config (workspace profile, no volume).
+CONFIG = legacy_tube_copy(REPO_ROOT / "config" / "ur5e_mujoco_torque_osc_tuned.yaml")
 
 
 class _MockDTLinkNonzeroVelocity:

@@ -27,6 +27,12 @@ sys.path.insert(0, str(REPO_ROOT))
 
 from controller_core.logging_utils import JsonlTraceWriter, json_dumps_safe  # noqa: E402
 from controller_core.kinematics_utils import orientation_error_vec_wxyz, rotmat_to_quat  # noqa: E402
+from controller_core.safety import (  # noqa: E402
+    GUARD_PROFILES,
+    apply_safety_profile,
+    guard_profile_summary,
+    validated_guard_profile,
+)
 from mujoco_ur5e_tools import get_compiled_ur5e_torque_model_diagnostics  # noqa: E402
 from mujoco_ur5e_tools import validate_ur5e_torque_xml_source_tree  # noqa: E402
 from simulation.ur5e_mujoco_torque import (  # noqa: E402
@@ -306,6 +312,25 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--accel-hard-multiple", type=float, default=None, help="Override CartesianMoveLimits.accel_hard_multiple (class default 5.0).")
     p.add_argument("--speed-max-consecutive-violations", type=int, default=None, help="Override CartesianMoveLimits.speed_max_consecutive_violations (class default 1).")
     p.add_argument("--speed-hard-multiple", type=float, default=None, help="Override CartesianMoveLimits.speed_hard_multiple (class default 5.0).")
+    p.add_argument(
+        "--safety-profile",
+        type=Path,
+        default=None,
+        help=(
+            "Named safety profile YAML (e.g. config/safety_profiles/legacy_tube.yaml) whose "
+            "controller.safety keys override the run config's. Applied before --guard-profile."
+        ),
+    )
+    p.add_argument(
+        "--guard-profile",
+        choices=list(GUARD_PROFILES),
+        default=None,
+        help=(
+            "workspace: drift/orientation/growth tube checks are reported but never trip; "
+            "legacy_tube: they trip. Default: controller.safety.guard_profile from the config "
+            "(after --safety-profile), else workspace. Recorded in summary.json."
+        ),
+    )
     return p.parse_args()
 
 
@@ -770,6 +795,14 @@ def run() -> int:
     cfg = _load_yaml(args.config)
     mujoco_cfg = cfg["mujoco"]
     ctrl_cfg = cfg["controller"]
+    guard_profile_source = "config" if (ctrl_cfg.get("safety") or {}).get("guard_profile") is not None else "default"
+    if args.safety_profile is not None:
+        ctrl_cfg = apply_safety_profile(ctrl_cfg, _load_yaml(_resolve_path(args.safety_profile)))
+        guard_profile_source = f"safety_profile:{args.safety_profile}"
+    if args.guard_profile is not None:
+        ctrl_cfg = {**ctrl_cfg, "safety": {**(ctrl_cfg.get("safety") or {}), "guard_profile": args.guard_profile}}
+        guard_profile_source = "cli"
+    guard_profile = validated_guard_profile((ctrl_cfg.get("safety") or {}).get("guard_profile"))
     reward_cfg = cfg.get("reward", {})
     scene_xml = _resolve_path(args.scene if args.scene is not None else mujoco_cfg["scene_xml"])
     output_dir = _resolve_path(args.output_dir if args.output_dir is not None else mujoco_cfg["output_dir"])
@@ -799,6 +832,8 @@ def run() -> int:
         "failure_reason": "",
         "actuation_delay_steps": int(args.actuation_delay_steps),
         "state_delay_steps": int(args.state_delay_steps),
+        "guard_profile": guard_profile,
+        "guard_profile_source": guard_profile_source,
     }
 
     if trajectory_profile in _MOVE_DURATION_PROFILES:
@@ -945,7 +980,11 @@ def run() -> int:
     if bool(args.enable_tcp_accel_guard):
         from hardware.safety import CartesianMoveMonitor
 
-        move_limits = _resolve_tcp_accel_guard_limits(args)
+        move_limits = dataclasses.replace(
+            _resolve_tcp_accel_guard_limits(args),
+            guard_profile=adapter.safety_monitor.cfg.guard_profile,
+            workspace_volume=adapter.safety_monitor.cfg.workspace_volume,
+        )
         move_monitor = CartesianMoveMonitor(move_limits)
         tcp_pose0 = np.concatenate(
             [np.asarray(state0.ee_pos, dtype=np.float64).reshape(3), np.zeros(3, dtype=np.float64)]
@@ -1412,6 +1451,20 @@ def run() -> int:
             if move_monitor is not None:
                 row["tcp_accel_guard_ok"] = bool(move_guard_decision.ok) if move_guard_decision is not None else True
                 row["tcp_accel_guard_reason"] = str(move_guard_decision.reason) if move_guard_decision is not None else ""
+            # Present only when there is something to report, so rows of a run
+            # with no tube advisory and no workspace volume keep their shape.
+            tube_advisory = "; ".join(
+                r
+                for r in (
+                    post_safety.advisory_reason,
+                    move_guard_decision.advisory_reason if move_guard_decision is not None else "",
+                )
+                if r
+            )
+            if tube_advisory:
+                row["tube_advisory"] = tube_advisory
+            if post_safety.workspace_min_clearance_m is not None:
+                row["workspace_min_clearance_m"] = post_safety.workspace_min_clearance_m
             trace_rows.append(row)
             trace_writer.write_row(row)
             if not row_safety_ok:
@@ -1531,6 +1584,7 @@ def run() -> int:
         summary["failure_reason"] = termination_reason
     if move_monitor is not None:
         summary["tcp_accel_guard_tripped"] = bool(termination_reason.startswith("tcp_accel_guard:"))
+    summary.update(guard_profile_summary(adapter.safety_monitor.cfg, trace_rows))
     if args.mode == "safety-clipping":
         summary["success"] = bool(clip_observed) and not safety_violation
 

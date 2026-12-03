@@ -38,23 +38,37 @@ from hardware.local_dynamics import LocalMujocoDynamics, LocalPinocchioFastDynam
 from hardware.pendulum_encoder import PendulumSensorLimits, PendulumSensorMonitor  # noqa: E402
 from hardware.safety import NOISE_ROBUST_GUARD_OVERRIDES, UR5eSafetyLimits  # noqa: E402
 
+from _guard_profile_configs import (  # noqa: E402
+    WIDE_WORKSPACE_VOLUME,
+    config_copy_with_safety,
+    legacy_tube_copy,
+)
+
 REAL_CONFIG = REPO / "config" / "ur5e_real_pendulum_goal1_osc.yaml"
 
 
-def _zero_offset_copy(src: Path) -> Path:
+def _zero_offset_copy(src: Path, *, guard_profile: str = "legacy_tube") -> Path:
     """The shipped YAML sets hardware.tcp_offset_in_flange_m (real PolyScope TCP). The fake links
     here report tcp == flange, so the legacy scenarios run on a copy with that key removed
-    (== the previous behavior); the offset tests use REAL_CONFIG / explicit overrides."""
+    (== the previous behavior); the offset tests use REAL_CONFIG / explicit overrides.
+
+    The copy is pinned to ``guard_profile: legacy_tube`` by default: the shipped YAML uses the
+    workspace profile with an empty workspace volume, which refuses every motion stage, and these
+    scenarios assert the tube trips (drive_travel, drift) as they always have. The workspace-profile
+    behaviour is covered by the ``test_workspace_*`` tests below."""
     import tempfile
 
     cfg = yaml.safe_load(src.read_text())
     cfg["hardware"].pop("tcp_offset_in_flange_m", None)
+    cfg["controller"]["safety"]["guard_profile"] = guard_profile
     out = Path(tempfile.mkdtemp(prefix="pot_cfg_")) / src.name
     out.write_text(yaml.safe_dump(cfg))
     return out
 
 
 CONFIG = _zero_offset_copy(REAL_CONFIG)
+#: Shipped config (keeps the real TCP offset) pinned to legacy_tube, for CLI dry runs of motion stages.
+REAL_CONFIG_LEGACY = legacy_tube_copy(REAL_CONFIG)
 ARM_Q = np.array([-2.3688, -2.1801, -1.8838, -0.7962, -1.5707963, 0.0206])
 HAVE_CASCADE = importlib.util.find_spec("controller_core.cartpole.goal1_cascade") is not None
 
@@ -574,7 +588,7 @@ def test_cli_dry_run_prints_guards_and_connects_nothing(forbid_connect, capsys, 
 
     pj, cal = _write_bundle(tmp_path)
     assert cli.main(["--stage", stage, "--calibration", str(cal), "--params-json", str(pj), "--dry-run",
-                     "--expected-payload-kg", "0.5"]) == 0
+                     "--expected-payload-kg", "0.5", "--config", str(REAL_CONFIG_LEGACY)]) == 0
     out = capsys.readouterr().out
     assert "drive travel" in out and "pendulum fell" in out and "tip below floor" in out and "DRY RUN" in out
 
@@ -890,14 +904,14 @@ def test_cli_dry_run_flip_hold_requires_robust_bundle_and_prints_bundle(forbid_c
 
     pj, cal = _write_bundle(tmp_path, robust=False)
     args = ["--stage", "r3_flip_hold", "--calibration", str(cal), "--params-json", str(pj), "--dry-run",
-            "--expected-payload-kg", "0.5"]
+            "--expected-payload-kg", "0.5", "--config", str(REAL_CONFIG_LEGACY)]
     assert cli.main(args) == 2
     cap = capsys.readouterr()
     assert "flip_hold_validated_robust" in cap.err and "flip_hold_validated_robust=False" in cap.out
     (tmp_path / "ok").mkdir()
     pj2, cal2 = _write_bundle(tmp_path / "ok", robust=True)
     args2 = ["--stage", "r3_flip_hold", "--calibration", str(cal2), "--params-json", str(pj2), "--dry-run",
-             "--expected-payload-kg", "0.5"]
+             "--expected-payload-kg", "0.5", "--config", str(REAL_CONFIG_LEGACY)]
     assert cli.main(args2) == 0
     assert "flip_hold_validated_robust=True" in capsys.readouterr().out
 
@@ -1018,3 +1032,98 @@ def test_cli_offset_override_reaches_plan(forbid_connect, capsys):
     rc = cli.main(["--stage", "r0_receive", "--duration-s", "1", "--dry-run", "--config", str(CONFIG),
                    "--tcp-offset-in-flange-m", "0.001", "0.002", "0.03"])
     assert rc == 0 and "[0.001, 0.002, 0.03]" in capsys.readouterr().out
+
+
+# ------------------------------------------------------------------ guard profile: workspace
+#: Shipped workspace profile + empty workspace_volume, zero TCP offset (fake links report tcp == flange).
+WS_EMPTY_CONFIG = _zero_offset_copy(REAL_CONFIG, guard_profile="workspace")
+
+
+def _ws_config(tmp_path, volume, **env_updates):
+    """Workspace-profile copy with ``volume`` set and optional envelope tweaks."""
+    cfg = yaml.safe_load(WS_EMPTY_CONFIG.read_text())
+    cfg["controller"]["safety"]["workspace_volume"] = volume
+    for st in cfg["envelopes"]:
+        cfg["envelopes"][st] = dict(cfg["envelopes"][st] or {})
+        cfg["envelopes"][st].update(env_updates)
+    p = tmp_path / "ws_cfg.yaml"
+    p.write_text(yaml.safe_dump(cfg))
+    return p
+
+
+@pytest.mark.parametrize("stage", MOTION_STAGES)
+def test_workspace_empty_volume_refuses_motion_before_connect(tmp_path, fk, dyn, stage):
+    from hardware.safety import WorkspaceVolumeRequiredError
+
+    link, sensor = make_link(fk), FakeSensor()
+    with pytest.raises(WorkspaceVolumeRequiredError, match=r"controller\.safety\.workspace_volume"):
+        run(stage, link, sensor, WS_EMPTY_CONFIG, tmp_path, dyn=dyn, fk=fk)
+    assert link.log["connect"] == [] and not sensor.started and link.log["torque"] == []
+
+
+def test_workspace_empty_volume_still_runs_shadow(tmp_path, fk, dyn):
+    res = run("r1_shadow", make_link(fk), FakeSensor(), WS_EMPTY_CONFIG, tmp_path, dyn=dyn, fk=fk, opt_in=False)
+    assert res.ok and res.summary["guard_profile"] == "workspace" and res.summary["workspace_volume"] is None
+
+
+def test_workspace_with_volume_runs_and_records_clearance(tmp_path, fk, dyn):
+    cfg = _ws_config(tmp_path, WIDE_WORKSPACE_VOLUME)
+    res = run("r2_damp", make_link(fk), FakeSensor(), cfg, tmp_path, dyn=dyn, fk=fk)
+    assert res.ok, res.reason
+    s = res.summary
+    assert s["guard_profile"] == "workspace"
+    assert [p["name"] for p in s["workspace_volume"]["planes"]] == [p["name"] for p in WIDE_WORKSPACE_VOLUME["planes"]]
+    rows = [json.loads(l) for l in res.trace_path.read_text().splitlines()]
+    clear = [r["workspace_min_clearance_m"] for r in rows if "workspace_min_clearance_m" in r]
+    assert clear and s["workspace_min_clearance_m"] == pytest.approx(min(clear))
+    record = json.loads((res.output_dir / "run_record.json").read_text())
+    assert record["guard_profile"] == "workspace"
+
+
+def test_workspace_drive_travel_is_advisory_not_a_trip(tmp_path, fk, dyn):
+    # Same ramp that trips test_drive_travel_trips under legacy_tube.
+    cfg = _ws_config(tmp_path, WIDE_WORKSPACE_VOLUME, max_drive_travel_m=0.05)
+    link = make_link(fk, tcp_fn=lambda t: np.array([0.5 * max(0.0, t - 0.3) ** 2, 0.0, 0.0]))
+    res = run("r3_flip_hold", link, FakeSensor(), cfg, tmp_path, dyn=dyn, fk=fk, duration=2.0)
+    assert not str(res.summary["termination_reason"]).startswith("drive_travel"), res.summary["termination_reason"]
+    rows = [json.loads(l) for l in res.trace_path.read_text().splitlines()]
+    assert any("drive_travel: |x-x0|=" in (r.get("tube_advisory") or "") for r in rows)
+    assert res.summary["tube_advisory_count"] > 0
+    assert res.summary["max_drive_travel_m"] > 0.05
+
+
+def test_workspace_volume_trips_on_tcp(tmp_path, fk, dyn):
+    x0 = float(fk(ARM_Q)[0])
+    volume = {"planes": [{"name": "x_max", "normal": [1, 0, 0], "offset_m": x0 + 0.04}]}
+    cfg = _ws_config(tmp_path, volume)
+    link = make_link(fk, tcp_fn=lambda t: np.array([0.5 * max(0.0, t - 0.3) ** 2, 0.0, 0.0]))
+    res = run("r3_flip_hold", link, FakeSensor(), cfg, tmp_path, dyn=dyn, fk=fk, duration=2.0)
+    assert not res.ok
+    assert res.summary["termination_reason"].startswith("workspace: tcp crossed x_max by ")
+    assert link.log["torque"] and np.all(link.log["torque"][-1][1] == 0.0)
+
+
+def test_workspace_volume_checks_the_pendulum_tip(tmp_path, fk, dyn):
+    cfg_obj = pot.load_pendulum_osc_config(WS_EMPTY_CONFIG)
+    tcp_z = float(fk(ARM_Q)[2])
+    tip_z = tcp_z + cfg_obj.hinge_offset_z_m - cfg_obj.rod_length_m  # hanging (phi_sw = 0)
+    floor_z = 0.5 * (tcp_z + tip_z)  # TCP above it, hanging tip below it
+    volume = {"planes": [{"name": "floor", "normal": [0, 0, -1], "offset_m": -floor_z}]}
+    cfg = _ws_config(tmp_path, volume)
+    res = run("r3_flip_hold", make_link(fk), FakeSensor(), cfg, tmp_path, dyn=dyn, fk=fk, duration=1.0)
+    assert not res.ok
+    assert res.summary["termination_reason"].startswith("workspace: pendulum_tip crossed floor by ")
+
+
+def test_cli_dry_run_refuses_motion_with_the_shipped_empty_volume(forbid_connect, capsys, tmp_path):
+    import ur5e_pendulum_osc as cli
+
+    pj, cal = _write_bundle(tmp_path)
+    rc = cli.main(["--stage", "r2_damp", "--calibration", str(cal), "--params-json", str(pj), "--dry-run",
+                   "--expected-payload-kg", "0.5"])
+    assert rc == 2
+    assert "controller.safety.workspace_volume" in capsys.readouterr().err
+    # receive-only and shadow stages are not refused
+    assert cli.main(["--stage", "r1_shadow", "--calibration", str(cal), "--params-json", str(pj), "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "guard profile: workspace" in out and "workspace volume: NOT CONFIGURED" in out

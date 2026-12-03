@@ -23,6 +23,12 @@ from hardware.poses import HEIGHT_ALPHA_0_5_CLEARANCE_Q  # noqa: E402
 from hardware.x_transport import _joint_move_ur5e_link, _validate_start_q_rad, run_x_transport  # noqa: E402
 from hardware.link import UR5eLink  # noqa: E402
 
+from _guard_profile_configs import legacy_tube_copy  # noqa: E402
+
+# Live-torque modes read controller.safety before dispatch (workspace-volume refusal), so they need a
+# real config; legacy_tube keeps the dispatch path under test unchanged.
+LIVE_TORQUE_CONFIG = legacy_tube_copy(REPO_ROOT / "config" / "ur5e_mujoco_torque_osc_tuned.yaml")
+
 
 ALPHA_0_1_Q = np.array([0.0, -1.423717, -0.240000, -1.453717, 0.0, 0.0], dtype=np.float64)
 
@@ -202,7 +208,7 @@ def test_direct_torque_transport_blocks_before_connect_without_motion_opt_in(mon
         run_x_transport(
             control_mode="direct_torque",
             robot_ip="127.0.0.1",
-            config_path=Path("unused.yaml"),
+            config_path=LIVE_TORQUE_CONFIG,
             target_x_delta_m=0.02,
             move_duration_s=1.0,
             duration_s=2.0,
@@ -240,7 +246,7 @@ def test_direct_torque_transport_connects_with_control_when_opted_in(monkeypatch
         run_x_transport(
             control_mode="direct_torque",
             robot_ip="127.0.0.1",
-            config_path=Path("unused.yaml"),
+            config_path=LIVE_TORQUE_CONFIG,
             target_x_delta_m=0.02,
             move_duration_s=1.0,
             duration_s=2.0,
@@ -280,7 +286,7 @@ def test_run_x_transport_urscript_forwards_move_limit_overrides(monkeypatch):
     run_x_transport(
         control_mode="urscript",
         robot_ip="127.0.0.1",
-        config_path=Path("unused.yaml"),
+        config_path=LIVE_TORQUE_CONFIG,
         target_x_delta_m=0.02,
         move_duration_s=1.0,
         duration_s=2.0,
@@ -327,7 +333,7 @@ def test_run_x_transport_velocity_forwards_move_limit_overrides(monkeypatch):
     result = run_x_transport(
         control_mode="velocity",
         robot_ip="127.0.0.1",
-        config_path=Path("unused.yaml"),
+        config_path=LIVE_TORQUE_CONFIG,
         target_x_delta_m=0.02,
         move_duration_s=1.0,
         duration_s=2.0,

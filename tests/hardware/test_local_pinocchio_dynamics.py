@@ -36,7 +36,10 @@ from hardware.local_dynamics import (  # noqa: E402
     normalize_dynamics_source,
 )
 
-CONFIG = REPO_ROOT / "config" / "ur5e_mujoco_torque_osc_tuned.yaml"
+from _guard_profile_configs import legacy_tube_copy  # noqa: E402
+
+# legacy_tube copy: the live-torque loop refuses the shipped config (workspace profile, no volume).
+CONFIG = legacy_tube_copy(REPO_ROOT / "config" / "ur5e_mujoco_torque_osc_tuned.yaml")
 
 
 def test_local_pinocchio_dynamics_alias_unchanged() -> None:

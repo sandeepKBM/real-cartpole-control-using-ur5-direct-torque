@@ -37,7 +37,10 @@ from hardware.residual_observer_worker import ResidualObserverWorkerHandle, star
 from hardware.safety import UR5eSafetyLimits
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-CONFIG = REPO_ROOT / "config" / "ur5e_mujoco_torque_osc_tuned.yaml"
+from _guard_profile_configs import legacy_tube_copy  # noqa: E402
+
+# legacy_tube copy: the live-torque loop refuses the shipped config (workspace profile, no volume).
+CONFIG = legacy_tube_copy(REPO_ROOT / "config" / "ur5e_mujoco_torque_osc_tuned.yaml")
 GOLDEN_TRACE_PATH = Path(__file__).resolve().parent / "fixtures" / "direct_torque_sync_pre_async_baseline_trace.json"
 
 

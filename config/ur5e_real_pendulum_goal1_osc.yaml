@@ -126,6 +126,16 @@ controller:
     max_abs_z_drift_m: 0.03
     max_abs_orthogonal_drift_m: 0.03
     max_orientation_error_rad: 0.25
+    # workspace: the drift/orientation/travel tube above is logged as an advisory and never trips;
+    # spatial safety is the absolute workspace volume below (robot base frame, TCP and pendulum tip).
+    guard_profile: workspace
+    # EMPTY until measured on the real rig. Motion stages (r2_damp/r3_*) refuse to start while this is
+    # empty; r0_receive/r1_shadow still run. Schema:
+    #   workspace_volume:
+    #     margin_m: 0.02
+    #     planes:
+    #       - {name: floor, normal: [0, 0, -1], offset_m: -0.05}   # keep normal . p <= offset_m
+    workspace_volume:
 
 reward:
   alive_bonus: 0.5

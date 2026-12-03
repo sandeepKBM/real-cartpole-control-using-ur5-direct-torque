@@ -13,7 +13,7 @@ from typing import Any
 import numpy as np
 import yaml
 
-from controller_core.safety import ImpedanceSafetyConfig, ImpedanceSafetyMonitor
+from controller_core.safety import ImpedanceSafetyConfig, ImpedanceSafetyMonitor, guard_profile_summary
 
 from .link import RTDELinkError, RTDEStateError, UR5eState, _load_rtde_classes
 from .poses import HEIGHT_ALPHA_0_5_CLEARANCE_Q
@@ -24,6 +24,7 @@ from .safety import (
     StaleStateMonitor,
     UR5eSafetyLimits,
     is_robot_safety_normal,
+    require_workspace_volume_for_live_torque,
 )
 from .transport_common import impedance_safety_config_from_section, validate_transport_axis_index
 from .urscript_gen import (
@@ -162,6 +163,12 @@ def run_urscript_x_transport(
 
     control_cls, receive_cls = _load_rtde_classes()
     safety_cfg = _load_safety_cfg(config_path)
+    require_workspace_volume_for_live_torque(
+        safety_cfg.guard_profile,
+        safety_cfg.workspace_volume,
+        entry_point="urscript transport",
+        config_path=config_path,
+    )
     safety = ImpedanceSafetyMonitor(safety_cfg)
 
     control = control_cls(robot_ip, 500.0)
@@ -326,6 +333,13 @@ def run_urscript_x_transport(
                     monitor_fault.append(move_decision.reason or "cartesian_move_stop")
                     _set_stop_register(control, stop_reg, 1)
                     return
+                tube_advisory = "; ".join(
+                    r for r in (decision.advisory_reason, move_decision.advisory_reason) if r
+                )
+                if tube_advisory:
+                    trace_rows[-1]["tube_advisory"] = tube_advisory
+                if decision.workspace_min_clearance_m is not None:
+                    trace_rows[-1]["workspace_min_clearance_m"] = decision.workspace_min_clearance_m
                 if not is_robot_safety_normal(st.safety_status):
                     monitor_fault.append(f"robot_safety_status_abnormal: {st.safety_status}")
                     _set_stop_register(control, stop_reg, 1)
@@ -418,6 +432,7 @@ def run_urscript_x_transport(
         "use_lambda": bool(params.use_lambda),
         "direct_torque_friction": "v2_per_joint",
         "success": termination_reason == "duration_complete" and not monitor_fault,
+        **guard_profile_summary(safety_cfg, trace_rows),
     }
     if output_dir is not None:
         if trace_rows:

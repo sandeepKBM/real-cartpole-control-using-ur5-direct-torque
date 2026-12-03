@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 
 import numpy as np
+import yaml
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,8 +16,8 @@ from .direct_torque_link import UR5eDirectTorqueLink
 from .direct_torque_transport import DirectTorqueTransportResult, run_x_transport_direct_torque
 from .link import UR5eLink
 from .position_transport import PositionTransportResult, run_x_transport_position
-from .safety import UR5eSafetyLimits
-from .transport_common import validate_transport_axis_index
+from .safety import UR5eSafetyLimits, require_workspace_volume_for_live_torque
+from .transport_common import impedance_safety_config_from_section, validate_transport_axis_index
 from .urscript_transport import UrscriptTransportResult, run_urscript_x_transport
 from .velocity_transport import VelocityTransportResult, run_x_transport_velocity
 
@@ -59,6 +60,27 @@ def _check_wrist_singularity_for_cartesian_mode(mode: str, start_q_rad: np.ndarr
             f"Use --control-mode direct_torque (joint-space torque, bypasses the "
             f"IK layer) for singular or near-singular poses."
         )
+
+
+#: Control modes that move the arm; with the ``workspace`` guard profile they
+#: refuse to start unless a workspace volume is configured, since the tube no
+#: longer bounds where the TCP can go.
+LIVE_TORQUE_CONTROL_MODES = ("direct_torque", "urscript", "position", "velocity")
+
+
+def _check_workspace_volume_for_live_torque(mode: str, config_path: Path) -> None:
+    """Refuse a live-torque mode whose config has no workspace volume under
+    the ``workspace`` guard profile. Host-side; runs before any connection."""
+    if mode not in LIVE_TORQUE_CONTROL_MODES:
+        return
+    cfg = yaml.safe_load(Path(config_path).read_text(encoding="utf-8")) or {}
+    safety_cfg = impedance_safety_config_from_section((cfg.get("controller", {}) or {}).get("safety", {}) or {})
+    require_workspace_volume_for_live_torque(
+        safety_cfg.guard_profile,
+        safety_cfg.workspace_volume,
+        entry_point=f"control_mode={mode!r}",
+        config_path=config_path,
+    )
 
 
 def _validate_start_q_rad(start_q_rad: np.ndarray) -> np.ndarray:
@@ -167,6 +189,7 @@ def run_x_transport(
     if start_q_rad is not None:
         start_q_rad = _validate_start_q_rad(start_q_rad)
     _check_wrist_singularity_for_cartesian_mode(mode, start_q_rad)
+    _check_workspace_volume_for_live_torque(mode, config_path)
     if trajectory_profile != "min_jerk_move_hold" and mode != "direct_torque":
         # accel/duration profiles are wired for the direct_torque OSC loop
         # only tonight -- position/urscript have their own separate

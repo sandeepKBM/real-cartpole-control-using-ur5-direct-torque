@@ -31,7 +31,8 @@ TOL = 0.03  # max_abs_orthogonal_drift_m used throughout
 
 
 def _cfg() -> ImpedanceSafetyConfig:
-    return ImpedanceSafetyConfig(max_abs_orthogonal_drift_m=TOL)
+    # legacy_tube: these tests pin the drift guard's trip behavior.
+    return ImpedanceSafetyConfig(max_abs_orthogonal_drift_m=TOL, guard_profile="legacy_tube")
 
 
 def _state(ee: np.ndarray) -> dict:

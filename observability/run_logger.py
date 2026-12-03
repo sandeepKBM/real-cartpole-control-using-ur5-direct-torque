@@ -326,6 +326,12 @@ class RunRecord:
     duration_s: float | None = None
     move_duration_s: float | None = None
     hold_duration_s: float | None = None
+    # guard profile: "workspace" (tube checks advisory only) or "legacy_tube"
+    guard_profile: str | None = None
+    tube_advisory_count: int = 0
+    tube_advisory_first_reason: str | None = None
+    tube_advisory_first_time_s: float | None = None
+    workspace_min_clearance_m: float | None = None
     extra: dict[str, Any] = field(default_factory=dict)
 
 
@@ -466,6 +472,13 @@ class RunLogger:
             duration_s=_as_float_or_none(summary.get("duration_s")),
             move_duration_s=_as_float_or_none(summary.get("move_duration_s")),
             hold_duration_s=_as_float_or_none(summary.get("hold_duration_s")),
+            guard_profile=str(summary.get("guard_profile") or getattr(cfg, "guard_profile", "") or "") or None,
+            tube_advisory_count=int(summary.get("tube_advisory_count", 0) or 0),
+            tube_advisory_first_reason=(
+                str(summary["tube_advisory_first_reason"]) if summary.get("tube_advisory_first_reason") else None
+            ),
+            tube_advisory_first_time_s=_as_float_or_none(summary.get("tube_advisory_first_time_s")),
+            workspace_min_clearance_m=_as_float_or_none(summary.get("workspace_min_clearance_m")),
         )
         return record
 

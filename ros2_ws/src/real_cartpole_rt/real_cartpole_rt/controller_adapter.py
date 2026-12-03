@@ -25,7 +25,7 @@ class ControllerAdapter:
             CartesianImpedanceConfig,
             XAxisCartesianImpedanceController,
         )
-        from controller_core.safety import ImpedanceSafetyConfig, ImpedanceSafetyMonitor
+        from controller_core.safety import ImpedanceSafetyConfig, ImpedanceSafetyMonitor, guard_fields_from_section
         from controller_core.filters import TorqueCommandFilter
 
         y = load_yaml_config(config_path)
@@ -45,6 +45,7 @@ class ControllerAdapter:
             max_joint_velocity_radps=float(safe_y.get("max_joint_velocity_radps", 1.5)),
             emergency_stop_on_nan=bool(safe_y.get("emergency_stop_on_nan", True)),
             emergency_stop_on_joint_limit=bool(safe_y.get("emergency_stop_on_joint_limit", True)),
+            **guard_fields_from_section(safe_y),
         ))
 
         # Torque command filter: use the per-joint rate limits if the config has them,

@@ -145,6 +145,8 @@ class TestEStopLatch:
 
 
 def _monitor(**overrides) -> CartesianMoveMonitor:
+    # legacy_tube unless a test asks otherwise: these tests pin the tube guards' trip behavior.
+    overrides.setdefault("guard_profile", "legacy_tube")
     return CartesianMoveMonitor(CartesianMoveLimits(**overrides))
 
 

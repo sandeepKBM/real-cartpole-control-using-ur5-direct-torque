@@ -2,12 +2,90 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from typing import Any
 
 import numpy as np
 
 from .state_types import RobotState
+from .workspace_volume import WorkspaceVolume, workspace_volume_from_section
+
+#: Guard profiles. Under ``workspace`` the path-relative TUBE checks (drift from
+#: the start pose, orientation error, tracking-error growth, and on the hardware
+#: monitor the per-cycle waypoint jump) are computed and reported as advisories
+#: but never trip; spatial safety comes from the absolute workspace volume.
+#: Under ``legacy_tube`` the tube checks trip exactly as they always have.
+GUARD_PROFILE_WORKSPACE = "workspace"
+GUARD_PROFILE_LEGACY_TUBE = "legacy_tube"
+GUARD_PROFILES = (GUARD_PROFILE_WORKSPACE, GUARD_PROFILE_LEGACY_TUBE)
+DEFAULT_GUARD_PROFILE = GUARD_PROFILE_WORKSPACE
+
+
+def validated_guard_profile(value: Any) -> str:
+    """Normalize a guard profile name; ``None`` means the default. Unknown names raise."""
+    if value is None:
+        return DEFAULT_GUARD_PROFILE
+    name = str(value).strip().lower()
+    if name not in GUARD_PROFILES:
+        raise ValueError(f"guard_profile must be one of {list(GUARD_PROFILES)}; got {value!r}")
+    return name
+
+
+def guard_fields_from_section(section: Mapping[str, Any] | None) -> dict[str, Any]:
+    """``guard_profile`` and ``workspace_volume`` from a YAML ``safety:`` section.
+
+    Shared by every loader that builds an ``ImpedanceSafetyConfig`` or a
+    ``CartesianMoveLimits`` so both read the same two keys the same way.
+    """
+    section = section or {}
+    return {
+        "guard_profile": validated_guard_profile(section.get("guard_profile")),
+        "workspace_volume": workspace_volume_from_section(section.get("workspace_volume")),
+    }
+
+
+def apply_safety_profile(ctrl_cfg: Mapping[str, Any], profile_doc: Mapping[str, Any]) -> dict[str, Any]:
+    """Overlay a named safety profile (e.g. ``config/safety_profiles/legacy_tube.yaml``)
+    onto a ``controller:`` section.
+
+    Only the profile's ``controller.safety`` keys are applied; they override the
+    same keys of the run config. Returns a new dict; inputs are not modified.
+    """
+    profile_safety = ((profile_doc or {}).get("controller", {}) or {}).get("safety", {}) or {}
+    if not isinstance(profile_safety, Mapping):
+        raise ValueError("safety profile controller.safety must be a mapping")
+    merged = dict(ctrl_cfg or {})
+    safety = dict(merged.get("safety", {}) or {})
+    safety.update(profile_safety)
+    validated_guard_profile(safety.get("guard_profile"))
+    workspace_volume_from_section(safety.get("workspace_volume"))
+    merged["safety"] = safety
+    return merged
+
+
+def guard_profile_summary(safety_cfg: Any, trace_rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Run-level guard-profile fields for a ``summary.json``.
+
+    Reads the per-row ``tube_advisory`` / ``workspace_min_clearance_m`` keys a
+    loop writes when they are present.
+    """
+    volume = getattr(safety_cfg, "workspace_volume", None)
+    advisory_rows = [r for r in trace_rows if r.get("tube_advisory")]
+    clearances = [
+        float(r["workspace_min_clearance_m"])
+        for r in trace_rows
+        if r.get("workspace_min_clearance_m") is not None
+    ]
+    first = advisory_rows[0] if advisory_rows else None
+    return {
+        "guard_profile": getattr(safety_cfg, "guard_profile", DEFAULT_GUARD_PROFILE),
+        "workspace_volume": None if volume is None else volume.to_dict(),
+        "tube_advisory_count": len(advisory_rows),
+        "tube_advisory_first_reason": None if first is None else str(first["tube_advisory"]),
+        "tube_advisory_first_time_s": None if first is None else first.get("time_s"),
+        "workspace_min_clearance_m": min(clearances) if clearances else None,
+    }
 
 
 @dataclass
@@ -27,12 +105,31 @@ class ImpedanceSafetyConfig:
     q_upper: np.ndarray = field(
         default_factory=lambda: np.full(6, 2.0 * np.pi, dtype=np.float64)
     )
+    #: ``workspace`` (default): tube checks are advisories only.
+    #: ``legacy_tube``: tube checks trip (max_abs_*_drift_m,
+    #: max_orientation_error_rad, max_*_error_growth_steps).
+    guard_profile: str = DEFAULT_GUARD_PROFILE
+    #: Absolute keep-in volume in the robot base frame; ``None`` = check off.
+    workspace_volume: WorkspaceVolume | None = None
+
+    def __post_init__(self) -> None:
+        self.guard_profile = validated_guard_profile(self.guard_profile)
+        self.workspace_volume = workspace_volume_from_section(self.workspace_volume)
+
+    @property
+    def tube_trips(self) -> bool:
+        return self.guard_profile == GUARD_PROFILE_LEGACY_TUBE
 
 
 @dataclass
 class ImpedanceSafetyStatus:
     ok: bool
     reason: str = ""
+    #: Tube checks over their threshold that did not trip (``workspace`` profile).
+    advisory_reason: str = ""
+    guard_profile: str = DEFAULT_GUARD_PROFILE
+    #: Smallest workspace-volume clearance this cycle; ``None`` when no volume is set.
+    workspace_min_clearance_m: float | None = None
 
 
 #: Tolerance on ``R.T @ R - I`` for a supplied task-frame rotation. A basis
@@ -215,8 +312,20 @@ class ImpedanceSafetyMonitor:
         orientation_error_norm: float,
         axis_target_moving: bool = False,
         task_rotation: np.ndarray | None = None,
+        extra_points: Mapping[str, Any] | None = None,
+        point_radii: Mapping[str, float] | None = None,
     ) -> ImpedanceSafetyStatus:
+        """Evaluate every guard for one cycle.
+
+        ``extra_points`` (e.g. ``{"pendulum_tip": p}``) are checked against the
+        workspace volume alongside the end-effector, which is checked as
+        ``"tcp"``; ``point_radii`` gives an optional uncertainty radius per point.
+        """
         reasons: list[str] = []
+        # Tube checks (drift, orientation, growth) all run after the
+        # integrity/rate checks above them, so collecting them separately and
+        # appending them under legacy_tube keeps the reason order unchanged.
+        tube: list[str] = []
         q = np.asarray(state["q"], dtype=np.float64).reshape(-1)
         qd = np.asarray(state["qd"], dtype=np.float64).reshape(-1)
         ee = np.asarray(state["ee_pos"], dtype=np.float64).reshape(-1)
@@ -255,7 +364,7 @@ class ImpedanceSafetyMonitor:
                     if idx in exempt:
                         continue
                     if abs(float(ee[idx]) - float(self._pos0[idx])) > self.cfg.max_abs_orthogonal_drift_m:
-                        reasons.append(
+                        tube.append(
                             f"|{axis_names[idx]}-{axis_names[idx]}0| > {self.cfg.max_abs_orthogonal_drift_m} m"
                         )
             else:
@@ -268,19 +377,19 @@ class ImpedanceSafetyMonitor:
                     if idx in exempt:
                         continue
                     if abs(float(drift[idx])) > self.cfg.max_abs_orthogonal_drift_m:
-                        reasons.append(
+                        tube.append(
                             f"|task {axis_names[idx]} drift| > {self.cfg.max_abs_orthogonal_drift_m} m"
                         )
         else:
             if self._y0 is not None:
                 if abs(float(ee[1]) - self._y0) > self.cfg.max_abs_y_drift_m:
-                    reasons.append(f"|Y-Y0| > {self.cfg.max_abs_y_drift_m} m")
+                    tube.append(f"|Y-Y0| > {self.cfg.max_abs_y_drift_m} m")
             if self._z0 is not None:
                 if abs(float(ee[2]) - self._z0) > self.cfg.max_abs_z_drift_m:
-                    reasons.append(f"|Z-Z0| > {self.cfg.max_abs_z_drift_m} m")
+                    tube.append(f"|Z-Z0| > {self.cfg.max_abs_z_drift_m} m")
 
         if orientation_error_norm > self.cfg.max_orientation_error_rad:
-            reasons.append(
+            tube.append(
                 f"||orientation error|| > {self.cfg.max_orientation_error_rad} rad"
             )
 
@@ -302,7 +411,7 @@ class ImpedanceSafetyMonitor:
                     else:
                         self._axis_err_grow_count = 0
                     if self._axis_err_grow_count >= self.cfg.max_axis_error_growth_steps:
-                        reasons.append(
+                        tube.append(
                             f"|axis_error| grew for {self._axis_err_grow_count} consecutive steps"
                         )
                 self._prev_abs_axis_err = abs_axis_err
@@ -315,10 +424,33 @@ class ImpedanceSafetyMonitor:
                     else:
                         self._x_err_grow_count = 0
                     if self._x_err_grow_count >= self.cfg.max_x_error_growth_steps:
-                        reasons.append(
+                        tube.append(
                             f"|x_error| grew for {self._x_err_grow_count} consecutive steps"
                         )
                 self._prev_abs_x_err = abs_axis_err
 
+        advisories: list[str] = []
+        if self.cfg.tube_trips:
+            reasons.extend(tube)
+        else:
+            advisories = tube
+
+        ws_clearance: float | None = None
+        volume = self.cfg.workspace_volume
+        if volume is not None:
+            points: dict[str, Any] = {"tcp": ee}
+            if extra_points:
+                points.update(extra_points)
+            ws = volume.check(points, radii=point_radii)
+            ws_clearance = float(ws.min_clearance_m)
+            if not ws.ok:
+                reasons.append(ws.reason)
+
         ok = len(reasons) == 0
-        return ImpedanceSafetyStatus(ok=ok, reason="; ".join(reasons))
+        return ImpedanceSafetyStatus(
+            ok=ok,
+            reason="; ".join(reasons),
+            advisory_reason="; ".join(advisories),
+            guard_profile=self.cfg.guard_profile,
+            workspace_min_clearance_m=ws_clearance,
+        )

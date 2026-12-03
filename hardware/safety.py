@@ -32,11 +32,18 @@ from dataclasses import dataclass, field, replace
 
 import numpy as np
 
+from controller_core.safety import (
+    DEFAULT_GUARD_PROFILE,
+    GUARD_PROFILE_LEGACY_TUBE,
+    GUARD_PROFILE_WORKSPACE,
+    validated_guard_profile,
+)
 from controller_core.safety_utils import (
     UR5_MANUFACTURER_QD_MAX_RAD_S,
     UR5_QLIM_LOWER_RAD,
     UR5_QLIM_UPPER_RAD,
 )
+from controller_core.workspace_volume import WorkspaceVolume, workspace_volume_from_section
 
 # Bit 0 of RTDEReceiveInterface.getSafetyStatusBits() is IS_NORMAL_MODE, per
 # Universal Robots' documented SafetyStatusBits convention. Confirmed against
@@ -61,6 +68,40 @@ def is_robot_safety_normal(safety_status: int | None) -> bool:
     return bool(int(safety_status) & _SAFETY_STATUS_IS_NORMAL_MODE_BIT)
 
 
+#: YAML key the live-torque refusal below names.
+WORKSPACE_VOLUME_CONFIG_KEY = "controller.safety.workspace_volume"
+
+
+class WorkspaceVolumeRequiredError(ValueError):
+    """A live-torque entry point was asked to run with the ``workspace`` guard
+    profile but no workspace volume, i.e. with nothing bounding space."""
+
+
+def require_workspace_volume_for_live_torque(
+    guard_profile: str | None,
+    workspace_volume: WorkspaceVolume | None,
+    *,
+    entry_point: str,
+    config_path=None,
+    config_key: str = WORKSPACE_VOLUME_CONFIG_KEY,
+) -> None:
+    """Refuse a live-torque run whose spatial bound is missing. Host-side only:
+    call it before any RTDE connection is opened.
+
+    Under ``workspace`` the path-relative tube no longer trips, so the
+    workspace volume is the only spatial bound; without one the run is
+    refused. ``legacy_tube`` keeps the tube as the bound and is not refused.
+    """
+    profile = validated_guard_profile(guard_profile)
+    if profile == GUARD_PROFILE_WORKSPACE and workspace_volume is None:
+        where = f" in {config_path}" if config_path is not None else ""
+        raise WorkspaceVolumeRequiredError(
+            f"{entry_point} refused before connecting: guard_profile is 'workspace' (the drift/orientation "
+            f"tube does not trip) and no workspace volume is configured. Set `{config_key}` "
+            f"(planes in the robot base frame){where}, or select guard_profile: legacy_tube."
+        )
+
+
 @dataclass
 class SafetyDecision:
     """Accumulates zero or more violation reasons. ``ok`` flips to False the
@@ -70,11 +111,19 @@ class SafetyDecision:
     reason: str = ""
     reasons: list[str] = field(default_factory=list)
     details: dict = field(default_factory=dict)
+    #: Checks over their threshold that are reported but do not trip
+    #: (tube checks under the ``workspace`` guard profile).
+    advisories: list[str] = field(default_factory=list)
+    advisory_reason: str = ""
 
     def add(self, reason: str) -> None:
         self.reasons.append(reason)
         self.ok = False
         self.reason = "; ".join(self.reasons)
+
+    def advise(self, reason: str) -> None:
+        self.advisories.append(reason)
+        self.advisory_reason = "; ".join(self.advisories)
 
 
 @dataclass
@@ -554,7 +603,20 @@ class CartesianMoveLimits:
     speed_tier2_cycles: int = 5
     speed_tier3_cycles: int = 2
 
+    #: ``workspace`` (default): max_off_axis_drift_m, max_orientation_error_rad,
+    #: max_waypoint_jump_m and max_axis_error_growth_steps are reported as
+    #: advisories and never trip. ``legacy_tube``: they trip.
+    guard_profile: str = DEFAULT_GUARD_PROFILE
+    #: Absolute keep-in volume in the robot base frame; ``None`` = check off.
+    workspace_volume: WorkspaceVolume | None = None
+
+    def __post_init__(self) -> None:
+        self.guard_profile = validated_guard_profile(self.guard_profile)
+        self.workspace_volume = workspace_volume_from_section(self.workspace_volume)
+
     def validate(self) -> None:
+        self.guard_profile = validated_guard_profile(self.guard_profile)
+        self.workspace_volume = workspace_volume_from_section(self.workspace_volume)
         for name in (
             "max_off_axis_drift_m",
             "max_orientation_error_rad",
@@ -615,6 +677,8 @@ class CartesianMoveLimits:
             qd_max_radps=safety_cfg.max_joint_velocity_radps,
             max_off_axis_drift_m=min(safety_cfg.max_abs_y_drift_m, safety_cfg.max_abs_z_drift_m),
             max_orientation_error_rad=safety_cfg.max_orientation_error_rad,
+            guard_profile=getattr(safety_cfg, "guard_profile", DEFAULT_GUARD_PROFILE),
+            workspace_volume=getattr(safety_cfg, "workspace_volume", None),
         )
 
     @classmethod
@@ -792,13 +856,19 @@ class CartesianMoveMonitor:
         orientation_error_rad: float,
         axis_target_moving: bool,
         dt_s: float,
+        extra_points=None,
+        point_radii=None,
     ) -> SafetyDecision:
+        """One cycle of checks. ``extra_points`` (e.g. a pendulum tip) are
+        checked against the workspace volume alongside the TCP (``"tcp"``)."""
         if self._start_pos is None or self._move_axis is None:
             raise RuntimeError("CartesianMoveMonitor.set_start() must be called before check()")
         if dt_s <= 0.0:
             raise ValueError("dt_s must be positive")
 
         decision = SafetyDecision()
+        # Tube checks trip under legacy_tube and are advisories otherwise.
+        tube = decision.add if self.limits.guard_profile == GUARD_PROFILE_LEGACY_TUBE else decision.advise
         q = np.asarray(q, dtype=np.float64).reshape(-1)
         qd = np.asarray(qd, dtype=np.float64).reshape(-1)
         pose = np.asarray(tcp_pose, dtype=np.float64).reshape(6)
@@ -822,20 +892,20 @@ class CartesianMoveMonitor:
                 continue
             drift = abs(float(pos[idx]) - float(self._start_pos[idx]))
             if drift > self.limits.max_off_axis_drift_m:
-                decision.add(
+                tube(
                     f"|{axis_names[idx]}-{axis_names[idx]}0| = {drift:.4f} m "
                     f"> {self.limits.max_off_axis_drift_m} m"
                 )
 
         if orientation_error_rad > self.limits.max_orientation_error_rad:
-            decision.add(
+            tube(
                 f"||orientation error|| = {orientation_error_rad:.4f} rad "
                 f"> {self.limits.max_orientation_error_rad} rad"
             )
 
         step_m = float(np.linalg.norm(pos - self._prev_pos))
         if step_m > self.limits.max_waypoint_jump_m:
-            decision.add(f"waypoint jump {step_m:.5f} m > {self.limits.max_waypoint_jump_m} m")
+            tube(f"waypoint jump {step_m:.5f} m > {self.limits.max_waypoint_jump_m} m")
 
         # Use whichever is LONGER: the caller-supplied nominal dt_s, or the
         # real measured elapsed time since the previous check()/set_start()
@@ -967,9 +1037,19 @@ class CartesianMoveMonitor:
             else:
                 self._axis_err_grow_count = 0
             if self._axis_err_grow_count >= self.limits.max_axis_error_growth_steps:
-                decision.add(
+                tube(
                     f"axis tracking error grew for {self._axis_err_grow_count} consecutive steps"
                 )
+
+        volume = self.limits.workspace_volume
+        if volume is not None:
+            points = {"tcp": pos}
+            if extra_points:
+                points.update(extra_points)
+            ws = volume.check(points, radii=point_radii)
+            decision.details["workspace_min_clearance_m"] = float(ws.min_clearance_m)
+            if not ws.ok:
+                decision.add(ws.reason)
 
         self._prev_abs_axis_err = axis_err
         self._prev_pos = pos.copy()

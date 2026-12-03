@@ -15,7 +15,7 @@ import yaml
 
 from controller_core.dynamics_residual import joint_acceleration_residual, predict_joint_acceleration
 from controller_core.model_dynamics import PinocchioUR5eDynamics
-from controller_core.safety import ImpedanceSafetyConfig, ImpedanceSafetyMonitor
+from controller_core.safety import ImpedanceSafetyConfig, ImpedanceSafetyMonitor, guard_profile_summary
 from controller_core.x_axis_cartesian_impedance import (
     CartesianImpedanceConfig,
     XAxisCartesianImpedanceController,
@@ -41,6 +41,7 @@ from .safety import (
     StaleStateMonitor,
     UR5eSafetyLimits,
     is_robot_safety_normal,
+    require_workspace_volume_for_live_torque,
 )
 from .telemetry_gap_bridge import TelemetryGapBridge
 from .timing import TimingTracker, monotonic_ns
@@ -234,6 +235,12 @@ def run_x_transport_direct_torque(
         local_dynamics = None
 
     impedance_cfg, safety_cfg, frequency_hz = _load_impedance_bundle(config_path)
+    require_workspace_volume_for_live_torque(
+        safety_cfg.guard_profile,
+        safety_cfg.workspace_volume,
+        entry_point="direct_torque transport",
+        config_path=config_path,
+    )
     if abs(frequency_hz - 500.0) > 1.0:
         raise ValueError(
             f"direct_torque transport expects ~500 Hz RTDE; config requested {frequency_hz} Hz"
@@ -837,6 +844,16 @@ def run_x_transport_direct_torque(
                     "lateness_ms": lateness_ns / 1e6,
                 }
             )
+            # Tube advisories (workspace guard profile) and workspace clearance
+            # are added only when present, so rows of a run with neither keep
+            # their previous shape.
+            tube_advisory = "; ".join(
+                r for r in (safety_decision.advisory_reason, move_decision.advisory_reason) if r
+            )
+            if tube_advisory:
+                trace_rows[-1]["tube_advisory"] = tube_advisory
+            if safety_decision.workspace_min_clearance_m is not None:
+                trace_rows[-1]["workspace_min_clearance_m"] = safety_decision.workspace_min_clearance_m
             if gap_bridge is not None:
                 # Only added to the row shape when the bridge is actually
                 # enabled -- keeps every existing golden-trace/exact-equality
@@ -936,6 +953,7 @@ def run_x_transport_direct_torque(
         "dynamics_source": dynamics_source,
         "telemetry_gap_bridge_active": gap_bridge is not None,
         "timing": tracker.summary(),
+        **guard_profile_summary(safety_cfg, trace_rows),
     }
     if phases is not None:
         summary["latency_phases"] = phases.summary()

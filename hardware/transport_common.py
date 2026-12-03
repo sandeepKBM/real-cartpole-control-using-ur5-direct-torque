@@ -13,7 +13,7 @@ from typing import Any
 
 import numpy as np
 
-from controller_core.safety import ImpedanceSafetyConfig
+from controller_core.safety import ImpedanceSafetyConfig, guard_fields_from_section
 
 
 def validate_transport_axis_index(transport_axis_index: Any) -> int:
@@ -53,6 +53,9 @@ def impedance_safety_config_from_section(safety_raw: dict[str, Any] | None) -> I
     inline construction previously duplicated in
     ``direct_torque_transport._load_impedance_bundle`` and
     ``urscript_transport._load_safety_cfg``.
+
+    ``guard_profile`` / ``workspace_volume`` are read by
+    ``controller_core.safety.guard_fields_from_section``.
     """
     safety_raw = safety_raw or {}
     return ImpedanceSafetyConfig(
@@ -61,6 +64,7 @@ def impedance_safety_config_from_section(safety_raw: dict[str, Any] | None) -> I
         max_abs_orthogonal_drift_m=float(safety_raw.get("max_abs_orthogonal_drift_m", 0.03)),
         max_orientation_error_rad=float(safety_raw.get("max_orientation_error_rad", 0.25)),
         max_joint_velocity_radps=float(safety_raw.get("max_joint_velocity_radps", 3.0)),
+        **guard_fields_from_section(safety_raw),
     )
 
 

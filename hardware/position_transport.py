@@ -13,6 +13,7 @@ import numpy as np
 import yaml
 
 from controller_core.kinematics_utils import rotvec_to_quat_wxyz
+from controller_core.safety import guard_fields_from_section
 from controller_core.x_axis_cartesian_impedance import (
     CartesianImpedanceConfig,
     XAxisCartesianImpedanceController,
@@ -64,6 +65,7 @@ def _load_cartesian_limits(
         max_off_axis_drift_m=float(safety_raw.get("max_abs_orthogonal_drift_m", 0.03)),
         max_orientation_error_rad=float(safety_raw.get("max_orientation_error_rad", 0.25)),
         qd_max_radps=float(safety_raw.get("max_joint_velocity_radps", 3.0)),
+        **guard_fields_from_section(safety_raw),
     )
     # Explicit, opt-in override only -- default (None) leaves the class's own
     # 0.5 m/s^2 default untouched. Added 2026-07-28 after real-hardware

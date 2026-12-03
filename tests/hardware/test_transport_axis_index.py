@@ -38,11 +38,16 @@ from hardware.poses import HEIGHT_ALPHA_0_5_Q  # noqa: E402
 from hardware.position_transport import run_x_transport_position  # noqa: E402
 from hardware.safety import CartesianMoveMonitor  # noqa: E402
 from hardware.transport_common import validate_transport_axis_index  # noqa: E402
-from hardware.urscript_gen import DEFAULT_CONFIG as URSCRIPT_CONFIG  # noqa: E402
+from hardware.urscript_gen import DEFAULT_CONFIG as _URSCRIPT_DEFAULT_CONFIG  # noqa: E402
 from hardware.urscript_transport import run_urscript_x_transport  # noqa: E402
 from hardware.x_transport import run_x_transport  # noqa: E402
 
-CONFIG = REPO_ROOT / "config" / "ur5e_mujoco_torque_osc_tuned.yaml"
+from _guard_profile_configs import legacy_tube_copy  # noqa: E402
+
+URSCRIPT_CONFIG = legacy_tube_copy(_URSCRIPT_DEFAULT_CONFIG)
+
+# legacy_tube copy: the live-torque loop refuses the shipped config (workspace profile, no volume).
+CONFIG = legacy_tube_copy(REPO_ROOT / "config" / "ur5e_mujoco_torque_osc_tuned.yaml")
 
 START_TCP_POSE = [0.4, -0.2, 0.3, 0.0, 3.14, 0.0]
 
@@ -125,7 +130,7 @@ def test_run_x_transport_position_forwards_transport_axis_index(monkeypatch) -> 
     run_x_transport(
         control_mode="position",
         robot_ip="127.0.0.1",
-        config_path=Path("unused.yaml"),
+        config_path=CONFIG,
         target_x_delta_m=0.02,
         move_duration_s=1.0,
         duration_s=2.0,
@@ -153,7 +158,7 @@ def test_run_x_transport_defaults_to_axis_zero(monkeypatch) -> None:
     run_x_transport(
         control_mode="position",
         robot_ip="127.0.0.1",
-        config_path=Path("unused.yaml"),
+        config_path=CONFIG,
         target_x_delta_m=0.02,
         move_duration_s=1.0,
         duration_s=2.0,

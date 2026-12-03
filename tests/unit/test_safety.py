@@ -17,7 +17,11 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from controller_core.safety import ImpedanceSafetyConfig, ImpedanceSafetyMonitor  # noqa: E402
+from controller_core.safety import (  # noqa: E402
+    GUARD_PROFILE_LEGACY_TUBE,
+    ImpedanceSafetyConfig,
+    ImpedanceSafetyMonitor,
+)
 
 
 def _state(*, q=None, qd=None, ee_pos=(0.0, 0.0, 0.5)) -> dict:
@@ -29,7 +33,10 @@ def _state(*, q=None, qd=None, ee_pos=(0.0, 0.0, 0.5)) -> dict:
 
 
 def _monitor(max_axis_error_growth_steps: int = 5) -> ImpedanceSafetyMonitor:
-    cfg = ImpedanceSafetyConfig(max_axis_error_growth_steps=max_axis_error_growth_steps)
+    # legacy_tube: these tests pin the tube guards' trip behavior.
+    cfg = ImpedanceSafetyConfig(
+        max_axis_error_growth_steps=max_axis_error_growth_steps, guard_profile=GUARD_PROFILE_LEGACY_TUBE
+    )
     mon = ImpedanceSafetyMonitor(cfg)
     mon.reset()
     mon.set_initial_position(np.array([0.0, 0.0, 0.5]), move_axis=0)

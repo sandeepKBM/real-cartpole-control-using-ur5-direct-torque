@@ -31,7 +31,7 @@ from hardware.link import UR5eLink, UR5eState  # noqa: E402
 from hardware.motion import move_cartesian_bounded  # noqa: E402
 from hardware.poses import HEIGHT_ALPHA_0_5_Q  # noqa: E402
 from hardware.position_transport import run_x_transport_position  # noqa: E402
-from hardware.urscript_gen import DEFAULT_CONFIG  # noqa: E402
+from hardware.urscript_gen import DEFAULT_CONFIG as _URSCRIPT_DEFAULT_CONFIG  # noqa: E402
 from hardware.urscript_transport import (  # noqa: E402
     _read_state_from_receive,
     run_urscript_x_transport,
@@ -45,7 +45,12 @@ from hardware.safety import (  # noqa: E402
     UR5eSafetyLimits,
 )
 
-CONFIG = REPO_ROOT / "config" / "ur5e_mujoco_torque_osc_tuned.yaml"
+from _guard_profile_configs import legacy_tube_copy  # noqa: E402
+
+DEFAULT_CONFIG = legacy_tube_copy(_URSCRIPT_DEFAULT_CONFIG)
+
+# legacy_tube copy: the live-torque loop refuses the shipped config (workspace profile, no volume).
+CONFIG = legacy_tube_copy(REPO_ROOT / "config" / "ur5e_mujoco_torque_osc_tuned.yaml")
 
 
 # --------------------------------------------------------------------------- #

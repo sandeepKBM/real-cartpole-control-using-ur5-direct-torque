@@ -1,0 +1,42 @@
+# Legacy tube guard profile.
+#
+# Selecting it (sim: `tools/ur5e_mujoco_torque_experiments.py --safety-profile config/safety_profiles/legacy_tube.yaml`,
+# or `--guard-profile legacy_tube`; any loader: `controller.safety.guard_profile: legacy_tube` in the run config)
+# makes the path-relative tube checks trip again. Only `controller.safety` below is overlaid onto the run
+# config; every threshold still comes from the run config, or from its loader's default when the run config
+# does not set it, so a legacy_tube run trips where runs tripped before guard profiles existed.
+controller:
+  safety:
+    guard_profile: legacy_tube
+
+# The tube thresholds as they stand in code, recorded for reference (tests assert these match the code).
+# Not applied by the overlay.
+reference_tube_defaults:
+  # controller_core.safety.ImpedanceSafetyConfig dataclass defaults.
+  impedance_safety_config:
+    max_abs_y_drift_m: 0.03
+    max_abs_z_drift_m: 0.03
+    max_abs_orthogonal_drift_m: 0.03
+    max_orientation_error_rad: 0.25
+    max_x_error_growth_steps: 100
+    max_axis_error_growth_steps: 100
+  # hardware.transport_common.impedance_safety_config_from_section defaults (direct_torque, urscript, pendulum).
+  hardware_loader:
+    max_abs_y_drift_m: 0.03
+    max_abs_z_drift_m: 0.03
+    max_abs_orthogonal_drift_m: 0.03
+    max_orientation_error_rad: 0.25
+  # simulation.ur5e_mujoco_torque.build_safety_config defaults (MuJoCo lane).
+  sim_loader:
+    max_abs_y_drift_m: 0.03
+    max_abs_z_drift_m: 0.03
+    max_abs_orthogonal_drift_m: 0.03
+    max_orientation_error_rad: 0.35
+  # hardware.safety.CartesianMoveLimits dataclass defaults.
+  cartesian_move_limits:
+    max_off_axis_drift_m: 0.02
+    max_orientation_error_rad: 0.25
+    max_waypoint_jump_m: 0.002
+    max_axis_error_growth_steps: 100
+  # Pendulum stage envelopes (config/ur5e_real_pendulum_goal1_osc*.yaml `envelopes:`) carry their own
+  # per-stage max_drive_travel_m and drift/orientation values in each run config.

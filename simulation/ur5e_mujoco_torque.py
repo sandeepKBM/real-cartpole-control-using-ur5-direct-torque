@@ -29,6 +29,7 @@ from controller_core import (
     validated_task_rotation,
 )
 from controller_core.kinematics_utils import orientation_error_vec_wxyz, rotmat_to_quat
+from controller_core.safety import guard_fields_from_section
 from controller_core.x_task_yz_corridor_qp import XTaskYZCorridorQPConfig, XTaskYZCorridorQPController
 
 from mujoco_ur5e_tools import (
@@ -333,6 +334,9 @@ def build_safety_config(ctrl_cfg: dict[str, Any]) -> ImpedanceSafetyConfig:
     when no safety_cfg was passed, for any key not present in the YAML --
     existing configs with no `safety:` block (or a partial one) behave exactly
     as before this function existed.
+
+    ``guard_profile`` (default ``workspace``) and ``workspace_volume`` (default
+    none; sim does not require one) are read by ``guard_fields_from_section``.
     """
     safety_section = ctrl_cfg.get("safety", {}) or {}
     return ImpedanceSafetyConfig(
@@ -341,6 +345,7 @@ def build_safety_config(ctrl_cfg: dict[str, Any]) -> ImpedanceSafetyConfig:
         max_abs_orthogonal_drift_m=float(safety_section.get("max_abs_orthogonal_drift_m", 0.03)),
         max_orientation_error_rad=float(safety_section.get("max_orientation_error_rad", 0.35)),
         max_joint_velocity_radps=float(safety_section.get("max_joint_velocity_radps", 3.0)),
+        **guard_fields_from_section(safety_section),
     )
 
 
@@ -761,6 +766,9 @@ class MujocoUR5eTorqueAdapter:
             "tau": tau.tolist(),
             "safety_ok": bool(safety.ok),
             "safety_reason": safety.reason,
+            "safety_advisory_reason": safety.advisory_reason,
+            "guard_profile": safety.guard_profile,
+            "workspace_min_clearance_m": safety.workspace_min_clearance_m,
             "axis_error": float(axis_err),
             "orientation_error_norm": float(np.linalg.norm(orient_err_vec)),
             "tau_applied_clip_fraction": float(torque_diag["torque_clip_fraction"]),
