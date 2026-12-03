@@ -219,3 +219,14 @@ class PinocchioUR5eDynamics:
         pin.updateFramePlacements(self.model, self.data)
         jacobian_raw = pin.getFrameJacobian(self.model, self.data, frame_id, pin.ReferenceFrame.LOCAL_WORLD_ALIGNED)
         return (self._jacobian_world_correction @ np.asarray(jacobian_raw, dtype=np.float64)).copy()
+
+    def frame_position(self, q: np.ndarray, *, site_name: str = DEFAULT_ATTACHMENT_SITE) -> np.ndarray:
+        """World position of ``site_name`` (MuJoCo ``site_xpos`` convention): the
+        same root-rotation correction as ``jacobian()``; the root body has no
+        ``pos`` in this MJCF, so rotation alone maps Pinocchio's frame to MuJoCo's."""
+        pin = self._pin
+        q = self._q(q)
+        frame_id = self._frame_id(site_name)
+        pin.framesForwardKinematics(self.model, self.data, q)
+        translation = np.asarray(self.data.oMf[frame_id].translation, dtype=np.float64)
+        return (self._jacobian_world_correction[:3, :3] @ translation).copy()

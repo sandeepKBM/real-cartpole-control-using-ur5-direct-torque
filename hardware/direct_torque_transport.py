@@ -41,6 +41,8 @@ from .safety import (
     StaleStateMonitor,
     UR5eSafetyLimits,
     is_robot_safety_normal,
+    rate_fields_from_section,
+    require_jacobian_for_model_rate,
     require_workspace_volume_for_live_torque,
 )
 from .telemetry_gap_bridge import TelemetryGapBridge
@@ -48,6 +50,7 @@ from .timing import TimingTracker, monotonic_ns
 from .transport_common import (
     impedance_safety_config_from_section,
     max_abs_qd_from_trace,
+    safety_section_from_config,
     validate_transport_axis_index,
 )
 
@@ -235,6 +238,13 @@ def run_x_transport_direct_torque(
         local_dynamics = None
 
     impedance_cfg, safety_cfg, frequency_hz = _load_impedance_bundle(config_path)
+    rate_fields = rate_fields_from_section(safety_section_from_config(config_path))
+    require_jacobian_for_model_rate(
+        rate_fields["tcp_rate_source"],
+        jacobian_available=local_dynamics is not None,
+        entry_point="direct_torque transport",
+        why="dynamics_source=rtde: RTDE getJacobian's row order and reference point are unverified",
+    )
     require_workspace_volume_for_live_torque(
         safety_cfg.guard_profile,
         safety_cfg.workspace_volume,
@@ -443,8 +453,18 @@ def run_x_transport_direct_torque(
         accel_overrides["speed_variable_tolerance"] = bool(speed_variable_tolerance_override)
     if accel_overrides:
         move_limits = replace(move_limits, **accel_overrides)
-    move_monitor = CartesianMoveMonitor(move_limits)
-    move_monitor.set_start(state0.tcp_pose, move_axis_index=transport_axis_index)
+    move_limits = replace(move_limits, **rate_fields)
+    move_monitor = CartesianMoveMonitor(move_limits, jacobian_available=local_dynamics is not None)
+    move_monitor.set_start(
+        state0.tcp_pose,
+        move_axis_index=transport_axis_index,
+        # tcp_rate_source=model: FK of the Jacobian's site at q0, so the model guard measures the RTDE TCP.
+        **(
+            {"model_reference_position": local_dynamics.site_position(state0.q)}
+            if move_limits.tcp_rate_source == "model"
+            else {}
+        ),
+    )
 
     trace_rows: list[dict[str, Any]] = []
     termination_reason = "duration_complete"
@@ -690,6 +710,7 @@ def run_x_transport_direct_torque(
                 orientation_error_rad=float(output.orientation_error_norm),
                 axis_target_moving=bool(t_s <= move_duration_s),
                 dt_s=dt_s,
+                jacobian=jacobian,
             )
             if not move_decision.ok:
                 termination_reason = move_decision.reason or "cartesian_move_stop"

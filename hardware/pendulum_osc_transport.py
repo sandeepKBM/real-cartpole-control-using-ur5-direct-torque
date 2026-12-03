@@ -67,6 +67,7 @@ from .safety import (
     StaleStateMonitor,
     UR5eSafetyLimits,
     is_robot_safety_normal,
+    rate_fields_from_section,
     require_workspace_volume_for_live_torque,
 )
 from .timing import TimingTracker, monotonic_ns
@@ -225,10 +226,14 @@ def build_stage_envelope(controller_safety_raw: dict, env_raw: dict) -> StageEnv
     merged_safety.update({k: v for k, v in env_raw.items() if k in _SAFETY_KEYS})
     safety_cfg = impedance_safety_config_from_section(merged_safety)
     limits = CartesianMoveLimits.from_impedance_safety_config(safety_cfg)
+    limits = replace(limits, **rate_fields_from_section(controller_safety_raw))
     move_over = {k: v for k, v in env_raw.items() if k in _MOVE_KEYS}
     typed: dict[str, Any] = {}
     for k, v in move_over.items():
         cur = getattr(limits, k)
+        if isinstance(cur, str):
+            typed[k] = str(v)
+            continue
         typed[k] = bool(v) if isinstance(cur, bool) else (int(v) if isinstance(cur, int) else float(v))
     if typed:
         limits = replace(limits, **typed)
@@ -917,7 +922,13 @@ def run_pendulum_osc(
                     residual_est.reset(state0.qd)
             safety.reset()
             safety.set_initial_position(np.asarray(state0.tcp_pose[:3], dtype=np.float64), move_axis=transport_axis)
-            move_monitor.set_start(state0.tcp_pose, move_axis_index=transport_axis)
+            # tcp_pose here is the FLANGE pose; under tcp_rate_source=model the reference point is FK of the
+            # same attachment_site the local Jacobian is taken at, so the model guard measures the flange too.
+            move_monitor.set_start(
+                state0.tcp_pose, move_axis_index=transport_axis,
+                **({"model_reference_position": fk_fn(state0.q)}
+                   if envelope.move_limits.tcp_rate_source == "model" else {}),
+            )
             target_x, target_x_vel, target_x_accel = x0, 0.0, 0.0
             energy_hist: deque = deque(maxlen=max(1, int(round(envelope.damp_energy_window_s / dt_s))))
             energy_ref: Optional[float] = None
@@ -1048,7 +1059,7 @@ def run_pendulum_osc(
                         q=link_state.q, qd=link_state.qd, tcp_pose=link_state.tcp_pose,
                         target_tcp_pose=target_tcp_pose,
                         orientation_error_rad=float(output.orientation_error_norm),
-                        axis_target_moving=True, dt_s=real_dt_s,
+                        axis_target_moving=True, dt_s=real_dt_s, jacobian=jacobian,
                     )
                     if not md.ok:
                         trips.append(("cartesian", md.reason or "cartesian_move_stop"))

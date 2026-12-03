@@ -62,6 +62,10 @@ class LocalMujocoDynamics:
         jacobian, _ = self.jacobian_and_mass_matrix(q)
         return jacobian
 
+    def site_position(self, q: np.ndarray) -> np.ndarray:
+        """World position of the Jacobian's reference site at ``q``."""
+        return self.fk_and_jacobian(q)[0]
+
     def fk_and_jacobian(self, q: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """(ee_pos, ee_quat_wxyz, jacobian) at an ARBITRARY q -- one
         mj_forward pass. Used as CartesianVelocityConfig.ik_seeded_
@@ -193,6 +197,10 @@ class LocalPinocchioFastDynamics:
 
     def jacobian(self, q: np.ndarray) -> np.ndarray:
         return self._dyn.jacobian(q, site_name=self._site_name)
+
+    def site_position(self, q: np.ndarray) -> np.ndarray:
+        """World position of the Jacobian's reference site at ``q``."""
+        return self._dyn.frame_position(q, site_name=self._site_name)
 
     def jacobian_and_mass_matrix(self, q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         return self.jacobian(q), self.mass_matrix(q)

@@ -107,22 +107,25 @@ def run_x_transport_velocity(
     if velocity_cfg.reduced_task_dims or velocity_cfg.split_base_wrist_task or velocity_cfg.ik_seeded_resolution:
         local_dyn = LocalMujocoDynamics()
 
-    monitor = CartesianMoveMonitor(
-        _load_cartesian_limits(
-            config_path,
-            link.robot_ip,
-            max_tcp_accel_mps2_override=max_tcp_accel_mps2_override,
-            max_tcp_speed_mps_override=max_tcp_speed_mps_override,
-            accel_gap_cycles_override=accel_gap_cycles_override,
-            speed_lowpass_alpha_override=speed_lowpass_alpha_override,
-            speed_limit_gap_cycles_override=speed_limit_gap_cycles_override,
-            speed_limit_lowpass_alpha_override=speed_limit_lowpass_alpha_override,
-            accel_max_consecutive_violations_override=accel_max_consecutive_violations_override,
-            accel_hard_multiple_override=accel_hard_multiple_override,
-            speed_max_consecutive_violations_override=speed_max_consecutive_violations_override,
-            speed_hard_multiple_override=speed_hard_multiple_override,
-        )
+    move_limits = _load_cartesian_limits(
+        config_path,
+        link.robot_ip,
+        max_tcp_accel_mps2_override=max_tcp_accel_mps2_override,
+        max_tcp_speed_mps_override=max_tcp_speed_mps_override,
+        accel_gap_cycles_override=accel_gap_cycles_override,
+        speed_lowpass_alpha_override=speed_lowpass_alpha_override,
+        speed_limit_gap_cycles_override=speed_limit_gap_cycles_override,
+        speed_limit_lowpass_alpha_override=speed_limit_lowpass_alpha_override,
+        accel_max_consecutive_violations_override=accel_max_consecutive_violations_override,
+        accel_hard_multiple_override=accel_hard_multiple_override,
+        speed_max_consecutive_violations_override=speed_max_consecutive_violations_override,
+        speed_hard_multiple_override=speed_hard_multiple_override,
     )
+    # tcp_rate_source=model needs J(q) for the guard every cycle; a missing mujoco raises
+    # ImportError here, before connecting (fail closed).
+    model_rate = move_limits.tcp_rate_source == "model"
+    guard_dyn = (local_dyn or LocalMujocoDynamics()) if model_rate else None
+    monitor = CartesianMoveMonitor(move_limits, jacobian_available=guard_dyn is not None)
     dt_s = 1.0 / float(rate_hz)
 
     link.connect(with_control=True)
@@ -141,7 +144,11 @@ def run_x_transport_velocity(
 
     start_pose = state0.tcp_pose.copy()
     x0 = float(start_pose[0])
-    monitor.set_start(start_pose, move_axis_index=0)
+    monitor.set_start(
+        start_pose,
+        move_axis_index=0,
+        **({"model_reference_position": guard_dyn.site_position(state0.q)} if model_rate else {}),
+    )
     init_state = {
         "time": 0.0,
         "q": state0.q,
@@ -233,6 +240,7 @@ def run_x_transport_velocity(
                 orientation_error_rad=orientation_error_rad,
                 axis_target_moving=bool(t_s <= move_duration_s),
                 dt_s=dt_s,
+                jacobian=guard_dyn.jacobian(link_state.q) if model_rate else None,
             )
             if not decision.ok:
                 termination_reason = decision.reason or "safety_stop"

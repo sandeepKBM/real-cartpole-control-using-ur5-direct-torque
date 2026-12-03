@@ -38,12 +38,63 @@ from controller_core.safety import (
     GUARD_PROFILE_WORKSPACE,
     validated_guard_profile,
 )
+from controller_core.kinematics_utils import quat_to_rotmat, rotvec_to_quat_wxyz
 from controller_core.safety_utils import (
     UR5_MANUFACTURER_QD_MAX_RAD_S,
     UR5_QLIM_LOWER_RAD,
     UR5_QLIM_UPPER_RAD,
 )
 from controller_core.workspace_volume import WorkspaceVolume, workspace_volume_from_section
+
+#: ``CartesianMoveLimits.tcp_rate_source`` values. ``finite_difference`` (the
+#: default, unchanged behaviour) differentiates RTDE TCP position; ``model``
+#: uses v = J(q) qd from a kinematic model, which is exactly zero at rest
+#: because RTDE reports qd = 0 there (measured 2026-12-03, 4909/4909 samples
+#: of outputs/real_pendulum/state_noise_goal1_still.jsonl).
+TCP_RATE_SOURCE_FINITE_DIFFERENCE = "finite_difference"
+TCP_RATE_SOURCE_MODEL = "model"
+TCP_RATE_SOURCES = (TCP_RATE_SOURCE_FINITE_DIFFERENCE, TCP_RATE_SOURCE_MODEL)
+DEFAULT_TCP_RATE_SOURCE = TCP_RATE_SOURCE_FINITE_DIFFERENCE
+#: Largest accepted distance between the Jacobian's reference point and the
+#: point ``tcp_pose`` describes. The real PolyScope TCP sits ~30 mm from the
+#: flange; a larger value means the TCP setting or the FK model is wrong.
+MAX_MODEL_POINT_OFFSET_M = 0.25
+
+
+class ModelRateUnavailableError(ValueError):
+    """``tcp_rate_source: model`` was selected for a loop that cannot supply a
+    verified Jacobian. Raised before any connection is opened."""
+
+
+def validated_tcp_rate_source(value) -> str:
+    """Normalize a ``tcp_rate_source`` name; ``None`` means the default. Unknown names raise."""
+    if value is None:
+        return DEFAULT_TCP_RATE_SOURCE
+    name = str(value).strip().lower()
+    if name not in TCP_RATE_SOURCES:
+        raise ValueError(f"tcp_rate_source must be one of {list(TCP_RATE_SOURCES)}; got {value!r}")
+    return name
+
+
+def rate_fields_from_section(section) -> dict:
+    """``tcp_rate_source`` from a YAML ``controller.safety`` section (the same
+    section ``guard_fields_from_section`` reads)."""
+    section = section or {}
+    return {"tcp_rate_source": validated_tcp_rate_source(section.get("tcp_rate_source"))}
+
+
+def require_jacobian_for_model_rate(tcp_rate_source, *, jacobian_available: bool, entry_point: str, why: str = "") -> None:
+    """Refuse ``tcp_rate_source: model`` on a loop that cannot supply J. Call before connecting."""
+    if validated_tcp_rate_source(tcp_rate_source) == TCP_RATE_SOURCE_MODEL and not jacobian_available:
+        detail = f" ({why})" if why else ""
+        raise ModelRateUnavailableError(
+            f"{entry_point} refused before connecting: controller.safety.tcp_rate_source is 'model' but this "
+            f"loop cannot supply a verified Jacobian{detail}. Use tcp_rate_source: finite_difference."
+        )
+
+
+def _rotvec_to_matrix(rotvec) -> np.ndarray:
+    return quat_to_rotmat(rotvec_to_quat_wxyz(np.asarray(rotvec, dtype=np.float64).reshape(3)))
 
 # Bit 0 of RTDEReceiveInterface.getSafetyStatusBits() is IS_NORMAL_MODE, per
 # Universal Robots' documented SafetyStatusBits convention. Confirmed against
@@ -610,13 +661,28 @@ class CartesianMoveLimits:
     #: Absolute keep-in volume in the robot base frame; ``None`` = check off.
     workspace_volume: WorkspaceVolume | None = None
 
+    #: How the TCP speed/accel guards get their rates (added 2026-12-03).
+    #: ``finite_difference`` (default): differences of RTDE TCP position, all
+    #: fields above apply exactly as before. ``model``: v = J[:3] qd + w x r
+    #: from a Jacobian the caller passes to ``check()``, evaluated at the same
+    #: point ``tcp_pose`` describes (r = J reference point -> that point, fixed
+    #: in the tool frame at ``set_start``). Under ``model``:
+    #:   speed = ||v||, EMA'd by speed_limit_lowpass_alpha (speed_limit_gap_cycles unused);
+    #:   accel = ||v_f(t) - v_f(t - accel_gap_cycles)|| / elapsed, with v_f the
+    #:     velocity VECTOR EMA'd by speed_lowpass_alpha;
+    #:   the consecutive-violation / hard-multiple / tier logic is unchanged.
+    #: A cycle with no usable Jacobian trips.
+    tcp_rate_source: str = DEFAULT_TCP_RATE_SOURCE
+
     def __post_init__(self) -> None:
         self.guard_profile = validated_guard_profile(self.guard_profile)
         self.workspace_volume = workspace_volume_from_section(self.workspace_volume)
+        self.tcp_rate_source = validated_tcp_rate_source(self.tcp_rate_source)
 
     def validate(self) -> None:
         self.guard_profile = validated_guard_profile(self.guard_profile)
         self.workspace_volume = workspace_volume_from_section(self.workspace_volume)
+        self.tcp_rate_source = validated_tcp_rate_source(self.tcp_rate_source)
         for name in (
             "max_off_axis_drift_m",
             "max_orientation_error_rad",
@@ -766,11 +832,30 @@ class CartesianMoveMonitor:
     no torque, no dynamics -- pure geometry on the six numbers
     ``getActualTCPPose()`` already gives us, plus joint velocity from
     ``getActualQd()``.
+
+    Exception: with ``limits.tcp_rate_source == "model"`` the TCP speed/accel
+    guards use v = J(q) qd instead (see ``CartesianMoveLimits.tcp_rate_source``).
+    Then ``jacobian_available=False`` raises at construction, ``set_start()``
+    needs ``model_reference_position`` and every ``check()`` needs ``jacobian``.
     """
 
-    def __init__(self, limits: CartesianMoveLimits) -> None:
+    def __init__(self, limits: CartesianMoveLimits, *, jacobian_available: bool = True) -> None:
         limits.validate()
+        require_jacobian_for_model_rate(
+            limits.tcp_rate_source, jacobian_available=jacobian_available, entry_point="CartesianMoveMonitor"
+        )
         self.limits = limits
+        self._model_rate = limits.tcp_rate_source == TCP_RATE_SOURCE_MODEL
+        # Model-rate state: tool-frame offset from the Jacobian's reference
+        # point to the tcp_pose point, the EMA'd speed for the speed limit, the
+        # EMA'd velocity vector and its (vector, corrected_clock_s) ring buffer
+        # for the accel estimate.
+        self._model_point_offset_tool: np.ndarray | None = None
+        self._model_speed_ema: float | None = None
+        self._model_vel_ema: np.ndarray | None = None
+        self._model_vel_history: deque[tuple[np.ndarray, float]] = deque(
+            maxlen=max(int(limits.accel_gap_cycles), 1)
+        )
         self._start_pos: np.ndarray | None = None
         self._move_axis: int | None = None
         self._prev_pos: np.ndarray | None = None
@@ -825,10 +910,39 @@ class CartesianMoveMonitor:
         self._speed_consecutive_violations = 0
         self._accel_consecutive_violations = 0
 
-    def set_start(self, tcp_pose, move_axis_index: int) -> None:
+    def set_start(self, tcp_pose, move_axis_index: int, *, model_reference_position=None) -> None:
+        """``model_reference_position``: world position of the Jacobian's
+        reference point (FK of the same site the Jacobian is taken at) at the
+        start configuration. Required under ``tcp_rate_source == "model"``:
+        the offset from it to ``tcp_pose`` is fixed in the tool frame here, so
+        the model guard measures the same point the finite-difference guard
+        measures (e.g. the PolyScope TCP, ~30 mm past the flange). Ignored
+        under ``finite_difference``."""
         if move_axis_index not in (0, 1, 2):
             raise ValueError(f"move_axis_index must be 0, 1, or 2; got {move_axis_index!r}")
         pose = np.asarray(tcp_pose, dtype=np.float64).reshape(6)
+        self._model_point_offset_tool = None
+        self._model_speed_ema = None
+        self._model_vel_ema = None
+        self._model_vel_history.clear()
+        if self._model_rate:
+            if model_reference_position is None:
+                raise ModelRateUnavailableError(
+                    "tcp_rate_source=model: set_start() needs model_reference_position (FK of the Jacobian's "
+                    "reference point at the start q)"
+                )
+            ref = np.asarray(model_reference_position, dtype=np.float64).reshape(-1)
+            if ref.shape != (3,) or not np.all(np.isfinite(ref)) or not np.all(np.isfinite(pose)):
+                raise ModelRateUnavailableError(
+                    f"tcp_rate_source=model: model_reference_position must be 3 finite numbers; got {model_reference_position!r}"
+                )
+            offset_world = pose[:3] - ref
+            if float(np.linalg.norm(offset_world)) > MAX_MODEL_POINT_OFFSET_M:
+                raise ModelRateUnavailableError(
+                    f"tcp_rate_source=model: tcp_pose is {np.linalg.norm(offset_world):.4f} m from the Jacobian's "
+                    f"reference point (> {MAX_MODEL_POINT_OFFSET_M} m); the TCP setting or the FK model is wrong"
+                )
+            self._model_point_offset_tool = _rotvec_to_matrix(pose[3:]).T @ offset_world
         self._start_pos = pose[:3].copy()
         self._move_axis = int(move_axis_index)
         self._prev_pos = pose[:3].copy()
@@ -858,9 +972,16 @@ class CartesianMoveMonitor:
         dt_s: float,
         extra_points=None,
         point_radii=None,
+        jacobian=None,
     ) -> SafetyDecision:
         """One cycle of checks. ``extra_points`` (e.g. a pendulum tip) are
-        checked against the workspace volume alongside the TCP (``"tcp"``)."""
+        checked against the workspace volume alongside the TCP (``"tcp"``).
+
+        ``jacobian``: 6xN at this cycle's ``q``, rows 0:3 linear and 3:6
+        angular velocity in the robot base frame, at the reference point given
+        to ``set_start(model_reference_position=...)``. Required (missing or
+        malformed -> trip) under ``tcp_rate_source == "model"``; ignored
+        otherwise."""
         if self._start_pos is None or self._move_axis is None:
             raise RuntimeError("CartesianMoveMonitor.set_start() must be called before check()")
         if dt_s <= 0.0:
@@ -923,110 +1044,13 @@ class CartesianMoveMonitor:
         measured_dt_s = (now_ns - self._prev_check_ns) / 1e9 if self._prev_check_ns is not None else float(dt_s)
         real_dt_s = max(float(dt_s), measured_dt_s)
 
-        # Speed used for the speed-limit check. At speed_limit_gap_cycles=1,
-        # speed_limit_lowpass_alpha=1.0 (the defaults), this reduces exactly
-        # to the original immediate single-cycle step_m/real_dt_s -- see
-        # CartesianMoveLimits.speed_limit_gap_cycles/speed_limit_lowpass_alpha
-        # docstring for the real-hardware finding motivating the opt-in
-        # smoothing path. Mirrors the accel estimate's gap-windowed/EMA
-        # mechanism below, with its own independent ring buffer/EMA state so
-        # enabling this cannot change the (separately opt-in) accel
-        # behavior.
-        speed_mps = step_m / real_dt_s
-        speed_limit_new_clock_s = self._speed_limit_corrected_clock_s + real_dt_s
-        speed_mps_for_limit = speed_mps
-        if len(self._speed_limit_pos_history) >= self._speed_limit_gap:
-            limit_gap_pos, limit_gap_clock_s = self._speed_limit_pos_history[0]
-            limit_gap_step_m = float(np.linalg.norm(pos - limit_gap_pos))
-            limit_gap_dt_s = max(speed_limit_new_clock_s - limit_gap_clock_s, 1e-9)
-            raw_limit_gap_speed_mps = limit_gap_step_m / limit_gap_dt_s
-
-            limit_alpha = float(self.limits.speed_limit_lowpass_alpha)
-            if self._prev_speed_limit_ema is None:
-                speed_mps_for_limit = raw_limit_gap_speed_mps
-            else:
-                speed_mps_for_limit = (
-                    limit_alpha * raw_limit_gap_speed_mps
-                    + (1.0 - limit_alpha) * self._prev_speed_limit_ema
-                )
-            self._prev_speed_limit_ema = speed_mps_for_limit
-
-        if speed_mps_for_limit > self.limits.max_tcp_speed_mps:
-            speed_hard_ceiling = self.limits.max_tcp_speed_mps * self.limits.speed_hard_multiple
-            if self.limits.speed_max_consecutive_violations <= 1 or speed_mps_for_limit >= speed_hard_ceiling:
-                decision.add(f"TCP speed {speed_mps_for_limit:.4f} m/s > {self.limits.max_tcp_speed_mps} m/s")
-                self._speed_consecutive_violations = 0
-            else:
-                self._speed_consecutive_violations += 1
-                speed_tolerance = _variable_tolerance_cycles(
-                    speed_mps_for_limit / self.limits.max_tcp_speed_mps,
-                    enabled=self.limits.speed_variable_tolerance,
-                    base_cycles=self.limits.speed_max_consecutive_violations,
-                    tier1_multiple=self.limits.speed_tier1_multiple,
-                    tier1_cycles=self.limits.speed_tier1_cycles,
-                    tier2_multiple=self.limits.speed_tier2_multiple,
-                    tier2_cycles=self.limits.speed_tier2_cycles,
-                    tier3_cycles=self.limits.speed_tier3_cycles,
-                )
-                if self._speed_consecutive_violations >= speed_tolerance:
-                    decision.add(
-                        f"TCP speed {speed_mps_for_limit:.4f} m/s > {self.limits.max_tcp_speed_mps} m/s "
-                        f"for {self._speed_consecutive_violations} consecutive cycles"
-                    )
-        else:
-            self._speed_consecutive_violations = 0
-        self._speed_limit_corrected_clock_s = speed_limit_new_clock_s
-        self._speed_limit_pos_history.append((pos.copy(), speed_limit_new_clock_s))
-
-        # Gap-windowed, optionally low-pass-filtered speed sample, used ONLY
-        # to feed the acceleration estimate (see CartesianMoveLimits'
-        # accel_gap_cycles/speed_lowpass_alpha docstring for the mechanism
-        # and the real-hardware finding motivating it). At the defaults
-        # (gap=1, alpha=1.0) this reproduces the original single-cycle,
-        # unfiltered accel_mps2 computation exactly.
         new_clock_s = self._corrected_clock_s + real_dt_s
-        if len(self._pos_history) >= self._gap:
-            gap_pos, gap_clock_s = self._pos_history[0]
-            gap_step_m = float(np.linalg.norm(pos - gap_pos))
-            gap_dt_s = max(new_clock_s - gap_clock_s, 1e-9)
-            raw_gap_speed_mps = gap_step_m / gap_dt_s
-
-            alpha = float(self.limits.speed_lowpass_alpha)
-            if self._prev_speed_mps is None:
-                gap_speed_mps = raw_gap_speed_mps
-            else:
-                gap_speed_mps = alpha * raw_gap_speed_mps + (1.0 - alpha) * self._prev_speed_mps
-
-            if self._prev_speed_mps is not None:
-                accel_mps2 = abs(gap_speed_mps - self._prev_speed_mps) / real_dt_s
-                if accel_mps2 > self.limits.max_tcp_accel_mps2:
-                    accel_hard_ceiling = self.limits.max_tcp_accel_mps2 * self.limits.accel_hard_multiple
-                    if self.limits.accel_max_consecutive_violations <= 1 or accel_mps2 >= accel_hard_ceiling:
-                        decision.add(
-                            f"TCP acceleration {accel_mps2:.4f} m/s^2 > {self.limits.max_tcp_accel_mps2} m/s^2"
-                        )
-                        self._accel_consecutive_violations = 0
-                    else:
-                        self._accel_consecutive_violations += 1
-                        accel_tolerance = _variable_tolerance_cycles(
-                            accel_mps2 / self.limits.max_tcp_accel_mps2,
-                            enabled=self.limits.accel_variable_tolerance,
-                            base_cycles=self.limits.accel_max_consecutive_violations,
-                            tier1_multiple=self.limits.accel_tier1_multiple,
-                            tier1_cycles=self.limits.accel_tier1_cycles,
-                            tier2_multiple=self.limits.accel_tier2_multiple,
-                            tier2_cycles=self.limits.accel_tier2_cycles,
-                            tier3_cycles=self.limits.accel_tier3_cycles,
-                        )
-                        if self._accel_consecutive_violations >= accel_tolerance:
-                            decision.add(
-                                f"TCP acceleration {accel_mps2:.4f} m/s^2 > {self.limits.max_tcp_accel_mps2} m/s^2 "
-                                f"for {self._accel_consecutive_violations} consecutive cycles"
-                            )
-                else:
-                    self._accel_consecutive_violations = 0
-
-            self._prev_speed_mps = gap_speed_mps
+        if self._model_rate:
+            self._check_model_rates(decision, qd=qd, pose=pose, jacobian=jacobian, new_clock_s=new_clock_s)
+        else:
+            self._check_finite_difference_rates(
+                decision, pos=pos, step_m=step_m, real_dt_s=real_dt_s, new_clock_s=new_clock_s
+            )
 
         axis_err = abs(float(target[self._move_axis]) - float(pos[self._move_axis]))
         if axis_target_moving:
@@ -1058,3 +1082,164 @@ class CartesianMoveMonitor:
         self._pos_history.append((pos.copy(), new_clock_s))
 
         return decision
+
+    def model_point_velocity(self, *, qd, tcp_pose, jacobian) -> np.ndarray:
+        """Linear velocity of the ``tcp_pose`` point: v = J[:3] qd + w x r, with
+        w = J[3:] qd and r = R(tcp_pose) @ (tool-frame offset fixed at set_start).
+        Raises ValueError on a missing/malformed Jacobian."""
+        if self._model_point_offset_tool is None:
+            raise RuntimeError("tcp_rate_source=model: set_start() must be called before model_point_velocity()")
+        qd = np.asarray(qd, dtype=np.float64).reshape(-1)
+        if jacobian is None:
+            raise ValueError("no Jacobian supplied")
+        J = np.asarray(jacobian, dtype=np.float64)
+        if J.shape != (6, qd.shape[0]):
+            raise ValueError(f"Jacobian shape {J.shape} != (6, {qd.shape[0]})")
+        if not np.all(np.isfinite(J)):
+            raise ValueError("Jacobian has NaN/Inf")
+        twist = J @ qd
+        pose = np.asarray(tcp_pose, dtype=np.float64).reshape(6)
+        r_world = _rotvec_to_matrix(pose[3:]) @ self._model_point_offset_tool
+        return twist[:3] + np.cross(twist[3:], r_world)
+
+    def _check_model_rates(self, decision: SafetyDecision, *, qd, pose, jacobian, new_clock_s: float) -> None:
+        """TCP speed/accel from v = J(q) qd (see ``CartesianMoveLimits.tcp_rate_source``)."""
+        try:
+            v = self.model_point_velocity(qd=qd, tcp_pose=pose, jacobian=jacobian)
+        except ValueError as exc:
+            decision.add(f"tcp_rate_source=model: {exc} -- TCP speed/accel cannot be checked")
+            return
+
+        speed = float(np.linalg.norm(v))
+        alpha_speed = float(self.limits.speed_limit_lowpass_alpha)
+        if self._model_speed_ema is not None:
+            speed = alpha_speed * speed + (1.0 - alpha_speed) * self._model_speed_ema
+        self._model_speed_ema = speed
+        self._speed_verdict(decision, speed)
+
+        alpha = float(self.limits.speed_lowpass_alpha)
+        v_f = v if self._model_vel_ema is None else alpha * v + (1.0 - alpha) * self._model_vel_ema
+        self._model_vel_ema = v_f
+        accel = None
+        if len(self._model_vel_history) >= self._model_vel_history.maxlen:
+            v_old, clock_old = self._model_vel_history[0]
+            accel = float(np.linalg.norm(v_f - v_old)) / max(new_clock_s - clock_old, 1e-9)
+            self._accel_verdict(decision, accel)
+        self._model_vel_history.append((v_f.copy(), new_clock_s))
+        decision.details["tcp_rate_source"] = TCP_RATE_SOURCE_MODEL
+        decision.details["tcp_speed_mps"] = speed
+        decision.details["tcp_accel_mps2"] = accel
+
+    def _check_finite_difference_rates(
+        self, decision: SafetyDecision, *, pos: np.ndarray, step_m: float, real_dt_s: float, new_clock_s: float
+    ) -> None:
+        """TCP speed/accel from differences of RTDE TCP position (the original estimator, unchanged)."""
+        # Speed used for the speed-limit check. At speed_limit_gap_cycles=1,
+        # speed_limit_lowpass_alpha=1.0 (the defaults), this reduces exactly
+        # to the original immediate single-cycle step_m/real_dt_s -- see
+        # CartesianMoveLimits.speed_limit_gap_cycles/speed_limit_lowpass_alpha
+        # docstring for the real-hardware finding motivating the opt-in
+        # smoothing path. Mirrors the accel estimate's gap-windowed/EMA
+        # mechanism below, with its own independent ring buffer/EMA state so
+        # enabling this cannot change the (separately opt-in) accel
+        # behavior.
+        speed_mps = step_m / real_dt_s
+        speed_limit_new_clock_s = self._speed_limit_corrected_clock_s + real_dt_s
+        speed_mps_for_limit = speed_mps
+        if len(self._speed_limit_pos_history) >= self._speed_limit_gap:
+            limit_gap_pos, limit_gap_clock_s = self._speed_limit_pos_history[0]
+            limit_gap_step_m = float(np.linalg.norm(pos - limit_gap_pos))
+            limit_gap_dt_s = max(speed_limit_new_clock_s - limit_gap_clock_s, 1e-9)
+            raw_limit_gap_speed_mps = limit_gap_step_m / limit_gap_dt_s
+
+            limit_alpha = float(self.limits.speed_limit_lowpass_alpha)
+            if self._prev_speed_limit_ema is None:
+                speed_mps_for_limit = raw_limit_gap_speed_mps
+            else:
+                speed_mps_for_limit = (
+                    limit_alpha * raw_limit_gap_speed_mps
+                    + (1.0 - limit_alpha) * self._prev_speed_limit_ema
+                )
+            self._prev_speed_limit_ema = speed_mps_for_limit
+
+        self._speed_verdict(decision, speed_mps_for_limit)
+        self._speed_limit_corrected_clock_s = speed_limit_new_clock_s
+        self._speed_limit_pos_history.append((pos.copy(), speed_limit_new_clock_s))
+
+        # Gap-windowed, optionally low-pass-filtered speed sample, used ONLY
+        # to feed the acceleration estimate (see CartesianMoveLimits'
+        # accel_gap_cycles/speed_lowpass_alpha docstring for the mechanism
+        # and the real-hardware finding motivating it). At the defaults
+        # (gap=1, alpha=1.0) this reproduces the original single-cycle,
+        # unfiltered accel_mps2 computation exactly.
+        if len(self._pos_history) >= self._gap:
+            gap_pos, gap_clock_s = self._pos_history[0]
+            gap_step_m = float(np.linalg.norm(pos - gap_pos))
+            gap_dt_s = max(new_clock_s - gap_clock_s, 1e-9)
+            raw_gap_speed_mps = gap_step_m / gap_dt_s
+
+            alpha = float(self.limits.speed_lowpass_alpha)
+            if self._prev_speed_mps is None:
+                gap_speed_mps = raw_gap_speed_mps
+            else:
+                gap_speed_mps = alpha * raw_gap_speed_mps + (1.0 - alpha) * self._prev_speed_mps
+
+            if self._prev_speed_mps is not None:
+                accel_mps2 = abs(gap_speed_mps - self._prev_speed_mps) / real_dt_s
+                self._accel_verdict(decision, accel_mps2)
+
+            self._prev_speed_mps = gap_speed_mps
+
+    def _speed_verdict(self, decision: SafetyDecision, speed_mps_for_limit: float) -> None:
+        if speed_mps_for_limit > self.limits.max_tcp_speed_mps:
+            speed_hard_ceiling = self.limits.max_tcp_speed_mps * self.limits.speed_hard_multiple
+            if self.limits.speed_max_consecutive_violations <= 1 or speed_mps_for_limit >= speed_hard_ceiling:
+                decision.add(f"TCP speed {speed_mps_for_limit:.4f} m/s > {self.limits.max_tcp_speed_mps} m/s")
+                self._speed_consecutive_violations = 0
+            else:
+                self._speed_consecutive_violations += 1
+                speed_tolerance = _variable_tolerance_cycles(
+                    speed_mps_for_limit / self.limits.max_tcp_speed_mps,
+                    enabled=self.limits.speed_variable_tolerance,
+                    base_cycles=self.limits.speed_max_consecutive_violations,
+                    tier1_multiple=self.limits.speed_tier1_multiple,
+                    tier1_cycles=self.limits.speed_tier1_cycles,
+                    tier2_multiple=self.limits.speed_tier2_multiple,
+                    tier2_cycles=self.limits.speed_tier2_cycles,
+                    tier3_cycles=self.limits.speed_tier3_cycles,
+                )
+                if self._speed_consecutive_violations >= speed_tolerance:
+                    decision.add(
+                        f"TCP speed {speed_mps_for_limit:.4f} m/s > {self.limits.max_tcp_speed_mps} m/s "
+                        f"for {self._speed_consecutive_violations} consecutive cycles"
+                    )
+        else:
+            self._speed_consecutive_violations = 0
+
+    def _accel_verdict(self, decision: SafetyDecision, accel_mps2: float) -> None:
+        if accel_mps2 > self.limits.max_tcp_accel_mps2:
+            accel_hard_ceiling = self.limits.max_tcp_accel_mps2 * self.limits.accel_hard_multiple
+            if self.limits.accel_max_consecutive_violations <= 1 or accel_mps2 >= accel_hard_ceiling:
+                decision.add(
+                    f"TCP acceleration {accel_mps2:.4f} m/s^2 > {self.limits.max_tcp_accel_mps2} m/s^2"
+                )
+                self._accel_consecutive_violations = 0
+            else:
+                self._accel_consecutive_violations += 1
+                accel_tolerance = _variable_tolerance_cycles(
+                    accel_mps2 / self.limits.max_tcp_accel_mps2,
+                    enabled=self.limits.accel_variable_tolerance,
+                    base_cycles=self.limits.accel_max_consecutive_violations,
+                    tier1_multiple=self.limits.accel_tier1_multiple,
+                    tier1_cycles=self.limits.accel_tier1_cycles,
+                    tier2_multiple=self.limits.accel_tier2_multiple,
+                    tier2_cycles=self.limits.accel_tier2_cycles,
+                    tier3_cycles=self.limits.accel_tier3_cycles,
+                )
+                if self._accel_consecutive_violations >= accel_tolerance:
+                    decision.add(
+                        f"TCP acceleration {accel_mps2:.4f} m/s^2 > {self.limits.max_tcp_accel_mps2} m/s^2 "
+                        f"for {self._accel_consecutive_violations} consecutive cycles"
+                    )
+        else:
+            self._accel_consecutive_violations = 0

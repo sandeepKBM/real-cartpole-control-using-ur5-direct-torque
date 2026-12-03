@@ -24,9 +24,15 @@ from .safety import (
     StaleStateMonitor,
     UR5eSafetyLimits,
     is_robot_safety_normal,
+    rate_fields_from_section,
+    require_jacobian_for_model_rate,
     require_workspace_volume_for_live_torque,
 )
-from .transport_common import impedance_safety_config_from_section, validate_transport_axis_index
+from .transport_common import (
+    impedance_safety_config_from_section,
+    safety_section_from_config,
+    validate_transport_axis_index,
+)
 from .urscript_gen import (
     DEFAULT_CONFIG,
     UrscriptOscParams,
@@ -142,6 +148,12 @@ def run_urscript_x_transport(
     if not motion_opt_in:
         raise ValueError("motion_opt_in must be True for live URScript transport")
     transport_axis_index = validate_transport_axis_index(transport_axis_index)
+    require_jacobian_for_model_rate(
+        rate_fields_from_section(safety_section_from_config(config_path))["tcp_rate_source"],
+        jacobian_available=False,
+        entry_point="urscript transport",
+        why="the OSC runs on PolyScope; the host-side supervisor has no J(q)",
+    )
 
     params = load_params_from_yaml(
         config_path,
@@ -255,7 +267,7 @@ def run_urscript_x_transport(
             accel_overrides["speed_hard_multiple"] = float(speed_hard_multiple_override)
         if accel_overrides:
             move_limits = replace(move_limits, **accel_overrides)
-        move_monitor = CartesianMoveMonitor(move_limits)
+        move_monitor = CartesianMoveMonitor(move_limits, jacobian_available=False)
         move_monitor.set_start(state0.tcp_pose, move_axis_index=transport_axis_index)
         target_tcp_pose = state0.tcp_pose.copy()
         target_tcp_pose[transport_axis_index] = x0 + float(target_x_delta_m)

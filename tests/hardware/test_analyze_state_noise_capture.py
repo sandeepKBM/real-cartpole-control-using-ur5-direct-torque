@@ -139,3 +139,98 @@ def test_compute_guard_quantities_cross_checked_against_live_monitor():
     # internal accel value without reaching into private state) -- not a
     # real precision gap in the underlying math.
     np.testing.assert_allclose(live_accels, q["accel_mps2"], atol=5e-5)
+
+
+# --------------------------------------------------------------------------- model estimator (tcp_rate_source: model)
+GOAL1_Q = np.array([-2.3688, -2.1801, -1.8838, -0.7962, -1.5707963, 0.0206])
+TCP_OFFSET_IN_SITE = np.array([0.00171, -0.00162, 0.0303])
+
+
+def _fk_rows(dyn, qs, qds, dt=0.002, pos_noise_m=0.0, seed=0):
+    """FK-consistent rows (PolyScope-like TCP 30 mm past the site) with optional TCP position jitter."""
+    from analyze_state_noise_capture import _matrix_to_rotvec
+    from controller_core.kinematics_utils import quat_to_rotmat
+
+    rng = np.random.default_rng(seed)
+    rows = []
+    for i, (q, qd) in enumerate(zip(qs, qds)):
+        p, quat, _ = dyn.fk_and_jacobian(np.asarray(q, dtype=np.float64))
+        R = quat_to_rotmat(quat)
+        tcp = p + R @ TCP_OFFSET_IN_SITE + rng.normal(0.0, pos_noise_m, 3)
+        rows.append({"t_s": i * dt, "q": list(q), "qd": list(qd), "tcp_pose": list(tcp) + list(_matrix_to_rotvec(R))})
+    return rows
+
+
+@pytest.fixture(scope="module")
+def mj_dyn():
+    pytest.importorskip("mujoco")
+    from analyze_state_noise_capture import load_model_dynamics
+
+    return load_model_dynamics()
+
+
+def test_model_mirror_matches_production_monitor(mj_dyn):
+    """The vectorized backtest estimator and the real monitor must agree cycle by cycle."""
+    import types
+    from unittest import mock
+
+    from analyze_state_noise_capture import compute_model_guard_quantities, model_kinematics, model_point_velocities
+
+    n, dt, gap = 120, 0.002, 2
+    t = np.arange(n) * dt
+    qd = np.outer(np.sin(2 * np.pi * 5.0 * t), [0.0, 0.2, -0.3, 0.4, 0.1, 0.0])
+    qs = GOAL1_Q + np.cumsum(qd, axis=0) * dt
+    rows = _fk_rows(mj_dyn, qs, qd, dt)
+    kin = model_kinematics(rows, mj_dyn)
+    v, off = model_point_velocities(rows, kin)
+    np.testing.assert_allclose(off, TCP_OFFSET_IN_SITE, atol=1e-9)
+    mirror = compute_model_guard_quantities(rows, velocities=v, gap=gap)
+
+    lim = CartesianMoveLimits(tcp_rate_source="model", accel_gap_cycles=gap, speed_lowpass_alpha=1.0,
+                              max_tcp_speed_mps=10.0, max_tcp_accel_mps2=1e3, qd_max_radps=10.0)
+    clock = {"ns": 0}
+    with mock.patch("hardware.safety.time", types.SimpleNamespace(monotonic_ns=lambda: clock["ns"])):
+        mon = CartesianMoveMonitor(lim)
+        mon.set_start(np.array(rows[0]["tcp_pose"]), move_axis_index=0, model_reference_position=kin["site_pos"][0])
+        speeds, accels = [], []
+        for i in range(1, n):
+            clock["ns"] += int(round(dt * 1e9))
+            d = mon.check(q=rows[i]["q"], qd=rows[i]["qd"], tcp_pose=rows[i]["tcp_pose"],
+                          target_tcp_pose=rows[0]["tcp_pose"], orientation_error_rad=0.0, axis_target_moving=True,
+                          dt_s=dt, jacobian=kin["jacobians"][i])
+            assert d.ok, d.reason
+            speeds.append(d.details["tcp_speed_mps"])
+            if d.details["tcp_accel_mps2"] is not None:
+                accels.append(d.details["tcp_accel_mps2"])
+    np.testing.assert_allclose(speeds, mirror["speed_mps"][1:], rtol=1e-9)
+    # the monitor's velocity history starts at row 1 (row 0 is set_start), so it has one accel fewer
+    np.testing.assert_allclose(accels, mirror["accel_mps2"][1:], rtol=1e-6)
+
+
+def test_replay_at_rest_model_never_trips_where_finite_difference_does(mj_dyn):
+    from analyze_state_noise_capture import model_kinematics, replay_monitor
+
+    n = 400
+    rows = _fk_rows(mj_dyn, [GOAL1_Q] * n, [np.zeros(6)] * n, pos_noise_m=1e-5)
+    kin = model_kinematics(rows, mj_dyn)
+    tight = dict(max_tcp_accel_mps2=1.0, accel_max_consecutive_violations=1, accel_gap_cycles=1,
+                 speed_lowpass_alpha=1.0)
+    assert replay_monitor(rows, CartesianMoveLimits(tcp_rate_source="model", **tight), kin=kin)["n_trip_cycles"] == 0
+    assert replay_monitor(rows, CartesianMoveLimits(**tight), kin=None)["n_trip_cycles"] > 0
+
+
+def test_injected_runaway_is_detected_close_to_truth(mj_dyn):
+    from analyze_state_noise_capture import inject_runaway, model_kinematics, runaway_latency
+
+    n = 1000
+    rows = _fk_rows(mj_dyn, [GOAL1_Q] * n, [np.zeros(6)] * n)
+    new_rows, truth = inject_runaway(rows, mj_dyn, joint=3, onset_s=0.5, tau_s=0.05)
+    assert truth["qd_inj_radps"].max() > 3.0
+    lim = CartesianMoveLimits(tcp_rate_source="model", max_tcp_speed_mps=0.8, max_tcp_accel_mps2=16.5,
+                              accel_gap_cycles=2, speed_lowpass_alpha=1.0, qd_max_radps=2.0)
+    lat = runaway_latency(new_rows, truth, lim, kin=model_kinematics(new_rows, mj_dyn))
+    trip, ref = lat["trip_after_onset_s"], lat["truth_crossing_after_onset_s"]
+    for key in ("qd", "speed"):
+        assert trip[key] is not None and ref[key] is not None
+        assert 0.0 <= trip[key] - ref[key] <= 0.01  # within 5 cycles of the noise-free crossing
+    assert lat["false_trips_before_onset"] == 0

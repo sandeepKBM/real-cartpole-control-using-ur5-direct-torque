@@ -32,6 +32,7 @@ from .safety import (
     StaleStateMonitor,
     UR5eSafetyLimits,
     is_robot_safety_normal,
+    rate_fields_from_section,
 )
 from .transport_common import max_abs_qd_from_trace, validate_transport_axis_index
 
@@ -66,6 +67,7 @@ def _load_cartesian_limits(
         max_orientation_error_rad=float(safety_raw.get("max_orientation_error_rad", 0.25)),
         qd_max_radps=float(safety_raw.get("max_joint_velocity_radps", 3.0)),
         **guard_fields_from_section(safety_raw),
+        **rate_fields_from_section(safety_raw),
     )
     # Explicit, opt-in override only -- default (None) leaves the class's own
     # 0.5 m/s^2 default untouched. Added 2026-07-28 after real-hardware
@@ -179,22 +181,25 @@ def run_x_transport_position(
         except ImportError:
             shadow_osc = False
 
-    monitor = CartesianMoveMonitor(
-        _load_cartesian_limits(
-            config_path,
-            link.robot_ip,
-            max_tcp_accel_mps2_override=max_tcp_accel_mps2_override,
-            max_tcp_speed_mps_override=max_tcp_speed_mps_override,
-            accel_gap_cycles_override=accel_gap_cycles_override,
-            speed_lowpass_alpha_override=speed_lowpass_alpha_override,
-            speed_limit_gap_cycles_override=speed_limit_gap_cycles_override,
-            speed_limit_lowpass_alpha_override=speed_limit_lowpass_alpha_override,
-            accel_max_consecutive_violations_override=accel_max_consecutive_violations_override,
-            accel_hard_multiple_override=accel_hard_multiple_override,
-            speed_max_consecutive_violations_override=speed_max_consecutive_violations_override,
-            speed_hard_multiple_override=speed_hard_multiple_override,
-        )
+    move_limits = _load_cartesian_limits(
+        config_path,
+        link.robot_ip,
+        max_tcp_accel_mps2_override=max_tcp_accel_mps2_override,
+        max_tcp_speed_mps_override=max_tcp_speed_mps_override,
+        accel_gap_cycles_override=accel_gap_cycles_override,
+        speed_lowpass_alpha_override=speed_lowpass_alpha_override,
+        speed_limit_gap_cycles_override=speed_limit_gap_cycles_override,
+        speed_limit_lowpass_alpha_override=speed_limit_lowpass_alpha_override,
+        accel_max_consecutive_violations_override=accel_max_consecutive_violations_override,
+        accel_hard_multiple_override=accel_hard_multiple_override,
+        speed_max_consecutive_violations_override=speed_max_consecutive_violations_override,
+        speed_hard_multiple_override=speed_hard_multiple_override,
     )
+    # tcp_rate_source=model needs J(q) for the guard every cycle, with or without the shadow OSC.
+    # A missing mujoco raises ImportError here, before connecting (fail closed).
+    model_rate = move_limits.tcp_rate_source == "model"
+    guard_dyn = (local_dyn or LocalMujocoDynamics()) if model_rate else None
+    monitor = CartesianMoveMonitor(move_limits, jacobian_available=guard_dyn is not None)
     dt_s = 1.0 / float(rate_hz)
     servo_time_s = dt_s * 1.5
 
@@ -213,7 +218,11 @@ def run_x_transport_position(
 
     start_pose = state0.tcp_pose.copy()
     x0 = float(start_pose[transport_axis_index])
-    monitor.set_start(start_pose, move_axis_index=transport_axis_index)
+    monitor.set_start(
+        start_pose,
+        move_axis_index=transport_axis_index,
+        **({"model_reference_position": guard_dyn.site_position(state0.q)} if model_rate else {}),
+    )
     if controller is not None:
         init_state = _robot_state_from_link(
             state0,
@@ -293,6 +302,7 @@ def run_x_transport_position(
                 orientation_error_rad=orientation_error_rad,
                 axis_target_moving=bool(t_s <= move_duration_s),
                 dt_s=dt_s,
+                jacobian=guard_dyn.jacobian(link_state.q) if model_rate else None,
             )
             if not decision.ok:
                 termination_reason = decision.reason or "safety_stop"

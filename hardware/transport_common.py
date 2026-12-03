@@ -43,6 +43,15 @@ def validate_transport_axis_index(transport_axis_index: Any) -> int:
     return idx
 
 
+def safety_section_from_config(config_path) -> dict[str, Any]:
+    """The ``controller.safety`` mapping of a YAML config file (``{}`` if absent)."""
+    import yaml
+    from pathlib import Path
+
+    cfg = yaml.safe_load(Path(config_path).read_text(encoding="utf-8")) or {}
+    return dict((cfg.get("controller", {}) or {}).get("safety", {}) or {})
+
+
 def impedance_safety_config_from_section(safety_raw: dict[str, Any] | None) -> ImpedanceSafetyConfig:
     """Build an ``ImpedanceSafetyConfig`` from a ``controller.safety`` YAML
     section, using the hardware lane's own defaults.
