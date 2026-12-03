@@ -129,6 +129,27 @@ def sim_reference(asset: str, arm_q) -> dict:
 
 
 # --------------------------------------------------------------------------- fit
+#: Goal 1 flip->catch handoff (CLAUDE.md "GOAL 1 COMPLETE 2026-08-16") and the LQR capture gate.
+SWITCH_PHI_RAD = math.radians(-14.283)
+SWITCH_THETADOT = 1.8518
+S_SWITCH_MAX = 1.2
+
+
+def switch_implication(omega_real: float, omega_sim: float) -> str:
+    """What a measured omega0 means for the sim-tuned swing-up -> LQR handoff. Energy per unit
+    inertia scales like omega^2 (E_top/I = 2*omega^2), so the sim's thetadot carries
+    (omega_sim/omega_real)^2 of the real pendulum's top-energy fraction; s = thetadot + omega*phi
+    is the inverted pendulum's unstable-mode coordinate."""
+    ratio = omega_real / omega_sim
+    s_sim = SWITCH_THETADOT + omega_sim * SWITCH_PHI_RAD
+    s_real = SWITCH_THETADOT + omega_real * SWITCH_PHI_RAD
+    return (f"switch implication: omega_real/omega_sim = {ratio:.4f}; (omega_real/omega_sim)^2 = {ratio ** 2:.4f} "
+            f"(the sim's thetadot carries {1.0 / ratio ** 2:.4f}x the real pendulum's top-energy fraction)\n"
+            f"  s = thetadot + omega*phi at phi=-14.283 deg, thetadot=+1.8518: sim {s_sim:+.3f} -> real "
+            f"{s_real:+.3f} (shift {s_real - s_sim:+.3f}; |s| gate {S_SWITCH_MAX}: "
+            f"{'INSIDE' if abs(s_real) <= S_SWITCH_MAX else 'OUTSIDE'})")
+
+
 def cmd_fit(args) -> int:
     segments = []
     ref = None
@@ -219,6 +240,7 @@ def cmd_fit(args) -> int:
           f"(asset {ref_sim['asset_frictionloss_nm']:.1e})")
     print(f"  Coulomb dead-band asin(mu*I/mgr) = {fr['deadband_deg']:.2f} deg (asset {sim_db:.2f} deg)")
     print("NOTE: I and mgr are not separately identifiable from free swing (only mgr/I).")
+    print(switch_implication(fit.omega0_radps, ref_sim["omega_sim_radps"]))
     print(f"wrote {args.out}")
     return 0
 
