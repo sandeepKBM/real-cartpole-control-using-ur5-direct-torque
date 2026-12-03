@@ -133,10 +133,11 @@ def test_predictor_disabled_or_zero_is_bit_identical(rig):
 
 @pytest.mark.slow
 def test_predictor_rescues_2ms_latency_guard_trip(rig):
-    """Measured 2026-11-30: with true latency 2 ms, n=8/order 2, seed 0, the stock swing-up
-    trips the orientation guard at ~0.96 s; the predictor (assumed 3 ms) flips and holds."""
+    """Measured 2026-11-30 under the tube guards (guard_profile legacy_tube): with true latency
+    2 ms, n=8/order 2, seed 0, the stock swing-up trips the orientation guard at ~0.96 s; the
+    predictor (assumed 3 ms) flips and holds."""
     enc = dict(REALISTIC_ENCODER, latency_ms=2.0, ls_n=8, ls_order=2)
-    kw = KW(rig); kw.update(hold_s=2.0, duration_s=10.0)
+    kw = KW(rig); kw.update(hold_s=2.0, duration_s=10.0, guard_profile="legacy_tube")
     off = run_goal1_cascade_sim(rig["model"], encoder=enc, seed=0, **kw)
     on = run_goal1_cascade_sim(rig["model"], encoder=enc, seed=0,
                                predictor={"enabled": True, "assumed_latency_s": 0.003}, **kw)

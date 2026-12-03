@@ -24,6 +24,8 @@ Cart x / v_cart come from the (truth) TCP state, as RTDE would supply.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import copy
 import json
 import math
 import os
@@ -211,7 +213,166 @@ class EncoderEmulator:
         return th_seen, td_seen
 
 
-def run_goal1_cascade_sim(
+# ----------------------- real-arm conditions (WP3, 2026-12-03) ---------------------
+#
+# Everything below is ADDITIVE: with every new knob at its default the rollout is
+# bit-identical to the pre-WP3 harness (tests/mujoco/test_goal1_cascade_sim_conditions.py,
+# fixture generated from the unmodified harness).
+
+_BUNDLE_SCHEMA_KEYS = ("constants", "swingup", "lqr", "switch")
+
+
+def _numeric_only(d: dict) -> dict:
+    """Drop non-numeric annotation keys (e.g. 'provenance'); same rule as
+    ``hardware.pendulum_osc_transport._numeric`` (re-stated here because hardware/ is
+    not imported by sim tooling)."""
+    return {k: v for k, v in d.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
+
+
+def params_bundle_kwargs(bundle: dict | str | Path) -> dict:
+    """Map a ``config/real_pendulum_goal1_params.json`` bundle to ``run_goal1_cascade_sim``
+    kwargs, using the SAME fields ``hardware.pendulum_osc_transport.cascade_factory_from_params``
+    feeds ``Goal1Cascade`` (swingup, lqr.K/a_max/v_max, switch.s_switch/phi_switch_max_rad,
+    damp, constants).
+
+    Returned keys: ``swingup, K, lqr_a_max, v_max, s_switch, phi_switch_max_rad, damp,
+    cascade_constants``, plus ``estimator`` ({"n","order"}, NOT a run_goal1_cascade_sim
+    kwarg: the caller maps it onto the encoder's ls_n/ls_order) and ``bundle_angles``
+    (hanging/inverted angle the bundle assumes; informational, the plant's own
+    equilibria are used for sim). Plain python (picklable, JSON-able)."""
+    src = None
+    if not isinstance(bundle, dict):
+        src = str(bundle)
+        bundle = json.loads(Path(bundle).read_text(encoding="utf-8"))
+    missing = [k for k in _BUNDLE_SCHEMA_KEYS if k not in bundle]
+    if missing:
+        raise ValueError(f"params bundle missing sections {missing}")
+    c, lqr, sw = bundle["constants"], bundle["lqr"], bundle["switch"]
+    out = {
+        "swingup": _numeric_only(bundle["swingup"]),
+        "K": [float(v) for v in lqr["K"]],
+        "lqr_a_max": float(lqr["a_max"]),
+        "v_max": float(lqr["v_max"]),
+        "s_switch": float(sw["s_switch"]),
+        "phi_switch_max_rad": float(sw["phi_switch_max_rad"]),
+        "damp": None if bundle.get("damp") is None else _numeric_only(bundle["damp"]),
+        "cascade_constants": {k: float(c[k]) for k in ("omega", "i_pivot", "mgr", "e_top")},
+        "estimator": (None if bundle.get("estimator") is None
+                      else {"n": int(bundle["estimator"]["n"]),
+                            "order": int(bundle["estimator"]["order"])}),
+        "bundle_angles": {"hanging_angle_sim": float(bundle["hanging_angle_sim"]),
+                          "inverted_angle_sim": float(bundle["inverted_angle_sim"])},
+    }
+    if src is not None:
+        import hashlib
+        out["bundle_source"] = {"path": src,
+                                "sha256": hashlib.sha256(Path(src).read_bytes()).hexdigest()}
+    return out
+
+
+def split_bundle_kwargs(pk: dict) -> tuple[dict, dict | None]:
+    """(kwargs for run_goal1_cascade_sim, estimator or None) from ``params_bundle_kwargs``."""
+    run_kw = {k: v for k, v in pk.items() if k not in ("estimator", "bundle_angles")}
+    bs = run_kw.pop("bundle_source", None)
+    if bs is not None:
+        run_kw["conditions_extra"] = {"params_bundle": bs,
+                                      "bundle_angles": pk.get("bundle_angles")}
+    return run_kw, pk.get("estimator")
+
+
+def load_workspace_volume_yaml(path: str | Path) -> dict:
+    """Read a YAML file with a top-level ``workspace_volume:`` mapping
+    (``frame``/``margin_m``/``planes`` as in ``controller_core.workspace_volume``)."""
+    import yaml
+    doc = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(doc, dict) or not isinstance(doc.get("workspace_volume"), dict):
+        raise ValueError(f"{path}: needs a top-level 'workspace_volume:' mapping")
+    return doc["workspace_volume"]
+
+
+_PENDULUM_ROD_BODIES = ("pendulum_hub", "pendulum_rod")
+
+
+def _pendulum_body_ids(model) -> list[int]:
+    ids = []
+    for base in _PENDULUM_ROD_BODIES:
+        for name in (f"/{base}", base):
+            bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, name)
+            if bid >= 0:
+                ids.append(bid)
+                break
+        else:
+            raise ValueError(f"pendulum body {base!r} not found in model")
+    return ids
+
+
+@contextlib.contextmanager
+def perturbed_model(model, *, frictionloss_scale: float = 1.0, rod_scale: float = 1.0):
+    """Temporarily perturb ``model`` IN PLACE (the rig's model is shared across rollouts in a
+    process, so restoration is part of the contract; done in ``finally``).
+
+    * ``frictionloss_scale``: multiplies ``model.dof_frictionloss`` of the 6 ARM joints only
+      (the hinge keeps its measured friction). Scales stiction the controller's friction
+      feedforward (if on, it uses its own config constants) does not see.
+    * ``rod_scale``: scales ``body_mass`` AND ``body_inertia`` of ``pendulum_hub`` and
+      ``pendulum_rod`` together (== a density scale of the 0.12 m realrod). Chosen as the
+      cleanest single knob: it moves ``mgr`` and ``I_pivot`` by exactly ``rod_scale`` while
+      leaving ``omega = sqrt(mgr/I)`` and the geometry (tip z, hinge) unchanged, so it stresses
+      the energy law / E_top calibration and the pivot reaction load on the arm, NOT the LQR's
+      omega. Pinocchio (the config's gravity source) is NOT perturbed: the arm's gravity
+      feedforward keeps the NOMINAL rod mass, i.e. a real mass-identification error."""
+    fs = float(frictionloss_scale)
+    rs = float(rod_scale)
+    if fs <= 0.0 or rs <= 0.0:
+        raise ValueError("frictionloss_scale and rod_scale must be > 0")
+    saved_fric = None
+    saved_rod = None
+    arm_dofs = None
+    bids = None
+    try:
+        if fs != 1.0:
+            arm_dofs = [int(model.jnt_dofadr[mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, n)])
+                        for n in _JOINTS]
+            saved_fric = model.dof_frictionloss[arm_dofs].copy()
+            model.dof_frictionloss[arm_dofs] = saved_fric * fs
+        if rs != 1.0:
+            bids = _pendulum_body_ids(model)
+            saved_rod = [(model.body_mass[b].copy(), model.body_inertia[b].copy()) for b in bids]
+            for b in bids:
+                model.body_mass[b] = model.body_mass[b] * rs
+                model.body_inertia[b] = model.body_inertia[b] * rs
+        yield model
+    finally:
+        if saved_fric is not None:
+            model.dof_frictionloss[arm_dofs] = saved_fric
+        if saved_rod is not None:
+            for b, (m, i) in zip(bids, saved_rod):
+                model.body_mass[b] = m
+                model.body_inertia[b] = i
+
+
+def run_goal1_cascade_sim(model, *, frictionloss_scale: float = 1.0, rod_scale: float = 1.0,
+                          **kwargs) -> dict:
+    """Run one Goal 1 cascade rollout; see ``_run_goal1_cascade_sim`` for all kwargs.
+
+    Condition knobs (all default to the historical behaviour):
+      * ``actuation_delay_steps`` (int): adapter FIFO on the controller torque.
+      * ``guard_profile`` (None|"workspace"|"legacy_tube") / ``workspace_volume`` (None|dict
+        section|WorkspaceVolume): override the config's ``controller.safety`` keys; the volume
+        is checked on the TCP (by the monitor) AND the pendulum tip (extra point).
+      * ``frictionloss_scale`` / ``rod_scale``: see ``perturbed_model`` (restored afterwards).
+      * ``cascade_constants`` ({omega,i_pivot,mgr,e_top}): what the LAW believes; the plant and
+        the diagnostics keep ``constants`` (truth). Used for bundle-vs-plant mismatch.
+      * ``conditions_extra`` (dict): merged into ``result["conditions"]``.
+    """
+    with perturbed_model(model, frictionloss_scale=frictionloss_scale, rod_scale=rod_scale):
+        out = _run_goal1_cascade_sim(model, **kwargs)
+    out["conditions"]["frictionloss_scale"] = float(frictionloss_scale)
+    out["conditions"]["rod_scale"] = float(rod_scale)
+    return out
+
+
+def _run_goal1_cascade_sim(
     model, *, mode: str = "flip_hold", swingup: dict = SWINGUP, K=LQR_K,
     lqr_a_max: float = LQR_A_MAX, hanging_angle: float, inverted_angle: float,
     constants, config_path: Path = STOCK_CONFIG, controller_kind: str = "impedance",
@@ -219,7 +380,9 @@ def run_goal1_cascade_sim(
     s_switch: float = 1.2, phi_switch_max_rad: float = 0.25, v_max: float = V_MAX_MPS,
     hold_tol_rad: float = 0.35, encoder: dict | None = None, seed: int = 0,
     damp: dict | None = None, start: dict | None = None, track_history: bool = False,
-    predictor: dict | None = None,
+    predictor: dict | None = None, actuation_delay_steps: int = 0,
+    guard_profile: str | None = None, workspace_volume=None,
+    cascade_constants: dict | None = None, conditions_extra: dict | None = None,
 ) -> dict:
     """``start``: optional {"phi_up_rad", "thetadot"} (catch_only: from inverted) or
     {"phi_sw_rad", "thetadot"} (damp: from hanging) hand-placed pendulum state.
@@ -231,10 +394,13 @@ def run_goal1_cascade_sim(
     age may differ from the encoder's true latency (mismatch tests)."""
     config = load_config(config_path)
     arm_q = np.asarray(arm_q, dtype=np.float64).reshape(6)
+    cc = cascade_constants
     cascade = Goal1Cascade(
         hanging_angle=hanging_angle, inverted_angle=inverted_angle,
-        omega=float(constants.omega_natural_radps), i_pivot=float(constants.i_pivot_kgm2),
-        mgr=float(constants.mgr_nm), e_top=float(constants.e_top_j), swingup=swingup,
+        omega=float(constants.omega_natural_radps if cc is None else cc["omega"]),
+        i_pivot=float(constants.i_pivot_kgm2 if cc is None else cc["i_pivot"]),
+        mgr=float(constants.mgr_nm if cc is None else cc["mgr"]),
+        e_top=float(constants.e_top_j if cc is None else cc["e_top"]), swingup=swingup,
         K=np.asarray(K, dtype=np.float64), lqr_a_max=lqr_a_max, v_max=v_max,
         s_switch=s_switch, phi_switch_max_rad=phi_switch_max_rad, dt=CONTROL_DT,
         mode=mode, damp=damp)
@@ -265,8 +431,19 @@ def run_goal1_cascade_sim(
     data.qvel[pend_dof_adr] = thd_start
     mujoco.mj_forward(model, data)
 
+    controller_cfg = config["controller"]
+    if guard_profile is not None or workspace_volume is not None:
+        controller_cfg = copy.deepcopy(controller_cfg)
+        safety_sec = dict(controller_cfg.get("safety") or {})
+        if guard_profile is not None:
+            safety_sec["guard_profile"] = str(guard_profile)
+        if workspace_volume is not None:
+            safety_sec["workspace_volume"] = (
+                workspace_volume.to_dict() if hasattr(workspace_volume, "to_dict")
+                else copy.deepcopy(workspace_volume))
+        controller_cfg["safety"] = safety_sec
     state0, adapter = build_initial_state_and_adapter(
-        model, data, site_id, joint_ids, controller_cfg=config["controller"],
+        model, data, site_id, joint_ids, controller_cfg=controller_cfg,
         transport_axis_index=0, target_x_delta=0.0, controller_kind=str(controller_kind),
         force_hold_current_pose=False,
         gravity_mode=config["mujoco"].get("gravity_mode", "gravity_comp"),
@@ -275,6 +452,14 @@ def run_goal1_cascade_sim(
         torque_limit_scale=1.0)
     x0 = float(state0.ee_pos[0]); y0 = float(state0.ee_pos[1]); z0 = float(state0.ee_pos[2])
     cascade.reset(x0)
+    adapter.actuation_delay_steps = max(int(actuation_delay_steps), 0)
+    eff_safety = adapter.safety_monitor.cfg
+    if eff_safety.workspace_volume is not None and tip_site_id >= 0:
+        # The monitor checks the TCP itself; the pendulum tip rides along as an extra point
+        # (truth tip site, so no uncertainty radius).
+        adapter.extra_points_fn = lambda _state: (
+            {"pendulum_tip": np.array(data.site_xpos[tip_site_id], dtype=np.float64)}, None)
+    ws_min_clearance = float("inf"); advisory_steps = 0; first_advisory = None
 
     pred = None
     pred_tau = 0.0
@@ -373,6 +558,13 @@ def run_goal1_cascade_sim(
             guard_t = t; guard_phase = phase
             break
         max_orient = max(max_orient, float(diag.get("orientation_error_norm", 0.0)))
+        wc = diag.get("workspace_min_clearance_m")
+        if wc is not None:
+            ws_min_clearance = min(ws_min_clearance, float(wc))
+        if diag.get("safety_advisory_reason"):
+            advisory_steps += 1
+            if first_advisory is None:
+                first_advisory = {"t_s": t, "reason": str(diag["safety_advisory_reason"])}
         tau_arr = np.asarray(tau, dtype=np.float64).reshape(6)
         max_tau = np.maximum(max_tau, np.abs(tau_arr))
 
@@ -404,7 +596,10 @@ def run_goal1_cascade_sim(
             history.append({"t": t, "phase": phase, "phi_up_deg": float(np.degrees(phi_up_true)),
                             "thetadot": thd_true, "u": out.target_x_accel,
                             "target_x_vel": out.target_x_vel,
-                            "x_dev": float(ee[0]) - x0})
+                            "x_dev": float(ee[0]) - x0,
+                            "tau_ctrl_applied": list(diag["tau_controller"]),
+                            "tau_ctrl_commanded": list(diag.get("tau_controller_commanded",
+                                                                diag["tau_controller"]))})
 
     switched = switch_step is not None
     entry_abs_phi = abs(switch_state["phi_from_inverted_rad"]) if switch_state else 0.0
@@ -456,6 +651,25 @@ def run_goal1_cascade_sim(
             "max_abs_theta_err_rad": max_seen_err_theta,
             "max_abs_thetadot_err_radps": max_seen_err_thd},
         "history": history,
+        "conditions": {
+            "config_path": str(config_path), "controller_kind": str(controller_kind),
+            "actuation_delay_steps": int(adapter.actuation_delay_steps),
+            "guard_profile": str(eff_safety.guard_profile),
+            "workspace_volume": (None if eff_safety.workspace_volume is None
+                                 else eff_safety.workspace_volume.to_dict()),
+            "workspace_min_clearance_m": (None if ws_min_clearance == float("inf")
+                                          else ws_min_clearance),
+            "tube_advisory_steps": int(advisory_steps), "tube_advisory_first": first_advisory,
+            "swingup": {k: float(v) for k, v in dict(swingup).items()},
+            "lqr_K": [float(v) for v in np.asarray(K, dtype=np.float64).reshape(-1)],
+            "lqr_a_max": float(lqr_a_max), "v_max": float(v_max),
+            "s_switch": float(s_switch), "phi_switch_max_rad": float(phi_switch_max_rad),
+            "cascade_constants": {
+                "omega": cascade.omega, "i_pivot": cascade.i_pivot,
+                "mgr": cascade.mgr, "e_top": cascade.e_top},
+            "plant_constants": {"omega": omega, "i_pivot": i_pivot, "mgr": mgr},
+            **(conditions_extra or {}),
+        },
     }
     return result
 
@@ -580,6 +794,25 @@ def build_parser() -> argparse.ArgumentParser:
                    help="damp: hanging-swing start angle")
     p.add_argument("--damp-json", type=str, default=None,
                    help='damp gains as JSON, e.g. \'{"k_damp":..,"a_max":..,"k_pos":..,"k_vel":..}\'')
+    p.add_argument("--config", type=Path, default=STOCK_CONFIG,
+                   help="OSC config (default: the friction_ff config the sims were tuned on; the "
+                        "real arm uses config/ur5e_real_pendulum_goal1_osc_tuned_v2.yaml)")
+    p.add_argument("--params-json", type=Path, default=None,
+                   help="params bundle (config/real_pendulum_goal1_params.json schema): swingup, "
+                        "lqr K/a_max/v_max, switch, damp, constants (what the LAW believes) and "
+                        "estimator n/order (default encoder ls_n/ls_order). Default: the "
+                        "hard-coded validated constants in this module.")
+    p.add_argument("--actuation-delay-steps", type=int, default=0,
+                   help="controller-torque FIFO delay in 2 ms control steps (real loop ~3)")
+    p.add_argument("--guard-profile", choices=["workspace", "legacy_tube"], default=None,
+                   help="override the config's controller.safety.guard_profile")
+    p.add_argument("--workspace-volume-yaml", type=Path, default=None,
+                   help="YAML with a top-level 'workspace_volume:' mapping; checked on the TCP "
+                        "and the pendulum tip")
+    p.add_argument("--frictionloss-scale", type=float, default=1.0,
+                   help="multiply the 6 arm joints' dof_frictionloss (restored after the rollout)")
+    p.add_argument("--rod-scale", type=float, default=1.0,
+                   help="scale pendulum hub+rod mass AND inertia (see perturbed_model)")
     p.add_argument("--workers", type=int, default=1)
     p.add_argument("--campaign", type=Path, default=None,
                    help="Run the pre-registered campaign (sections a-f) into this directory.")
@@ -595,22 +828,40 @@ def main(argv=None) -> int:
     if a.campaign is not None:
         run_campaign(a.campaign, a.workers, a.campaign_sections)
         return 0
-    enc = _enc(a.encoder_profile, latency_ms=a.latency_ms, ls_n=a.ls_n, ls_order=a.ls_order,
+    run_kw: dict = {}
+    est = None
+    if a.params_json is not None:
+        run_kw, est = split_bundle_kwargs(params_bundle_kwargs(a.params_json))
+    ls_n = a.ls_n if a.ls_n is not None else (None if est is None else est["n"])
+    ls_order = a.ls_order if a.ls_order is not None else (None if est is None else est["order"])
+    enc = _enc(a.encoder_profile, latency_ms=a.latency_ms, ls_n=ls_n, ls_order=ls_order,
                zero_error_deg=a.zero_error_deg)
+    if a.workspace_volume_yaml is not None:
+        run_kw["workspace_volume"] = load_workspace_volume_yaml(a.workspace_volume_yaml)
+    run_kw["config_path"] = Path(a.config)
+    run_kw["actuation_delay_steps"] = int(a.actuation_delay_steps)
+    run_kw["frictionloss_scale"] = float(a.frictionloss_scale)
+    run_kw["rod_scale"] = float(a.rod_scale)
+    if a.guard_profile is not None:
+        run_kw["guard_profile"] = a.guard_profile
     start = None
     if a.mode == "catch_only":
         start = {"phi_up_rad": a.phi_up_start_rad, "thetadot": 0.0}
     elif a.mode == "damp":
         start = {"phi_sw_rad": a.phi_sw_start_rad, "thetadot": 0.0}
-    damp = json.loads(a.damp_json) if a.damp_json else None
+    bundle_damp = run_kw.pop("damp", None)
+    damp = json.loads(a.damp_json) if a.damp_json else bundle_damp
     jobs = [dict(tag=f"cli_seed{s}", mode=a.mode, encoder=enc, seed=s, duration_s=a.duration_s,
-                 hold_s=a.hold_s, start=start, damp=damp) for s in range(a.seeds)]
+                 hold_s=a.hold_s, start=start, damp=damp, **run_kw) for s in range(a.seeds)]
     res = run_jobs(jobs, a.workers)
     for r in res:
         sw = r["switch"]
         print(f"{r['tag']}: switched={r['switched']} flip_and_hold={r['flip_and_hold']} "
               f"final|phi|={r['final_abs_phi_deg']:.3f}deg guard={r['guard_fired']} "
-              f"|s|_sw={None if sw is None else round(abs(sw['unstable_mode_s']), 3)}")
+              f"|s|_sw={None if sw is None else round(abs(sw['unstable_mode_s']), 3)} "
+              f"peak_orient={r['envelope']['max_orientation_error_rad']:.3f} "
+              f"delay={r['conditions']['actuation_delay_steps']} "
+              f"profile={r['conditions']['guard_profile']}")
     if a.output_json:
         write_output_json(a.output_json, {"results": res})
         print(f"wrote {a.output_json}")

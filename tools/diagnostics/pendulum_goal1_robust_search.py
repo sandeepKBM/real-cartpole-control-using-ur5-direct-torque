@@ -28,6 +28,22 @@ CLI::
     --search --config C --out DIR [--workers N --popsize P --maxiter M --seed S --max-hours H]
     --validate --winner DIR/winner.json --out DIR      (fresh seeds, 50 rollouts + K=0)
     --smoke                                            (1 candidate, 24 rollouts, wall time)
+
+Real-arm conditions (WP3, 2026-12-03; every default = the pre-WP3 behaviour)::
+
+    --config C                       OSC config (real arm: ur5e_real_pendulum_goal1_osc_tuned_v2.yaml)
+    --params-json P                  bundle -> K, lqr a_max/v_max, switch, constants the LAW
+                                     believes, and the DE start point (swingup + estimator)
+    --guard-profile workspace|legacy_tube, --workspace-volume-yaml Y   (TCP + pendulum tip)
+    --latencies-ms 2 4 6 8 10        encoder latency set (default 1 2 4 6)
+    --delay-steps-set 0 3            actuation delay steps set (default 0)
+    --frictionloss-scales 0.7 1 1.5  arm-joint frictionloss multipliers (default 1)
+    --rod-scales 0.9 1 1.1           pendulum hub+rod mass&inertia multipliers (default 1)
+
+The scenario count stays 24 per candidate: each extra factor is assigned to the scenarios
+as a seeded, balanced, decorrelated sequence (``_balanced``), not crossed. ``opts.json`` in
+the output directory pins these so ``--resume`` cannot silently mix worlds, and ``winner.json``
+carries them so ``--validate`` replays the same worlds.
 """
 from __future__ import annotations
 
@@ -46,7 +62,8 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from tools.diagnostics.pendulum_goal1_cascade_sim import (  # noqa: E402
-    REALISTIC_ENCODER, STOCK_CONFIG, SWINGUP, run_job,
+    REALISTIC_ENCODER, STOCK_CONFIG, SWINGUP, load_workspace_volume_yaml, params_bundle_kwargs,
+    run_job, split_bundle_kwargs,
 )
 
 WRIST_ORIENT_CONFIG = REPO_ROOT / "config" / "ur5e_mujoco_torque_osc_tuned_wrist_orient_friction_ff.yaml"
@@ -88,22 +105,71 @@ def decode(x) -> dict:
             "estimator": {"n": int(round(x[7])), "order": int(round(x[8]))}}
 
 
-def scenarios(latencies=LATENCIES_MS, zeros=ZERO_ERRORS_DEG, seeds=SEARCH_SEEDS) -> list[tuple]:
-    return [(lat, z, s) for lat in latencies for z in zeros for s in seeds]
+def _balanced(values, n: int, salt: int) -> list:
+    """``n`` entries covering ``values`` as evenly as possible, in a seeded shuffled order
+    (deterministic across processes/resumes; decorrelated from the scenario enumeration)."""
+    vals = list(values)
+    seq = [vals[i % len(vals)] for i in range(n)]
+    if len(vals) > 1:
+        rng = np.random.default_rng(12345 + int(salt))
+        order = rng.permutation(n)
+        seq = [seq[i] for i in order]
+    return seq
+
+
+def scenarios(latencies=LATENCIES_MS, zeros=ZERO_ERRORS_DEG, seeds=SEARCH_SEEDS,
+              delay_steps=(0,), fric_scales=(1.0,), rod_scales=(1.0,)) -> list[tuple]:
+    """``(lat_ms, zero_deg, seed, delay_steps, frictionloss_scale, rod_scale)``; the 3 extra
+    factors are balanced over the lat x zero x seed grid, not crossed with it."""
+    base = [(lat, z, s) for lat in latencies for z in zeros for s in seeds]
+    n = len(base)
+    d = _balanced(delay_steps, n, 1)
+    f = _balanced(fric_scales, n, 2)
+    r = _balanced(rod_scales, n, 3)
+    return [(*b, int(d[i]), float(f[i]), float(r[i])) for i, b in enumerate(base)]
+
+
+def stage1_scenarios(all_scen: list[tuple]) -> list[tuple]:
+    """The 4-rollout screen: today's ``STAGE1`` triples when the grid contains them, else 4
+    scenarios evenly spread over the grid."""
+    key = {sc[:3]: sc for sc in all_scen}
+    if all(t in key for t in STAGE1):
+        return [key[t] for t in STAGE1]
+    idx = sorted({int(round(i)) for i in np.linspace(0, len(all_scen) - 1, 4)})
+    return [all_scen[i] for i in idx]
+
+
+def old_x0_for(swingup: dict | None = None, est: dict | None = None) -> list:
+    """DE start point: the module's validated swing-up, or a bundle's swingup/estimator."""
+    sw = SWINGUP if swingup is None else swingup
+    n, o = (8, 2) if est is None else (est["n"], est["order"])
+    return [math.log10(sw["k_e"]), sw["a_max"], sw["k_pos"], sw["k_vel"],
+            sw["kick_amplitude_m"], sw["kick_duration_s"], 3.0, n, o]
 
 
 def build_job(cand: dict, scen: tuple, config_path, *, hold_s: float, duration_s: float,
-              seed_offset: int = 0, K=None, truth: bool = False) -> dict:
-    lat, z, seed = scen
+              seed_offset: int = 0, K=None, truth: bool = False,
+              job_extra: dict | None = None) -> dict:
+    """``scen`` = (lat, z, seed) or (lat, z, seed, delay_steps, frictionloss_scale, rod_scale).
+    ``job_extra``: run_goal1_cascade_sim kwargs shared by every rollout (bundle K / constants /
+    switch, guard_profile, workspace_volume); the candidate's swingup is applied on top."""
+    lat, z, seed, *extras = scen
+    delay, fric, rod = (extras + [0, 1.0, 1.0][len(extras):]) if extras else (0, 1.0, 1.0)
     enc = None
     if not truth:
         enc = dict(REALISTIC_ENCODER)
         enc.update(latency_ms=float(lat), jitter_ms=0.5, dropout=0.001, zero_error_deg=float(z),
                    ls_n=cand["estimator"]["n"], ls_order=cand["estimator"]["order"])
-    job = dict(tag=f"lat{lat}_z{z:+.0f}_s{seed + seed_offset}", mode="flip_hold",
+    tag = f"lat{lat}_z{z:+.0f}_s{seed + seed_offset}"
+    if (delay, fric, rod) != (0, 1.0, 1.0):
+        tag += f"_d{int(delay)}_f{fric:g}_r{rod:g}"
+    job = dict(job_extra or {})
+    job.update(tag=tag, mode="flip_hold",
                swingup=cand["swingup"], encoder=enc, seed=int(seed + seed_offset),
                predictor=cand["predictor"], config_path=Path(config_path),
-               hold_s=hold_s, duration_s=duration_s)
+               hold_s=hold_s, duration_s=duration_s,
+               actuation_delay_steps=int(delay), frictionloss_scale=float(fric),
+               rod_scale=float(rod))
     if K is not None:
         job["K"] = list(K)
     return job
@@ -143,6 +209,15 @@ def _cost(metrics: list[dict], n_total: int) -> float:
     return float(-s + 0.05 * tb)
 
 
+def scenarios_from_opts(opts: dict | None) -> list[tuple]:
+    o = opts or {}
+    return scenarios(
+        latencies=tuple(o.get("latencies_ms") or LATENCIES_MS),
+        delay_steps=tuple(o.get("delay_steps_set") or (0,)),
+        fric_scales=tuple(o.get("fric_scales") or (1.0,)),
+        rod_scales=tuple(o.get("rod_scales") or (1.0,)))
+
+
 def evaluate_candidate(args: tuple) -> dict:
     """Pool worker. args = (x, config_path_str, opts). Serial staged rollout set."""
     x, config_path, opts = args
@@ -150,20 +225,21 @@ def evaluate_candidate(args: tuple) -> dict:
     hold_s = opts.get("hold_s", SEARCH_HOLD_S)
     duration_s = opts.get("duration_s", SEARCH_DURATION_S)
     t0 = _time.time()
-    all_scen = scenarios()
-    stage1 = [s for s in STAGE1]
+    all_scen = scenarios_from_opts(opts)
+    je = opts.get("job_extra")
+    stage1 = stage1_scenarios(all_scen)
     rest = [s for s in all_scen if s not in stage1]
     ms = []
     for sc in stage1:
         ms.append(rollout_metrics(run_job(build_job(cand, sc, config_path, hold_s=hold_s,
-                                                    duration_s=duration_s))))
+                                                    duration_s=duration_s, job_extra=je))))
     stage = 1
     if opts.get("force_full") or (
             np.mean([m["score"] for m in ms]) >= 0.5 and not opts.get("screen_only", False)):
         stage = 2
         for sc in rest:
             ms.append(rollout_metrics(run_job(build_job(cand, sc, config_path, hold_s=hold_s,
-                                                        duration_s=duration_s))))
+                                                        duration_s=duration_s, job_extra=je))))
     cost = _cost(ms, len(all_scen))
     return {"x": [float(v) for v in x], "cost": cost, "stage": stage, "n_rollouts": len(ms),
             "success_frac": float(sum(m["success"] for m in ms) / len(all_scen)),
@@ -216,7 +292,8 @@ class CachedPoolMap:
 
 
 def run_search(config_path: Path, out_dir: Path, *, workers: int, popsize: int, maxiter: int,
-               seed: int, max_hours: float, resume: bool, evaluator=None) -> dict:
+               seed: int, max_hours: float, resume: bool, evaluator=None,
+               opts: dict | None = None, x0=None) -> dict:
     import multiprocessing as mp
     from scipy.optimize import differential_evolution
 
@@ -224,11 +301,19 @@ def run_search(config_path: Path, out_dir: Path, *, workers: int, popsize: int, 
     jsonl = out_dir / "evaluations.jsonl"
     if jsonl.exists() and not resume:
         raise SystemExit(f"{jsonl} exists; pass --resume to continue or remove it")
+    opts = dict(opts or {})
+    opts_path = out_dir / "opts.json"
+    opts_doc = json.dumps({"config_path": str(config_path), "opts": opts}, sort_keys=True,
+                          default=str)
+    if opts_path.exists() and opts_path.read_text() != opts_doc:
+        raise SystemExit(f"{opts_path} differs from this invocation's world "
+                         f"(config/bundle/sets): refusing to mix cached evaluations")
+    opts_path.write_text(opts_doc)
     deadline = _time.time() + max_hours * 3600.0
     t0 = _time.time()
     gen_log = out_dir / "generations.jsonl"
     with mp.get_context("spawn").Pool(workers) as pool:
-        mapper = CachedPoolMap(pool, str(config_path), jsonl, {}, deadline, evaluator)
+        mapper = CachedPoolMap(pool, str(config_path), jsonl, opts, deadline, evaluator)
         state = {"gen": 0}
 
         def cb(*a, **k):
@@ -246,11 +331,12 @@ def run_search(config_path: Path, out_dir: Path, *, workers: int, popsize: int, 
 
         res = differential_evolution(
             lambda x: 0.0, BOUNDS, integrality=INTEGRALITY, popsize=popsize, maxiter=maxiter,
-            seed=seed, init="latinhypercube", x0=OLD_X0, updating="deferred", workers=mapper,
+            seed=seed, init="latinhypercube", x0=OLD_X0 if x0 is None else x0, updating="deferred", workers=mapper,
             polish=False, tol=0.0, atol=0.0, callback=cb, mutation=(0.5, 1.0),
             recombination=0.8)
     best = mapper.best
-    winner = {"config_path": str(config_path), "x": best["x"], "decoded": best["decoded"],
+    winner = {"config_path": str(config_path), "opts": opts, "x": best["x"],
+              "decoded": best["decoded"],
               "cost": best["cost"], "success_frac": best["success_frac"],
               "peak_orient_max": best["peak_orient_max"], "n_evaluated": len(mapper.cache),
               "generations": state["gen"], "wall_s": _time.time() - t0,
@@ -279,19 +365,29 @@ def clopper_pearson(k: int, n: int, alpha: float = 0.05) -> tuple[float, float]:
     return lo, hi
 
 
-def fresh_validation_jobs(cand: dict, config_path, *, seed_base: int = 1000) -> list[dict]:
+def fresh_validation_jobs(cand: dict, config_path, *, seed_base: int = 1000,
+                          opts: dict | None = None) -> list[dict]:
     """50 rollouts, seeds disjoint from the search's {0,1}: latency {1,2,4,6,8} ms x
-    zero {-2,0,+2} deg x 3 seeds = 45, plus 5 truth-sensing seeds."""
-    jobs = []
-    for lat in (1.0, 2.0, 4.0, 6.0, 8.0):
-        for z in ZERO_ERRORS_DEG:
-            for s in range(3):
-                jobs.append(build_job(cand, (lat, z, s), config_path, hold_s=VALID_HOLD_S,
-                                      duration_s=VALID_DURATION_S, seed_offset=seed_base))
-    for s in range(5):
-        j = build_job(cand, (0.0, 0.0, s), config_path, hold_s=VALID_HOLD_S,
-                      duration_s=VALID_DURATION_S, seed_offset=seed_base, truth=True)
-        j["tag"] = f"truth_s{s + seed_base}"
+    zero {-2,0,+2} deg x 3 seeds = 45, plus 5 truth-sensing seeds. With ``opts`` the latency
+    set is ``opts["latencies_ms"]`` (if given) and delay/friction/rod are balanced over the 45
+    (and the truth seeds cycle the same sets), all rollouts sharing ``opts["job_extra"]``."""
+    o = opts or {}
+    lats = tuple(o.get("latencies_ms") or (1.0, 2.0, 4.0, 6.0, 8.0))
+    je = o.get("job_extra")
+    grid = scenarios(latencies=lats, zeros=ZERO_ERRORS_DEG, seeds=(0, 1, 2),
+                     delay_steps=tuple(o.get("delay_steps_set") or (0,)),
+                     fric_scales=tuple(o.get("fric_scales") or (1.0,)),
+                     rod_scales=tuple(o.get("rod_scales") or (1.0,)))
+    jobs = [build_job(cand, sc, config_path, hold_s=VALID_HOLD_S, duration_s=VALID_DURATION_S,
+                      seed_offset=seed_base, job_extra=je) for sc in grid]
+    truth = scenarios(latencies=(0.0,), zeros=(0.0,), seeds=tuple(range(5)),
+                      delay_steps=tuple(o.get("delay_steps_set") or (0,)),
+                      fric_scales=tuple(o.get("fric_scales") or (1.0,)),
+                      rod_scales=tuple(o.get("rod_scales") or (1.0,)))
+    for sc in truth:
+        j = build_job(cand, sc, config_path, hold_s=VALID_HOLD_S, duration_s=VALID_DURATION_S,
+                      seed_offset=seed_base, truth=True, job_extra=je)
+        j["tag"] = f"truth_s{sc[2] + seed_base}"
         jobs.append(j)
     return jobs
 
@@ -337,7 +433,7 @@ def summarize_validation(results: list[dict], k0: list[dict]) -> dict:
                       "guard_t_s": m["guard_t_s"], "peak_orient": m["peak_orient"]}
                      for m in ms if not m["success"]],
     }
-    for lat in ("lat1.0", "lat2.0", "lat4.0", "lat6.0", "lat8.0", "truth"):
+    for lat in ("lat1.0", "lat2.0", "lat4.0", "lat6.0", "lat8.0", "lat10.0", "truth"):
         sel = [m for m in ms if (m["tag"] or "").startswith(lat)]
         if sel:
             out["per_latency_success"][lat] = f"{sum(m['success'] for m in sel)}/{len(sel)}"
@@ -349,7 +445,7 @@ def run_validation(winner_path: Path, out_dir: Path, workers: int) -> dict:
     w = json.loads(Path(winner_path).read_text())
     cand = w["decoded"]
     cfg = w["config_path"]
-    jobs = fresh_validation_jobs(cand, cfg)
+    jobs = fresh_validation_jobs(cand, cfg, opts=w.get("opts"))
     k0_jobs = []
     for j in jobs[:: max(1, len(jobs) // 5)][:5]:
         j2 = dict(j)
@@ -380,13 +476,38 @@ def stub_evaluator(args: tuple) -> dict:
             "wall_s": 0.3, "decoded": decode(x), "metrics": []}
 
 
-def run_smoke(config_path: Path) -> dict:
+def run_smoke(config_path: Path, opts: dict | None = None, x0=None) -> dict:
     """One candidate, all 24 rollouts (serial, one core): wall-time probe."""
     t0 = _time.time()
-    rec = evaluate_candidate((OLD_X0, str(config_path), {"force_full": True}))
+    rec = evaluate_candidate((OLD_X0 if x0 is None else x0, str(config_path),
+                              dict(opts or {}, force_full=True)))
     return {"wall_s": _time.time() - t0, "rollouts": rec["n_rollouts"],
             "cost": rec["cost"], "n_success": rec["n_success"],
             "n_viol": rec["n_viol"], "peak_orient_max": rec["peak_orient_max"]}
+
+
+def opts_from_args(a) -> tuple[dict, list | None]:
+    """(opts, DE x0) from parsed CLI args. Empty opts / x0 None when no condition flag is
+    given (= pre-WP3 behaviour)."""
+    opts: dict = {}
+    x0 = None
+    job_extra: dict = {}
+    if a.params_json is not None:
+        job_extra, est = split_bundle_kwargs(params_bundle_kwargs(a.params_json))
+        job_extra.pop("swingup")          # the candidate supplies it
+        job_extra.pop("damp", None)       # flip_hold never uses it
+        x0 = old_x0_for(params_bundle_kwargs(a.params_json)["swingup"], est)
+    if a.guard_profile is not None:
+        job_extra["guard_profile"] = a.guard_profile
+    if a.workspace_volume_yaml is not None:
+        job_extra["workspace_volume"] = load_workspace_volume_yaml(a.workspace_volume_yaml)
+    if job_extra:
+        opts["job_extra"] = job_extra
+    for key, val in (("latencies_ms", a.latencies_ms), ("delay_steps_set", a.delay_steps_set),
+                     ("fric_scales", a.frictionloss_scales), ("rod_scales", a.rod_scales)):
+        if val:
+            opts[key] = list(val)
+    return opts, x0
 
 
 def main(argv=None) -> int:
@@ -396,6 +517,19 @@ def main(argv=None) -> int:
     p.add_argument("--validate", action="store_true")
     p.add_argument("--smoke", action="store_true")
     p.add_argument("--config", type=Path, default=STOCK_CONFIG)
+    p.add_argument("--params-json", type=Path, default=None,
+                   help="params bundle: K / lqr / switch / constants for every rollout and the "
+                        "DE start point (swingup + estimator)")
+    p.add_argument("--guard-profile", choices=["workspace", "legacy_tube"], default=None)
+    p.add_argument("--workspace-volume-yaml", type=Path, default=None)
+    p.add_argument("--latencies-ms", type=float, nargs="+", default=None,
+                   help="encoder latency set (default 1 2 4 6; validation 1 2 4 6 8)")
+    p.add_argument("--delay-steps-set", type=int, nargs="+", default=None,
+                   help="actuation delay steps (2 ms each) balanced over the scenarios; default 0")
+    p.add_argument("--frictionloss-scales", type=float, nargs="+", default=None,
+                   help="arm-joint dof_frictionloss multipliers; default 1")
+    p.add_argument("--rod-scales", type=float, nargs="+", default=None,
+                   help="pendulum hub+rod mass&inertia multipliers; default 1")
     p.add_argument("--winner", type=Path, default=None)
     p.add_argument("--out", type=Path, required=False, default=Path("outputs/goal1_robust_search_2026-11-30"))
     p.add_argument("--workers", type=int, default=4)
@@ -407,11 +541,12 @@ def main(argv=None) -> int:
     a = p.parse_args(argv)
     for v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
         os.environ.setdefault(v, "1")
+    opts, x0 = opts_from_args(a)
     if a.smoke:
-        print(json.dumps(run_smoke(a.config), indent=2))
+        print(json.dumps(run_smoke(a.config, opts, x0), indent=2))
     elif a.search:
         w = run_search(a.config, a.out, workers=a.workers, popsize=a.popsize, maxiter=a.maxiter,
-                       seed=a.seed, max_hours=a.max_hours, resume=a.resume)
+                       seed=a.seed, max_hours=a.max_hours, resume=a.resume, opts=opts, x0=x0)
         print(json.dumps(w, indent=2))
     elif a.validate:
         s = run_validation(a.winner, a.out, a.workers)

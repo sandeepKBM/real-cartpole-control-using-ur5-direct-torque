@@ -564,6 +564,11 @@ class MujocoUR5eTorqueAdapter:
         # gravity itself). 0 = byte-identical legacy behavior.
         self.actuation_delay_steps: int = 0
         self._delay_fifo: list[np.ndarray] = []
+        # Opt-in extra workspace-volume points (e.g. the pendulum tip). Called as
+        # ``fn(state) -> (points: dict[name, xyz], radii: dict[name, float] | None)``
+        # each cycle and handed to ``ImpedanceSafetyMonitor.check``. None = legacy
+        # behavior (TCP only), byte-identical.
+        self.extra_points_fn = None
         # Task-frame drift checking. All three default to None, which is the
         # historical world-frame guard behavior, byte-for-byte.
         self._task_rotation: np.ndarray | None = None
@@ -729,6 +734,9 @@ class MujocoUR5eTorqueAdapter:
             float(state.target_axis_vel if state.target_axis_vel is not None else state.target_x_vel)
         )
         orient_err_vec = orientation_error_vec_wxyz(self._initial_quat if self._initial_quat is not None else state.ee_quat, state.ee_quat)
+        extra_points, point_radii = (
+            self.extra_points_fn(state) if self.extra_points_fn is not None else (None, None)
+        )
         safety = self.safety_monitor.check(
             state.as_robot_state(),
             axis_error=axis_err,
@@ -741,6 +749,8 @@ class MujocoUR5eTorqueAdapter:
                 if self._task_rotation_fn is not None
                 else None
             ),
+            extra_points=extra_points,
+            point_radii=point_radii,
         )
         diag = {
             **(controller_diag or {}),
