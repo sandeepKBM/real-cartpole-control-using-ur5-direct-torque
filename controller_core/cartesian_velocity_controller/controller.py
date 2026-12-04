@@ -11,7 +11,6 @@ from typing import Any
 
 import numpy as np
 
-from ..kinematics_utils import swing_twist_axis_error
 from ..state_types import as_robot_state
 from .config import CartesianVelocityConfig
 from .modes import (
@@ -19,6 +18,7 @@ from .modes import (
     compute_ik_seeded,
     compute_reduced_task_dims,
     compute_split_base_wrist,
+    world_frame_orientation_error,
 )
 
 
@@ -97,14 +97,13 @@ class CartesianVelocityController:
         # divergence with kp_posture=0.0, i.e. no null-space term at all),
         # so this is a bug in the task's own orientation-error signal, not a
         # gain-tuning problem.
-        w_cmd = self.cfg.kp_rot * np.array(
-            [
-                swing_twist_axis_error(self._quat0, quat, 0),
-                swing_twist_axis_error(self._quat0, quat, 1),
-                swing_twist_axis_error(self._quat0, quat, 2),
-            ],
-            dtype=np.float64,
-        )
+        #
+        # Frame/sign (fixed 2026-12-03, derivation in modes.world_frame_orientation_error):
+        # the swing-twist error is desired->current in the DESIRED tool frame; speedL's
+        # twist is in the BASE frame and must RESTORE, so w_cmd = -kp_rot * (R_des @ e_b).
+        # The previous +kp_rot * e_b was positive feedback (measured divergence in the
+        # kinematic closed loop at GOAL1_W2NEG90_Q and MEGA_SEARCH_WINNER_Q).
+        w_cmd = -self.cfg.kp_rot * world_frame_orientation_error(self._quat0, quat)
 
         xd_full = np.concatenate([v_cmd, w_cmd]).astype(np.float64)
 

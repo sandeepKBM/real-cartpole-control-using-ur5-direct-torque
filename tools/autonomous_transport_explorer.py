@@ -47,6 +47,17 @@ session can be stopped and picked back up at any time.
 Run this ON the machine with real robot access (thinkrobot), not on the
 analysis machine -- it shells out to tools/ur5e_direct_torque_x_transport.py
 directly.
+
+**Defaults (changed 2026-12-03)**: start pose is ``hardware.poses.GOAL1_W2NEG90_Q``
+(``--start-pose goal1_w2neg90``; the previous wrist-2-offset pose stays available as
+``--start-pose wrist2_offset_legacy``) and the config is
+``config/ur5e_real_pendulum_goal1_osc_tuned_v2.yaml``. Before anything is proposed or
+run (``--dry-run`` included) a host-side workspace preflight runs
+(``hardware.workspace_guard.preflight_workspace``, no robot connection): the config must
+carry a closed ``controller.safety.workspace_volume`` and the start pose's body points
+must lie inside it, otherwise this exits with code 2. Executing a trial additionally
+requires ``--i-understand-this-moves-the-robot`` on THIS command line, on top of the
+per-trial typed approval.
 """
 
 from __future__ import annotations
@@ -68,8 +79,17 @@ from tools.diagnostics.transport_trial_diagnostics import diagnose  # noqa: E402
 # Hard guardrail. Not a CLI flag on purpose -- see module docstring.
 X_ABS_GUARDRAIL_M = 0.20
 
+from hardware.poses import GOAL1_W2NEG90_Q  # noqa: E402
+
 WRIST2_OFFSET_START_Q = [0.0, -0.835398, -1.200000, -0.985398, 0.200000, 0.0]
-DEFAULT_CONFIG = "config/ur5e_mujoco_torque_osc_tuned_wrist_orient_friction_ff_calibrated.yaml"
+GOAL1_START_Q = [float(v) for v in GOAL1_W2NEG90_Q]
+# Named start poses selectable with --start-pose. The default is the Goal 1 pose.
+START_POSES: dict[str, list[float]] = {
+    "goal1_w2neg90": GOAL1_START_Q,
+    "wrist2_offset_legacy": WRIST2_OFFSET_START_Q,
+}
+DEFAULT_START_POSE = "goal1_w2neg90"
+DEFAULT_CONFIG = "config/ur5e_real_pendulum_goal1_osc_tuned_v2.yaml"
 DEFAULT_LOG_PATH = REPO_ROOT / "outputs" / "hardware_transport" / "autonomous_explorer_log.jsonl"
 RUNS_GLOB = str(REPO_ROOT / "outputs" / "hardware_transport" / "direct_torque_*")
 
@@ -353,11 +373,35 @@ def propose_next(cells: dict[tuple, Cell]) -> dict:
     }
 
 
-def build_command(proposal: dict, *, config: str, robot_ip: str) -> list[str]:
+def preflight_workspace_for_explorer(config: str, start_q: list[float]):
+    """Host-side refusal before any proposal or robot command (no connection is made).
+
+    Same refusal as the other live-torque entry points: the config must define a closed
+    ``controller.safety.workspace_volume`` (under the default ``workspace`` guard profile it
+    is the only spatial bound) and the start pose's body points must be inside it.
+    Raises ``WorkspaceVolumeRequiredError`` (or ``ValueError`` for a malformed config)."""
+    from hardware.workspace_guard import load_config_dict, preflight_workspace
+
+    config_path = Path(config)
+    if not config_path.is_absolute():
+        config_path = REPO_ROOT / config_path
+    return preflight_workspace(
+        entry_point="tools/autonomous_transport_explorer.py",
+        cfg=load_config_dict(config_path),
+        config_path=config,
+        start_q=start_q,
+        start_label="the explorer start pose",
+    )
+
+
+def build_command(
+    proposal: dict, *, config: str, robot_ip: str, start_q: list[float] | None = None
+) -> list[str]:
     profile = proposal["profile"]
     sign = proposal["sign"]
     move_duration = proposal["move_duration"]
-    start_q = " ".join(f"{v:.6f}" for v in WRIST2_OFFSET_START_Q)
+    if start_q is None:
+        start_q = START_POSES[DEFAULT_START_POSE]
 
     argv = [
         sys.executable,
@@ -369,7 +413,7 @@ def build_command(proposal: dict, *, config: str, robot_ip: str) -> list[str]:
         "--config",
         config,
         "--start-q-rad",
-    ] + [f"{v:.6f}" for v in WRIST2_OFFSET_START_Q]
+    ] + [f"{v:.6f}" for v in start_q]
 
     if profile == "min_jerk":
         dx = proposal["dx"]
@@ -469,7 +513,26 @@ def print_result_summary(diag: dict) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--robot-ip", required=True)
-    parser.add_argument("--config", default=DEFAULT_CONFIG)
+    parser.add_argument(
+        "--config",
+        default=DEFAULT_CONFIG,
+        help=f"Controller config (default {DEFAULT_CONFIG}). Must define controller.safety.workspace_volume.",
+    )
+    parser.add_argument(
+        "--start-pose",
+        choices=sorted(START_POSES),
+        default=DEFAULT_START_POSE,
+        help=(
+            "Named start pose passed to the transport as --start-q-rad. Default goal1_w2neg90 "
+            "(hardware.poses.GOAL1_W2NEG90_Q); wrist2_offset_legacy is the previous default."
+        ),
+    )
+    parser.add_argument(
+        "--i-understand-this-moves-the-robot",
+        dest="motion_opt_in",
+        action="store_true",
+        help="Required to execute any trial. Without it only --dry-run proposals are possible.",
+    )
     parser.add_argument("--max-trials", type=int, default=20)
     parser.add_argument("--log-path", type=Path, default=DEFAULT_LOG_PATH)
     parser.add_argument(
@@ -489,6 +552,30 @@ def main() -> int:
         ),
     )
     args = parser.parse_args()
+    start_q = START_POSES[args.start_pose]
+
+    # Host-side workspace preflight, before anything else (also for --dry-run, so a dry run
+    # reports the refusal). No robot connection is made here.
+    from hardware.safety import WorkspaceVolumeRequiredError
+
+    try:
+        workspace = preflight_workspace_for_explorer(args.config, start_q)
+    except WorkspaceVolumeRequiredError as exc:
+        print(f"[BLOCKED] {exc}", file=sys.stderr)
+        return 2
+    print(
+        f"Workspace preflight OK: guard_profile={workspace.guard_profile} "
+        f"planes={len(workspace.volume.planes) if workspace.volume is not None else 0} "
+        f"start_pose={args.start_pose} config={args.config}"
+    )
+
+    if not args.dry_run and not args.motion_opt_in:
+        print(
+            "[BLOCKED] pass --i-understand-this-moves-the-robot to execute trials on the robot "
+            "(or --dry-run to only print proposals).",
+            file=sys.stderr,
+        )
+        return 1
 
     if args.seed_from_dir is not None:
         n = seed_log_from_existing_runs(args.log_path, args.seed_from_dir)
@@ -508,7 +595,7 @@ def main() -> int:
 
         import time
 
-        cmd = build_command(proposal, config=args.config, robot_ip=args.robot_ip)
+        cmd = build_command(proposal, config=args.config, robot_ip=args.robot_ip, start_q=start_q)
         print_proposal(proposal, cmd)
 
         if args.dry_run:

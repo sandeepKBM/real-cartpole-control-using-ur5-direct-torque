@@ -187,8 +187,37 @@ from __future__ import annotations
 import numpy as np
 
 from ..box_qp import build_weighted_least_squares_qp, solve_box_qp
-from ..kinematics_utils import null_space_basis, swing_twist_axis_error
+from ..kinematics_utils import null_space_basis, quat_to_rotmat, swing_twist_axis_error
 from .math_utils import _damped_pinv, ik_joint_gain_step_scale, singularity_speed_scale, smooth_falloff
+
+
+def world_frame_orientation_error(quat_des: np.ndarray, quat_cur: np.ndarray) -> np.ndarray:
+    """World/base-frame orientation error vector e_w: the rotation that takes the
+    DESIRED orientation to the CURRENT one, expressed about BASE-frame axes.
+
+    Sign/frame derivation (fixed 2026-12-03; the velocity loop previously diverged because
+    the raw per-axis error was used as if it were a base-frame, desired-minus-current
+    quantity -- measured, see tests/mujoco/test_velocity_orientation_loop_sign.py):
+
+    * ``swing_twist_axis_error(q_des, q_cur, i)`` decomposes q_err = conj(q_des)*q_cur,
+      i.e. R_err = R_des^T R_cur: the rotation from desired to current expressed in the
+      DESIRED (tool) frame, positive = current is rotated +ve of desired. Call that vector e_b.
+    * speedL / mj_jacSite twists are in the BASE frame. R_cur = R_des R_err
+      = (R_des R_err R_des^T) R_des, so the base-frame rotation taking desired to current
+      is e_w = R_des @ e_b (exact for the vector of a single rotation; to first order
+      R_cur @ e_b is the same thing, differing only at second order in the error).
+    * A restoring angular velocity must rotate current BACK toward desired, so
+      ``w_cmd = -kp_rot * e_w`` and the desired-minus-current task error is ``-e_w``.
+      The old code used ``+kp_rot * e_b`` (positive feedback) in controller.py.
+
+    Per-axis twist components are kept (not the coupled 2*vec(q_err)) -- the reason
+    swing_twist_axis_error exists is unchanged.
+    """
+    e_b = np.array(
+        [swing_twist_axis_error(quat_des, quat_cur, i) for i in range(3)],
+        dtype=np.float64,
+    )
+    return quat_to_rotmat(quat_des) @ e_b
 
 
 def _ik_newton_solve(
@@ -224,10 +253,10 @@ def _ik_newton_solve(
         quat_k = np.asarray(quat_k, dtype=np.float64).reshape(4)
         jac_k = np.asarray(jac_k, dtype=np.float64).reshape(6, 6)
         pos_err_k = p_des - p_k
-        rot_err_k = np.array(
-            [swing_twist_axis_error(quat0, quat_k, i) for i in range(3)],
-            dtype=np.float64,
-        )
+        # World-frame desired-minus-current rotation error is -e_w (see
+        # world_frame_orientation_error); the raw body-frame error was previously
+        # used here un-rotated, which is only right when R_des ~ identity.
+        rot_err_k = world_frame_orientation_error(quat0, quat_k)
         task_err_full_k = np.concatenate([pos_err_k, -rot_err_k])
 
         # singularity_velocity_scaling (added 2026-08-07, default off --
