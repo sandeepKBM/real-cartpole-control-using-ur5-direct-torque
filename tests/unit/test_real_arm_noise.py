@@ -225,8 +225,7 @@ def test_stale_run_lengths_are_the_measured_set_and_mostly_one(nm):
     runs = _runs(flags)
     assert len(runs) > 300
     assert (runs == 1).mean() > 0.97                                # mostly 1 (measured 99.87 %)
-    assert (np.isin(runs, [1, 3, 4])).mean() > 0.98                 # only measured lengths (rare abutting aside)
-    assert runs.max() <= 8
+    assert np.isin(runs, [1, 3, 4]).all()                           # only measured lengths: runs never abut
 
 
 def test_stale_run_lengths_follow_the_measured_histogram_when_isolated(nm):
@@ -242,16 +241,31 @@ def test_stale_run_lengths_follow_the_measured_histogram_when_isolated(nm):
         rt.observe(st)
         flags.append(rt.last_stale)
     runs = _runs(flags)
-    assert set(runs.tolist()) <= {4, 8, 12}                  # always multiples of 4 (abutting runs)
-    assert runs.min() == 4 and (runs == 4).mean() > 0.9
+    assert set(runs.tolist()) == {4}                         # exactly 4: runs never abut
 
 
 def test_stale_start_prob_inverts_the_fraction_formula():
     for f in (0.0024, 0.05, 0.25):
         s = ran.stale_start_prob(f, (1, 3, 4), (0.9, 0.06, 0.04))
         e = 1 * 0.9 + 3 * 0.06 + 4 * 0.04
-        assert s * e / (1 + s * (e - 1)) == pytest.approx(f, rel=1e-12)
+        assert e / (e + 1.0 + (1.0 - s) / s) == pytest.approx(f, rel=1e-12)   # renewal: run, 1 fresh, geometric
     assert ran.stale_start_prob(0.0, (1,), (1.0,)) == 0.0
+    assert ran.stale_start_prob(0.6, (1,), (1.0,)) == 1.0          # above E/(E+1) = 0.5: unreachable, capped
+
+
+def test_high_stale_fraction_never_abuts_runs_and_keeps_the_fraction(nm):
+    # The worst level draws up to 25 % repeats; the real logs at that fraction still show no run of 2,
+    # so every stale run must be followed by a fresh cycle and the fraction must still match.
+    p = 0.25
+    rt = runtime(nm, "realistic", seed=11, stale_p=p)
+    st = state()
+    flags = []
+    for _ in range(150000):
+        rt.observe(st)
+        flags.append(rt.last_stale)
+    runs = _runs(flags)
+    assert np.isin(runs, [1, 3, 4]).all() and (runs == 1).mean() > 0.99
+    assert abs(np.mean(flags) - p) < 0.006
 
 
 # ------------------------------------------------------------------------------------ late cycles

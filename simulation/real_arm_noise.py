@@ -66,7 +66,9 @@ ASSUMED_VALUES = {
                                 "shoulder_lift has a Coulomb fit (6.4 Nm); their sim range is left at the scalar "
                                 "friction_scale (not re-derived)"),
     "late_tail_shape": "ASSUMED uniform in (2, max] ms for the >2 ms tail (2 events in 292,639 cycles)",
-    "stale_run_length": "MEASURED counts {1: 4446, 3: 4, 4: 2}",
+    "stale_run_length": ("MEASURED counts {1: 4446, 3: 4, 4: 2} over 116 direct_torque runs (per-run repeat "
+                         "fraction up to 0.25): no run of 2, so a repeated sample is always followed by a fresh one "
+                         "and runs never abut"),
     "delay_range": "MODEL: realistic fixed 3 steps; worst U{3,4} (7.6-8.5 ms lag => d=3..4)",
     "qd_hard_deadband": "MODEL: hard threshold; real zero-fraction falls smoothly 94 % (<1 mrad/s) -> 59 % (1-2) -> 24 % (2-4) -> 9 % (4-8)",
     "mass_matrix_gravity_not_noised": "MODEL: M(q), gravity torque stay at true q (effect of 1e-5 rad is ~1e-5 relative)",
@@ -168,13 +170,17 @@ class EpisodeParams:
 
 
 def stale_start_prob(fraction: float, run_lengths, run_probs) -> float:
-    """Per-cycle probability of STARTING a stale run so that the long-run fraction of repeated
-    samples equals ``fraction``: f = s*E/(1+s*(E-1))  =>  s = f/(E - f*(E-1))."""
+    """Per-cycle probability of STARTING a stale run on an eligible cycle so that the long-run
+    fraction of repeated samples equals ``fraction``. The cycle after a run is always fresh
+    (MEASURED: real repeats never abut, see MODEL_NOTES["stale_run_length"]), so one renewal is
+    L stale + 1 fresh + Geometric(s) further fresh cycles: f = E / (E + 1 + (1 - s)/s)
+    =>  s = 1 / (1 + c) with c = E/f - E - 1. f >= E/(E+1) cannot be reached -> 1.0."""
     f = float(fraction)
     if f <= 0.0:
         return 0.0
     e = float(np.dot(np.asarray(run_lengths, float), np.asarray(run_probs, float)))
-    return f / (e - f * (e - 1.0))
+    c = e / f - e - 1.0
+    return 1.0 if c <= 0.0 else 1.0 / (1.0 + c)
 
 
 def _late_bins(model: dict, p_scale: float) -> tuple[float, tuple]:
@@ -362,6 +368,7 @@ class RealArmNoise:
         self._rng_late = np.random.default_rng(ss[3])
         self._start_p = stale_start_prob(params.stale_fraction, params.stale_run_lengths, params.stale_run_probs)
         self._stale_left = 0
+        self._after_run = False      # the cycle after a stale run is always fresh (runs never abut)
         self._last: dict[str, Any] | None = None
         self.n_obs = 0
         self.n_stale = 0
@@ -410,13 +417,15 @@ class RealArmNoise:
         if self._last is not None and self._stale_left > 0:
             stale = True
             self._stale_left -= 1
-        elif self._last is not None and self._start_p > 0.0 and self._rng_stale.random() < self._start_p:
+        elif (self._last is not None and not self._after_run and self._start_p > 0.0
+              and self._rng_stale.random() < self._start_p):
             stale = True
             lens, pr = self.p.stale_run_lengths, self.p.stale_run_probs
             run = int(lens[int(self._rng_stale.choice(len(lens), p=np.asarray(pr)))])
             self._stale_left = run - 1
         else:
             stale = False
+        self._after_run = stale and self._stale_left == 0
         if stale:
             self.n_stale += 1
             self._cur_run += 1
