@@ -24,6 +24,7 @@ from transport_metrics import compute_valid_move_hold_metrics, summarize_move_ho
 from .direct_torque_link import UR5eDirectTorqueLink
 from .link import RTDEStateError, UR5eLink
 from .local_dynamics import LocalMujocoDynamics
+from .workspace_guard import preflight_workspace, require_start_state_inside
 from .safety import (
     CartesianMoveLimits,
     CartesianMoveMonitor,
@@ -200,6 +201,14 @@ def run_x_transport_position(
     model_rate = move_limits.tcp_rate_source == "model"
     guard_dyn = (local_dyn or LocalMujocoDynamics()) if model_rate else None
     monitor = CartesianMoveMonitor(move_limits, jacobian_available=guard_dyn is not None)
+    # Volume present + closed (workspace profile), before connecting; FK body points per cycle.
+    ws_pre = preflight_workspace(
+        entry_point="position transport",
+        cfg=cfg,
+        config_path=config_path,
+        guard_profile=move_limits.guard_profile,
+        workspace_volume=move_limits.workspace_volume,
+    )
     dt_s = 1.0 / float(rate_hz)
     servo_time_s = dt_s * 1.5
 
@@ -208,6 +217,18 @@ def run_x_transport_position(
         state0 = link.read_state()
     except RTDEStateError as exc:
         estop.trip(f"initial state read failed: {exc}")
+        link.safe_stop(str(exc))
+        return PositionTransportResult(
+            ok=False,
+            reason=str(exc),
+            summary={"success": False, "termination_reason": str(exc)},
+            trace_path=None,
+        )
+
+    try:
+        require_start_state_inside(ws_pre, state0.q, state0.tcp_pose, entry_point="position transport")
+    except ValueError as exc:
+        estop.trip(f"workspace startup check failed: {exc}")
         link.safe_stop(str(exc))
         return PositionTransportResult(
             ok=False,
@@ -303,6 +324,7 @@ def run_x_transport_position(
                 axis_target_moving=bool(t_s <= move_duration_s),
                 dt_s=dt_s,
                 jacobian=guard_dyn.jacobian(link_state.q) if model_rate else None,
+                workspace_points=ws_pre.model.point_set(link_state.q) if ws_pre.active else None,
             )
             if not decision.ok:
                 termination_reason = decision.reason or "safety_stop"

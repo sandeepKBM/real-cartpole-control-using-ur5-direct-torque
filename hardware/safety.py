@@ -44,7 +44,13 @@ from controller_core.safety_utils import (
     UR5_QLIM_LOWER_RAD,
     UR5_QLIM_UPPER_RAD,
 )
-from controller_core.workspace_volume import WorkspaceVolume, workspace_volume_from_section
+from controller_core.workspace_volume import (
+    WorkspacePointSet,
+    WorkspaceVolume,
+    check_monitor_points,
+    closed_volume_problems,
+    workspace_volume_from_section,
+)
 
 #: ``CartesianMoveLimits.tcp_rate_source`` values. ``finite_difference`` (the
 #: default, unchanged behaviour) differentiates RTDE TCP position; ``model``
@@ -135,22 +141,51 @@ def require_workspace_volume_for_live_torque(
     entry_point: str,
     config_path=None,
     config_key: str = WORKSPACE_VOLUME_CONFIG_KEY,
+    start_points=None,
+    start_label: str = "the configured start pose",
 ) -> None:
-    """Refuse a live-torque run whose spatial bound is missing. Host-side only:
-    call it before any RTDE connection is opened.
+    """Refuse a live run whose spatial bound is missing or does not bound anything.
+    Host-side only: call it before any RTDE connection is opened (or, for a check that
+    needs the measured pose, before any motion command).
 
-    Under ``workspace`` the path-relative tube no longer trips, so the
-    workspace volume is the only spatial bound; without one the run is
-    refused. ``legacy_tube`` keeps the tube as the bound and is not refused.
+    Under ``workspace`` the path-relative tube no longer trips, so the workspace volume is
+    the only spatial bound. Refused when it is missing, unbounded in some direction
+    (recession cone != {0}), empty once shrunk by ``margin_m``, or reaching farther than
+    ``MAX_WORKSPACE_VOLUME_RADIUS_M`` from the base (see
+    ``controller_core.workspace_volume.closed_volume_problems``). ``legacy_tube`` keeps the
+    tube as the bound and is not refused for those.
+
+    ``start_points``: the body/tool balls at the start pose (a ``WorkspacePointSet``). When
+    given and a volume is configured (either profile), every ball must be inside the volume
+    shrunk by ``margin_m`` -- a run that starts outside would trip on its first cycle, or
+    worse, the volume does not describe this rig.
     """
     profile = validated_guard_profile(guard_profile)
-    if profile == GUARD_PROFILE_WORKSPACE and workspace_volume is None:
-        where = f" in {config_path}" if config_path is not None else ""
-        raise WorkspaceVolumeRequiredError(
-            f"{entry_point} refused before connecting: guard_profile is 'workspace' (the drift/orientation "
-            f"tube does not trip) and no workspace volume is configured. Set `{config_key}` "
-            f"(planes in the robot base frame){where}, or select guard_profile: legacy_tube."
-        )
+    where = f" in {config_path}" if config_path is not None else ""
+    if profile == GUARD_PROFILE_WORKSPACE:
+        if workspace_volume is None:
+            raise WorkspaceVolumeRequiredError(
+                f"{entry_point} refused before connecting: guard_profile is 'workspace' (the drift/orientation "
+                f"tube does not trip) and no workspace volume is configured. Set `{config_key}` "
+                f"(planes in the robot base frame){where}, or select guard_profile: legacy_tube."
+            )
+        problems = closed_volume_problems(workspace_volume)
+        if problems:
+            raise WorkspaceVolumeRequiredError(
+                f"{entry_point} refused before connecting: `{config_key}`{where} cannot be the only spatial "
+                f"bound: {'; '.join(problems)}"
+            )
+    if workspace_volume is not None and start_points is not None:
+        if isinstance(start_points, WorkspacePointSet):
+            res = workspace_volume.check(start_points)
+        else:
+            pts, radii = start_points
+            res = workspace_volume.check(pts, radii=radii)
+        if not res.ok:
+            raise WorkspaceVolumeRequiredError(
+                f"{entry_point} refused: at {start_label} the robot body/tool points are not inside "
+                f"`{config_key}`{where} with margin_m={workspace_volume.margin_m} m: {res.reason}"
+            )
 
 
 @dataclass
@@ -674,6 +709,29 @@ class CartesianMoveLimits:
     #: A cycle with no usable Jacobian trips.
     tcp_rate_source: str = DEFAULT_TCP_RATE_SOURCE
 
+    #: Model/measured consistency (``tcp_rate_source == "model"`` only; added 2026-12-03, review
+    #: SR1 M2). Over the last ``model_consistency_window_cycles`` cycles, the measured TCP
+    #: displacement must agree with the integral of the model velocity sum(v_model * dt) to within
+    #: ``max_model_measured_mismatch_m``; otherwise the model the speed/accel guards rely on does
+    #: not describe the motion (e.g. qd reads zero while the TCP moves) and the monitor trips.
+    #: ASSUMED 3 mm / 20 cycles: max over every real capture (still, xport_tq_p05,
+    #: xport_tunedv1_p05, xport_vel_p02(_nr)) is 0.29 mm at 20 cycles (10x margin); at 500 Hz this
+    #: trips on unmodelled TCP motion above ~0.075 m/s.
+    model_consistency_window_cycles: int = 20
+    max_model_measured_mismatch_m: float = 0.003
+
+    #: Joint-velocity oscillation guard (added 2026-12-03, review SR1 M1). Per joint: high-pass
+    #: = the middle sample of the last ``qd_hf_avg_cycles`` qd minus their mean (centered, so a
+    #: smooth fast motion does not read as oscillation; costs a delay of half that window), then
+    #: RMS over the last ``qd_hf_window_cycles`` high-pass values; trips when the max over joints
+    #: exceeds ``max_qd_hf_rms_radps``. ``None`` = off (default). Cycle counts are at the loop
+    #: rate (500 Hz: 13 cycles = 26 ms = the hf_osc_rms metric of
+    #: tools/diagnostics/goal1_osc_gain_search.py, delayed 12 ms to make it causal). At 125 Hz
+    #: use about 3 / 12 cycles for the same time scales.
+    max_qd_hf_rms_radps: float | None = None
+    qd_hf_avg_cycles: int = 13
+    qd_hf_window_cycles: int = 50
+
     def __post_init__(self) -> None:
         self.guard_profile = validated_guard_profile(self.guard_profile)
         self.workspace_volume = workspace_volume_from_section(self.workspace_volume)
@@ -725,6 +783,17 @@ class CartesianMoveLimits:
                 )
             if tier1_cycles < 1 or tier2_cycles < 1 or tier3_cycles < 1:
                 raise ValueError(f"{prefix}_tier{{1,2,3}}_cycles must all be >= 1")
+        if int(self.model_consistency_window_cycles) < 1:
+            raise ValueError("model_consistency_window_cycles must be >= 1")
+        mm = float(self.max_model_measured_mismatch_m)
+        if not np.isfinite(mm) or mm <= 0.0:
+            raise ValueError("max_model_measured_mismatch_m must be positive and finite")
+        if self.max_qd_hf_rms_radps is not None:
+            hf = float(self.max_qd_hf_rms_radps)
+            if not np.isfinite(hf) or hf <= 0.0:
+                raise ValueError("max_qd_hf_rms_radps must be positive and finite (or None = off)")
+        if int(self.qd_hf_avg_cycles) < 3 or int(self.qd_hf_avg_cycles) % 2 == 0 or int(self.qd_hf_window_cycles) < 1:
+            raise ValueError("qd_hf_avg_cycles must be odd and >= 3 (centered), qd_hf_window_cycles >= 1")
 
     @classmethod
     def from_impedance_safety_config(cls, safety_cfg) -> "CartesianMoveLimits":
@@ -909,15 +978,40 @@ class CartesianMoveMonitor:
         # CartesianMoveLimits.accel_max_consecutive_violations' docstring.
         self._speed_consecutive_violations = 0
         self._accel_consecutive_violations = 0
+        # Model/measured consistency window: (measured TCP position, running integral of the model
+        # velocity) pairs, oldest first.
+        self._consistency: deque[tuple[np.ndarray, np.ndarray]] = deque(
+            maxlen=int(limits.model_consistency_window_cycles) + 1
+        )
+        self._model_v_integral = np.zeros(3)
+        # Joint-velocity oscillation guard state (see CartesianMoveLimits.max_qd_hf_rms_radps).
+        self._qd_hist: deque[np.ndarray] = deque(maxlen=int(limits.qd_hf_avg_cycles))
+        self._qd_hist_sum: np.ndarray | None = None
+        self._hf_sq_hist: deque[np.ndarray] = deque(maxlen=int(limits.qd_hf_window_cycles))
+        self._hf_sq_sum: np.ndarray | None = None
 
-    def set_start(self, tcp_pose, move_axis_index: int, *, model_reference_position=None) -> None:
+    def set_start(
+        self,
+        tcp_pose,
+        move_axis_index: int,
+        *,
+        model_reference_position=None,
+        start_qd=None,
+        start_jacobian=None,
+        nominal_dt_s: float | None = None,
+    ) -> None:
         """``model_reference_position``: world position of the Jacobian's
         reference point (FK of the same site the Jacobian is taken at) at the
         start configuration. Required under ``tcp_rate_source == "model"``:
         the offset from it to ``tcp_pose`` is fixed in the tool frame here, so
         the model guard measures the same point the finite-difference guard
         measures (e.g. the PolyScope TCP, ~30 mm past the flange). Ignored
-        under ``finite_difference``."""
+        under ``finite_difference``.
+
+        ``start_qd`` / ``start_jacobian`` / ``nominal_dt_s`` (model rate, optional): seed the
+        accel window with v0 = J(q0) qd0 as if the arm had moved at v0 for the window before
+        the start, so the accel check is live from the FIRST ``check()`` instead of after
+        ``accel_gap_cycles`` cycles (review SR1 L6)."""
         if move_axis_index not in (0, 1, 2):
             raise ValueError(f"move_axis_index must be 0, 1, or 2; got {move_axis_index!r}")
         pose = np.asarray(tcp_pose, dtype=np.float64).reshape(6)
@@ -943,6 +1037,26 @@ class CartesianMoveMonitor:
                     f"reference point (> {MAX_MODEL_POINT_OFFSET_M} m); the TCP setting or the FK model is wrong"
                 )
             self._model_point_offset_tool = _rotvec_to_matrix(pose[3:]).T @ offset_world
+            if start_qd is not None or start_jacobian is not None:
+                if start_qd is None or start_jacobian is None or nominal_dt_s is None:
+                    raise ValueError("seeding the model accel window needs start_qd, start_jacobian and nominal_dt_s")
+                dt_nom = float(nominal_dt_s)
+                if not np.isfinite(dt_nom) or dt_nom <= 0.0:
+                    raise ValueError(f"nominal_dt_s must be positive and finite; got {nominal_dt_s!r}")
+                v0 = self.model_point_velocity(qd=start_qd, tcp_pose=pose, jacobian=start_jacobian)
+                if not np.all(np.isfinite(v0)):
+                    raise ModelRateUnavailableError("tcp_rate_source=model: start velocity J(q0) qd0 is not finite")
+                n = self._model_vel_history.maxlen
+                for k in range(n):
+                    self._model_vel_history.append((v0.copy(), -(n - 1 - k) * dt_nom))
+                self._model_vel_ema = v0.copy()
+        self._consistency.clear()
+        self._model_v_integral = np.zeros(3)
+        self._consistency.append((pose[:3].copy(), self._model_v_integral.copy()))
+        self._qd_hist.clear()
+        self._qd_hist_sum = None
+        self._hf_sq_hist.clear()
+        self._hf_sq_sum = None
         self._start_pos = pose[:3].copy()
         self._move_axis = int(move_axis_index)
         self._prev_pos = pose[:3].copy()
@@ -973,9 +1087,12 @@ class CartesianMoveMonitor:
         extra_points=None,
         point_radii=None,
         jacobian=None,
+        workspace_points=None,
     ) -> SafetyDecision:
         """One cycle of checks. ``extra_points`` (e.g. a pendulum tip) are
         checked against the workspace volume alongside the TCP (``"tcp"``).
+        ``workspace_points`` (FK body/tool balls, a ``WorkspacePointSet`` or a
+        ``{name: xyz}`` mapping with ``point_radii``) REPLACES that point set.
 
         ``jacobian``: 6xN at this cycle's ``q``, rows 0:3 linear and 3:6
         angular velocity in the robot base frame, at the reference point given
@@ -984,6 +1101,16 @@ class CartesianMoveMonitor:
         otherwise."""
         if self._start_pos is None or self._move_axis is None:
             raise RuntimeError("CartesianMoveMonitor.set_start() must be called before check()")
+        try:
+            dt_finite = bool(np.isfinite(float(dt_s)))
+        except (TypeError, ValueError):
+            dt_finite = False
+        if not dt_finite:
+            # Fail closed, and leave every rate state untouched (a NaN must not reach the
+            # corrected clock: max(nan, x) would poison every later speed/accel estimate).
+            decision = SafetyDecision()
+            decision.add(f"dt_s is not finite ({dt_s!r}): TCP speed/accel cannot be evaluated")
+            return decision
         if dt_s <= 0.0:
             raise ValueError("dt_s must be positive")
 
@@ -1006,6 +1133,7 @@ class CartesianMoveMonitor:
 
         if np.any(np.abs(qd) > self.limits.qd_max_radps):
             decision.add(f"|qd| > {self.limits.qd_max_radps} rad/s")
+        self._check_qd_oscillation(decision, qd)
 
         axis_names = ("X", "Y", "Z")
         for idx in range(3):
@@ -1046,7 +1174,9 @@ class CartesianMoveMonitor:
 
         new_clock_s = self._corrected_clock_s + real_dt_s
         if self._model_rate:
-            self._check_model_rates(decision, qd=qd, pose=pose, jacobian=jacobian, new_clock_s=new_clock_s)
+            self._check_model_rates(
+                decision, qd=qd, pose=pose, jacobian=jacobian, new_clock_s=new_clock_s, cycle_dt_s=real_dt_s
+            )
         else:
             self._check_finite_difference_rates(
                 decision, pos=pos, step_m=step_m, real_dt_s=real_dt_s, new_clock_s=new_clock_s
@@ -1067,10 +1197,13 @@ class CartesianMoveMonitor:
 
         volume = self.limits.workspace_volume
         if volume is not None:
-            points = {"tcp": pos}
-            if extra_points:
-                points.update(extra_points)
-            ws = volume.check(points, radii=point_radii)
+            ws = check_monitor_points(
+                volume,
+                default_points={"tcp": pos},
+                extra_points=extra_points,
+                point_radii=point_radii,
+                workspace_points=workspace_points,
+            )
             decision.details["workspace_min_clearance_m"] = float(ws.min_clearance_m)
             if not ws.ok:
                 decision.add(ws.reason)
@@ -1102,13 +1235,61 @@ class CartesianMoveMonitor:
         r_world = _rotvec_to_matrix(pose[3:]) @ self._model_point_offset_tool
         return twist[:3] + np.cross(twist[3:], r_world)
 
-    def _check_model_rates(self, decision: SafetyDecision, *, qd, pose, jacobian, new_clock_s: float) -> None:
+    def _check_qd_oscillation(self, decision: SafetyDecision, qd: np.ndarray) -> None:
+        """High-frequency joint-velocity RMS (see ``CartesianMoveLimits.max_qd_hf_rms_radps``)."""
+        limit = self.limits.max_qd_hf_rms_radps
+        if limit is None:
+            return
+        if len(self._qd_hist) == self._qd_hist.maxlen:
+            self._qd_hist_sum = self._qd_hist_sum - self._qd_hist[0]
+        self._qd_hist.append(qd.copy())
+        self._qd_hist_sum = qd.copy() if self._qd_hist_sum is None else self._qd_hist_sum + qd
+        if len(self._qd_hist) < self._qd_hist.maxlen:
+            return
+        # CENTERED: the sample in the middle of the averaging window minus the window mean (the
+        # hf_osc_rms metric, delayed by half the window). A trailing mean would lag a smooth fast
+        # motion and read qdd * lag as "oscillation" (measured: a 2 Hz, 2 rad/s swing reads 0.3).
+        hp_sq = (self._qd_hist[len(self._qd_hist) // 2] - self._qd_hist_sum / len(self._qd_hist)) ** 2
+        if len(self._hf_sq_hist) == self._hf_sq_hist.maxlen:
+            self._hf_sq_sum = self._hf_sq_sum - self._hf_sq_hist[0]
+        self._hf_sq_hist.append(hp_sq)
+        self._hf_sq_sum = hp_sq.copy() if self._hf_sq_sum is None else self._hf_sq_sum + hp_sq
+        if len(self._hf_sq_hist) < self._hf_sq_hist.maxlen:
+            return
+        rms = float(np.sqrt(np.maximum(self._hf_sq_sum, 0.0) / len(self._hf_sq_hist)).max())
+        decision.details["qd_hf_rms_radps"] = rms
+        if rms > float(limit):
+            decision.add(
+                f"joint velocity oscillation: high-frequency |qd| RMS {rms:.4f} rad/s > {float(limit)} rad/s "
+                f"({self.limits.qd_hf_window_cycles}-cycle window, {self.limits.qd_hf_avg_cycles}-cycle mean removed)"
+            )
+
+    def _check_model_rates(
+        self, decision: SafetyDecision, *, qd, pose, jacobian, new_clock_s: float, cycle_dt_s: float
+    ) -> None:
         """TCP speed/accel from v = J(q) qd (see ``CartesianMoveLimits.tcp_rate_source``)."""
         try:
             v = self.model_point_velocity(qd=qd, tcp_pose=pose, jacobian=jacobian)
         except ValueError as exc:
             decision.add(f"tcp_rate_source=model: {exc} -- TCP speed/accel cannot be checked")
             return
+
+        # Model/measured consistency: measured TCP displacement over the window vs the
+        # integral of the model velocity (rectangle rule: this cycle's v over this cycle's
+        # max(dt_s, measured interval) -- the same elapsed time the speed/accel estimates use, so an
+        # overrun cycle is integrated over its real length; position/velocity loops pass nominal dt).
+        self._model_v_integral = self._model_v_integral + v * float(cycle_dt_s)
+        self._consistency.append((pose[:3].copy(), self._model_v_integral.copy()))
+        if len(self._consistency) == self._consistency.maxlen:
+            p_old, i_old = self._consistency[0]
+            mismatch = float(np.linalg.norm((pose[:3] - p_old) - (self._model_v_integral - i_old)))
+            decision.details["model_measured_mismatch_m"] = mismatch
+            if not np.isfinite(mismatch) or mismatch > float(self.limits.max_model_measured_mismatch_m):
+                decision.add(
+                    f"model/measured TCP motion mismatch: |dp_measured - integral(v_model dt)| = "
+                    f"{mismatch * 1e3:.2f} mm over {self.limits.model_consistency_window_cycles} cycles "
+                    f"> {float(self.limits.max_model_measured_mismatch_m) * 1e3:.2f} mm"
+                )
 
         speed = float(np.linalg.norm(v))
         alpha_speed = float(self.limits.speed_limit_lowpass_alpha)

@@ -179,6 +179,13 @@ envelopes:
     # noise max 1.04 / 0.74 m/s^2 (< 3x margin to 2.1); gap 5 costs ~4 ms detection latency vs gap 1.
     accel_gap_cycles: 5
     speed_lowpass_alpha: 1.0
+    # ASSUMED: oscillation guard (review SR1 M1). Metric = per-joint qd minus the mean of a CENTERED 13-cycle
+    # (26 ms) window, RMS over 50 cycles (100 ms), max over joints; 12 ms delay. Cycle counts are at 500 Hz.
+    # ASSUMED: 5x real xport_tq_p05 max 0.0020 rad/s (still 0.0000; sim damp max 0.0015, 4 runs).
+    # Real tuned_v1 40 Hz oscillation (max 0.0518) trips at t=0.912 s; its accel trip was t=0.982 s.
+    max_qd_hf_rms_radps: 0.01
+    qd_hf_avg_cycles: 13
+    qd_hf_window_cycles: 50
     max_drive_travel_m: 0.03
     max_abs_y_drift_m: 0.03
     max_abs_z_drift_m: 0.03
@@ -210,6 +217,13 @@ envelopes:
     # gap 1 and gap 5 did not; +2 ms latency vs gap 1 on the synthetic runaway.
     accel_gap_cycles: 2
     speed_lowpass_alpha: 1.0
+    # ASSUMED: oscillation guard (review SR1 M1). Metric = per-joint qd minus the mean of a CENTERED 13-cycle
+    # (26 ms) window, RMS over 50 cycles (100 ms), max over joints; 12 ms delay. Cycle counts are at 500 Hz.
+    # ASSUMED: 1.5 x sim flip_hold max 0.0191 rad/s (11 runs, truth + realistic encoder), rounded.
+    # Real tuned_v1 oscillation would trip at t=0.970 s (12 ms before its accel trip).
+    max_qd_hf_rms_radps: 0.03
+    qd_hf_avg_cycles: 13
+    qd_hf_window_cycles: 50
     max_waypoint_jump_m: 0.005
     max_drive_travel_m: 0.25
     fall_phi_rad: 0.7
@@ -235,6 +249,12 @@ envelopes:
     # gap 1 and gap 5 did not; +2 ms latency vs gap 1 on the synthetic runaway.
     accel_gap_cycles: 2
     speed_lowpass_alpha: 1.0
+    # ASSUMED: oscillation guard (review SR1 M1). Metric = per-joint qd minus the mean of a CENTERED 13-cycle
+    # (26 ms) window, RMS over 50 cycles (100 ms), max over joints; 12 ms delay. Cycle counts are at 500 Hz.
+    # ASSUMED: 1.5 x sim catch_only max 0.0214 rad/s (9 runs), rounded.
+    max_qd_hf_rms_radps: 0.032
+    qd_hf_avg_cycles: 13
+    qd_hf_window_cycles: 50
     max_waypoint_jump_m: 0.005
     max_drive_travel_m: 0.25
     fall_phi_rad: 0.7
@@ -260,6 +280,12 @@ envelopes:
     # gap 1 and gap 5 did not; +2 ms latency vs gap 1 on the synthetic runaway.
     accel_gap_cycles: 2
     speed_lowpass_alpha: 1.0
+    # ASSUMED: oscillation guard (review SR1 M1). Metric = per-joint qd minus the mean of a CENTERED 13-cycle
+    # (26 ms) window, RMS over 50 cycles (100 ms), max over joints; 12 ms delay. Cycle counts are at 500 Hz.
+    # ASSUMED: = r3_flip_hold.
+    max_qd_hf_rms_radps: 0.03
+    qd_hf_avg_cycles: 13
+    qd_hf_window_cycles: 50
     max_waypoint_jump_m: 0.005
     max_drive_travel_m: 0.25
     fall_phi_rad: 0.7

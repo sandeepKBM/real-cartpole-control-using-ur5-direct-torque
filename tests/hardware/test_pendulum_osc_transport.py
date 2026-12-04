@@ -104,8 +104,9 @@ class FakeControl:
 
 
 class FakeReceive:
-    def __init__(self, q, tcp_xyz, tcp_fn=None, payload=0.5, qd_fn=None):
+    def __init__(self, q, tcp_xyz, tcp_fn=None, payload=0.5, qd_fn=None, q_fn=None):
         self.q = np.asarray(q, dtype=float)
+        self.q_fn = q_fn
         self.tcp_xyz = np.asarray(tcp_xyz, dtype=float)
         self.tcp_fn = tcp_fn
         self.t0 = time.monotonic()
@@ -114,6 +115,8 @@ class FakeReceive:
         self.n_qd = 0
 
     def getActualQ(self):
+        if self.q_fn is not None:
+            return (self.q + np.asarray(self.q_fn(time.monotonic() - self.t0), dtype=float)).tolist()
         return self.q.tolist()
 
     def getActualQd(self):
@@ -143,7 +146,7 @@ class FakeReceiveNoPayload(FakeReceive):
     getPayload = None  # interface does not expose the payload
 
 
-def make_link(fk, *, q=ARM_Q, tcp_offset=(0.0, 0.0, 0.0), tcp_fn=None, payload=0.5, qd_fn=None):
+def make_link(fk, *, q=ARM_Q, tcp_offset=(0.0, 0.0, 0.0), tcp_fn=None, payload=0.5, qd_fn=None, q_fn=None):
     log = {"torque": [], "safe_stop": 0, "connect": [], "control_factory_calls": 0}
     tcp = fk(np.asarray(q)) + np.asarray(tcp_offset)
 
@@ -165,7 +168,7 @@ def make_link(fk, *, q=ARM_Q, tcp_offset=(0.0, 0.0, 0.0), tcp_fn=None, payload=0
         limits=UR5eSafetyLimits(max_deadline_ms=100.0, max_deadline_fraction_of_period=1000.0),
         control_factory=control_factory,
         receive_factory=lambda ip, hz: (FakeReceiveNoPayload if payload is None else FakeReceive)(
-            q, tcp, tcp_fn, payload, qd_fn),
+            q, tcp, tcp_fn, payload, qd_fn, q_fn),
     )
     link.log = log
     return link
@@ -427,11 +430,28 @@ def test_drive_travel_trips(tmp_path, fk, dyn):
     assert any(r.get("qdd_pred") is not None for r in rows)  # residual observer fed the trace
 
 
-def test_tip_floor_trips(tmp_path, fk, dyn):
-    cfg = make_config(tmp_path, min_tip_z_m=0.30)  # hanging tip is ~0.21 m
-    link = make_link(fk)
-    res = run("r3_flip_hold", link, FakeSensor(), cfg, tmp_path, dyn=dyn, fk=fk, duration=1.0)
+def _fk_tip(cfg_path, theta):
+    """FK pendulum tip (controller_core.workspace_points) at ARM_Q for the config's pendulum geometry."""
+    from hardware.workspace_guard import load_config_dict, point_model_from_config
+
+    return point_model_from_config(load_config_dict(cfg_path)).point_set(ARM_Q, theta)
+
+
+def test_tip_floor_trips_on_the_fk_tip(tmp_path, fk, dyn):
+    # CAL: counts 0 -> theta_sim 0. For the realrod asset at the w2=-90 pose that is the rod
+    # pointing UP (tool Z ~ sky), so the FK tip sits ~0.45 m high; the retired formula
+    # (TCP z + hinge_offset_z - L cos(phi_sw)) put it at ~0.21 m and could not trip here.
+    theta = CAL.theta_sim(0)
+    tip_z = float(_fk_tip(CONFIG, theta).get("pendulum_tip")[2])
+    legacy_tip_z = float(fk(ARM_Q)[2]) + 0.044 - 0.12
+    assert tip_z - legacy_tip_z > 0.2
+    cfg = make_config(tmp_path, min_tip_z_m=round(tip_z + 0.01, 4))
+    res = run("r3_flip_hold", make_link(fk), FakeSensor(), cfg, tmp_path, dyn=dyn, fk=fk, duration=1.0)
     assert not res.ok and res.summary["termination_reason"].startswith("tip_floor")
+    assert f"tip_z={tip_z:.4f}" in res.summary["termination_reason"]
+    cfg_ok = make_config(tmp_path, min_tip_z_m=round(tip_z - 0.01, 4))
+    res_ok = run("r3_flip_hold", make_link(fk), FakeSensor(), cfg_ok, tmp_path, dyn=dyn, fk=fk, duration=0.4)
+    assert not res_ok.summary["termination_reason"].startswith("tip_floor"), res_ok.summary["termination_reason"]
 
 
 def test_r3_catch_times_out_cleanly(tmp_path, fk, dyn):
@@ -1092,27 +1112,50 @@ def test_workspace_drive_travel_is_advisory_not_a_trip(tmp_path, fk, dyn):
     assert res.summary["max_drive_travel_m"] > 0.05
 
 
-def test_workspace_volume_trips_on_tcp(tmp_path, fk, dyn):
-    x0 = float(fk(ARM_Q)[0])
-    volume = {"planes": [{"name": "x_max", "normal": [1, 0, 0], "offset_m": x0 + 0.04}]}
-    cfg = _ws_config(tmp_path, volume)
+def _box(**offsets):
+    planes = {"x_max": [1, 0, 0], "x_min": [-1, 0, 0], "y_max": [0, 1, 0], "y_min": [0, -1, 0],
+              "z_max": [0, 0, 1], "floor": [0, 0, -1]}
+    return {"planes": [{"name": k, "normal": n, "offset_m": float(offsets.get(k, 1.1))} for k, n in planes.items()]}
+
+
+def test_workspace_volume_trips_on_fk_body_points_not_the_rtde_tcp(tmp_path, fk, dyn):
+    sweep = _fk_tip(CONFIG, None)  # pendulum as its full sweep ball (what the preflight checks)
+    x_reach = float(np.max(sweep.positions[:, 0] + sweep.radii))
+    cfg = _ws_config(tmp_path, _box(x_max=x_reach + 0.02))
+    # (a) The RTDE TCP runs off past x_max while q stays put: the volume no longer looks at the
+    #     RTDE TCP (startup TCP-vs-FK check aside), so nothing trips on it.
     link = make_link(fk, tcp_fn=lambda t: np.array([0.5 * max(0.0, t - 0.3) ** 2, 0.0, 0.0]))
+    res = run("r3_flip_hold", link, FakeSensor(), cfg, tmp_path, dyn=dyn, fk=fk, duration=1.0)
+    assert not str(res.summary["termination_reason"]).startswith("workspace:"), res.summary["termination_reason"]
+    # (b) The joints move (shoulder_pan swings the arm toward +x): a FK body point crosses x_max.
+    link = make_link(fk, q_fn=lambda t: np.array([0.5 * max(0.0, t - 0.3) ** 2, 0, 0, 0, 0, 0]))
     res = run("r3_flip_hold", link, FakeSensor(), cfg, tmp_path, dyn=dyn, fk=fk, duration=2.0)
     assert not res.ok
-    assert res.summary["termination_reason"].startswith("workspace: tcp crossed x_max by ")
+    reason = res.summary["termination_reason"]
+    assert reason.startswith("workspace: ") and " crossed x_max by " in reason, reason
+    assert not reason.startswith("workspace: tcp ")
     assert link.log["torque"] and np.all(link.log["torque"][-1][1] == 0.0)
 
 
-def test_workspace_volume_checks_the_pendulum_tip(tmp_path, fk, dyn):
-    cfg_obj = pot.load_pendulum_osc_config(WS_EMPTY_CONFIG)
-    tcp_z = float(fk(ARM_Q)[2])
-    tip_z = tcp_z + cfg_obj.hinge_offset_z_m - cfg_obj.rod_length_m  # hanging (phi_sw = 0)
-    floor_z = 0.5 * (tcp_z + tip_z)  # TCP above it, hanging tip below it
-    volume = {"planes": [{"name": "floor", "normal": [0, 0, -1], "offset_m": -floor_z}]}
-    cfg = _ws_config(tmp_path, volume)
-    res = run("r3_flip_hold", make_link(fk), FakeSensor(), cfg, tmp_path, dyn=dyn, fk=fk, duration=1.0)
-    assert not res.ok
-    assert res.summary["termination_reason"].startswith("workspace: pendulum_tip crossed floor by ")
+def test_workspace_volume_checks_the_fk_pendulum_tip_at_the_encoder_angle(tmp_path, fk, dyn):
+    # At ARM_Q the arm itself is the extreme point in every direction (searched over 20k plane
+    # normals), so the tip cannot be made the first point to cross a plane here; the per-point
+    # crossing logic is covered in tests/unit/test_workspace_points.py. What this checks: the
+    # loop's volume point set carries the FK tip at the ENCODER angle, cycle by cycle.
+    cfg = _ws_config(tmp_path, WIDE_WORKSPACE_VOLUME)
+    tips = {}
+    for counts in (0, 500):  # 0 and ~11 deg (inside the 15 deg hanging gate)
+        res = run("r3_flip_hold", make_link(fk), FakeSensor(counts_fn=lambda t, c=counts: c), cfg, tmp_path,
+                  dyn=dyn, fk=fk, duration=0.6)
+        rows = [json.loads(l) for l in res.trace_path.read_text().splitlines()]
+        tip_rows = [r for r in rows if r.get("pendulum_tip_m") is not None]
+        assert tip_rows and all(r.get("workspace_min_clearance_m") is not None for r in tip_rows)
+        assert all(r.get("workspace_worst_point") for r in tip_rows)
+        expected = _fk_tip(CONFIG, CAL.theta_sim(counts)).get("pendulum_tip")
+        assert np.allclose(tip_rows[-1]["pendulum_tip_m"], expected, atol=1e-9)
+        tips[counts] = np.asarray(tip_rows[-1]["pendulum_tip_m"])
+    # 500 counts of rod rotation moves the tip by ~ L * 0.19 rad = 2.3 cm
+    assert np.linalg.norm(tips[500] - tips[0]) == pytest.approx(0.12 * 2 * np.sin(np.pi * 500 / 16384), rel=1e-6)
 
 
 def test_cli_dry_run_refuses_motion_with_the_shipped_empty_volume(forbid_connect, capsys, tmp_path):

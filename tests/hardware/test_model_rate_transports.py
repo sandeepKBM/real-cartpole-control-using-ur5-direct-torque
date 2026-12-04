@@ -316,7 +316,9 @@ def test_modelrate_config_changes_only_rate_fields_vs_tuned_v2():
     old = yaml.safe_load(TUNED_V2_CONFIG.read_text())
     assert new["controller"]["safety"].pop("tcp_rate_source") == "model"
     rate_keys = {"max_joint_velocity_radps", "max_tcp_speed_mps", "max_tcp_accel_mps2", "accel_gap_cycles",
-                 "speed_lowpass_alpha"}
+                 "speed_lowpass_alpha",
+                 # oscillation guard (review SR1 M1): new keys, added only in the modelrate config
+                 "max_qd_hf_rms_radps", "qd_hf_avg_cycles", "qd_hf_window_cycles"}
     for stage in new["envelopes"]:
         for key in rate_keys:
             new["envelopes"][stage].pop(key, None)

@@ -14,7 +14,10 @@ sys.path.insert(0, str(REPO_ROOT))
 from hardware.link import RTDELinkError, UR5eLink  # noqa: E402
 from hardware.velocity_transport import run_x_transport_velocity  # noqa: E402
 
-CONFIG = REPO_ROOT / "config" / "ur5e_velocity_control.yaml"
+from _guard_profile_configs import legacy_tube_copy  # noqa: E402
+
+# Loop mechanics with a fake TCP: the run-level refusal is covered in test_guard_profiles.py.
+CONFIG = legacy_tube_copy(REPO_ROOT / "config" / "ur5e_velocity_control.yaml")
 
 
 class _FakeReceive:

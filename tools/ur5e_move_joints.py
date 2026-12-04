@@ -16,6 +16,7 @@ import argparse
 import json
 import sys
 import time
+from pathlib import Path
 
 from _bootstrap import ensure_repo_root
 
@@ -26,7 +27,13 @@ from hardware.direct_torque_link import UR5eDirectTorqueLink  # noqa: E402
 from hardware.joint_motion import move_joints_to_pose, verify_joint_pose  # noqa: E402
 from hardware.link import RTDELinkError  # noqa: E402
 from hardware.poses import HEIGHT_ALPHA_0_5_CLEARANCE_Q, q_for_height_alpha  # noqa: E402
-from hardware.safety import EStopLatch  # noqa: E402
+from hardware.safety import EStopLatch, WorkspaceVolumeRequiredError  # noqa: E402
+from hardware.workspace_guard import (  # noqa: E402
+    DEFAULT_REAL_CONFIG,
+    REPO_ROOT,
+    load_config_dict,
+    preflight_workspace,
+)
 
 POSE_NAMES = ("height_alpha_0_5", "active_origin", "goal1_w2neg90")
 
@@ -85,6 +92,18 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--acceleration-rad-s2", type=float, default=0.5)
     p.add_argument("--q-tolerance-rad", type=float, default=0.03)
     p.add_argument("--skip-dashboard-power-on", action="store_true")
+    p.add_argument(
+        "--config",
+        type=Path,
+        default=DEFAULT_REAL_CONFIG,
+        help=(
+            "Config whose controller.safety.guard_profile / workspace_volume (and pendulum: section) bound "
+            "this move. Under the workspace profile the move is refused before connecting without a closed "
+            "volume or when the target pose's body/tool balls are outside it; after connecting, the whole "
+            "joint path (<= 1 deg steps) is checked before moveJ is sent. "
+            f"Default: {DEFAULT_REAL_CONFIG.relative_to(REPO_ROOT)}."
+        ),
+    )
     p.add_argument("--dry-run", action="store_true", help="Print target q only; no RTDE connection.")
     p.add_argument("--i-understand-this-moves-the-robot", dest="motion_opt_in", action="store_true")
     p.add_argument("--yes", action="store_true")
@@ -95,6 +114,24 @@ def main() -> int:
     args = parse_args()
     target_q = _resolve_pose(args.pose, args.height_alpha, args.shoulder_pan_override_rad)
     print(f"target_q_rad={target_q}")
+
+    # Workspace preflight (host-side, no connection; runs for --dry-run too).
+    try:
+        workspace = preflight_workspace(
+            entry_point="tools/ur5e_move_joints.py",
+            cfg=load_config_dict(args.config),
+            config_path=args.config,
+            start_q=target_q,
+            start_label="the moveJ target pose (pendulum: full sweep ball)",
+        )
+    except WorkspaceVolumeRequiredError as exc:
+        print(f"[BLOCKED] {exc}", file=sys.stderr)
+        return 2
+    if workspace.volume is not None:
+        res = workspace.volume.check(workspace.model.point_set(target_q))
+        print(f"workspace: target pose min clearance {res.min_clearance_m:.4f} m ({res.worst_point} vs {res.worst_plane})")
+    else:
+        print(f"workspace: guard_profile={workspace.guard_profile}, no volume configured")
 
     if args.dry_run:
         return 0
@@ -136,6 +173,7 @@ def main() -> int:
         speed_rad_s=float(args.speed_rad_s),
         acceleration_rad_s2=float(args.acceleration_rad_s2),
         q_tolerance_rad=float(args.q_tolerance_rad),
+        workspace=workspace,
     )
     ok_verify, reason, final_q = verify_joint_pose(
         link,

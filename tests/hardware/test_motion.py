@@ -140,7 +140,7 @@ def _link_with_pose_and_q_sequences(tcp_pose_sequence, q_sequence) -> tuple[UR5e
 def test_move_cartesian_bounded_blocked_without_motion_opt_in():
     link, control = _link_with_sequence([[0, 0, 0.5, 0, 0, 0]] * 10)
     link.connect(with_control=True)
-    monitor = CartesianMoveMonitor(CartesianMoveLimits())
+    monitor = CartesianMoveMonitor(CartesianMoveLimits(guard_profile="legacy_tube"))
     estop = EStopLatch()
     result = move_cartesian_bounded(
         link, monitor, estop, axis_index=1, distance_m=0.02, motion_opt_in=False,
@@ -166,7 +166,7 @@ def test_move_cartesian_bounded_completes_a_clean_small_move():
 
     link, control = _link_with_sequence(sequence)
     link.connect(with_control=True)
-    monitor = CartesianMoveMonitor(CartesianMoveLimits(max_tcp_speed_mps=1.0, max_tcp_accel_mps2=1000.0, max_waypoint_jump_m=1.0))
+    monitor = CartesianMoveMonitor(CartesianMoveLimits(guard_profile="legacy_tube", max_tcp_speed_mps=1.0, max_tcp_accel_mps2=1000.0, max_waypoint_jump_m=1.0))
     estop = EStopLatch()
     result = move_cartesian_bounded(
         link, monitor, estop, axis_index=1, distance_m=0.02, motion_opt_in=True,
@@ -195,7 +195,7 @@ def test_move_cartesian_bounded_writes_trace_and_summary(tmp_path):
     link, _ = _link_with_sequence(sequence)
     link.connect(with_control=True)
     monitor = CartesianMoveMonitor(
-        CartesianMoveLimits(max_tcp_speed_mps=1.0, max_tcp_accel_mps2=1000.0, max_waypoint_jump_m=1.0)
+        CartesianMoveLimits(guard_profile="legacy_tube", max_tcp_speed_mps=1.0, max_tcp_accel_mps2=1000.0, max_waypoint_jump_m=1.0)
     )
     estop = EStopLatch()
     result = move_cartesian_bounded(
@@ -238,7 +238,7 @@ def test_move_cartesian_bounded_stops_on_shoulder_pan_delta(tmp_path):
     link, control = _link_with_pose_and_q_sequences(poses, q_rows)
     link.connect(with_control=True)
     monitor = CartesianMoveMonitor(
-        CartesianMoveLimits(max_tcp_speed_mps=100.0, max_tcp_accel_mps2=1000.0, max_waypoint_jump_m=1.0)
+        CartesianMoveLimits(guard_profile="legacy_tube", max_tcp_speed_mps=100.0, max_tcp_accel_mps2=1000.0, max_waypoint_jump_m=1.0)
     )
     estop = EStopLatch()
     result = move_cartesian_bounded(
@@ -278,7 +278,7 @@ def test_move_cartesian_bounded_stops_early_on_off_axis_drift_and_trips_estop():
 
     link, control = _link_with_sequence(sequence)
     link.connect(with_control=True)
-    monitor = CartesianMoveMonitor(CartesianMoveLimits(max_off_axis_drift_m=0.01, max_tcp_speed_mps=100.0, max_waypoint_jump_m=100.0))
+    monitor = CartesianMoveMonitor(CartesianMoveLimits(guard_profile="legacy_tube", max_off_axis_drift_m=0.01, max_tcp_speed_mps=100.0, max_waypoint_jump_m=100.0))
     estop = EStopLatch()
     result = move_cartesian_bounded(
         link, monitor, estop, axis_index=1, distance_m=0.02, motion_opt_in=True,
@@ -295,7 +295,7 @@ def test_move_cartesian_bounded_stops_early_on_off_axis_drift_and_trips_estop():
 def test_move_cartesian_bounded_respects_already_tripped_estop():
     link, control = _link_with_sequence([[0, 0, 0.5, 0, 0, 0]] * 10)
     link.connect(with_control=True)
-    monitor = CartesianMoveMonitor(CartesianMoveLimits())
+    monitor = CartesianMoveMonitor(CartesianMoveLimits(guard_profile="legacy_tube"))
     estop = EStopLatch()
     estop.trip("earlier fault")
     with pytest.raises(Exception):

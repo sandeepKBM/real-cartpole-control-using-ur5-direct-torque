@@ -43,10 +43,10 @@ from .safety import (
     is_robot_safety_normal,
     rate_fields_from_section,
     require_jacobian_for_model_rate,
-    require_workspace_volume_for_live_torque,
 )
 from .telemetry_gap_bridge import TelemetryGapBridge
 from .timing import TimingTracker, monotonic_ns
+from .workspace_guard import load_config_dict, preflight_workspace, require_start_state_inside
 from .transport_common import (
     impedance_safety_config_from_section,
     max_abs_qd_from_trace,
@@ -245,11 +245,29 @@ def run_x_transport_direct_torque(
         entry_point="direct_torque transport",
         why="dynamics_source=rtde: RTDE getJacobian's row order and reference point are unverified",
     )
-    require_workspace_volume_for_live_torque(
-        safety_cfg.guard_profile,
-        safety_cfg.workspace_volume,
+    # L4 (rate-guard review SR1): the noise-robust filtering knobs exist to tame the
+    # finite-difference TCP estimate. Under tcp_rate_source=model the speed is J(q) qd (no
+    # differentiation noise), and a 0.2 EMA / 5-cycle gap would only delay a real trip.
+    _filter_overrides = {
+        "accel_gap_cycles": accel_gap_cycles_override,
+        "speed_lowpass_alpha": speed_lowpass_alpha_override,
+        "speed_limit_gap_cycles": speed_limit_gap_cycles_override,
+        "speed_limit_lowpass_alpha": speed_limit_lowpass_alpha_override,
+    }
+    _given = sorted(k for k, v in _filter_overrides.items() if v is not None)
+    if rate_fields["tcp_rate_source"] == "model" and _given:
+        raise ValueError(
+            "direct_torque transport refused: TCP rate filtering overrides "
+            f"{_given} (e.g. --noise-robust-guards) are for tcp_rate_source=finite_difference; this config "
+            "uses tcp_rate_source=model, where they would only delay the speed/accel trips"
+        )
+    # Volume present + closed (workspace profile). The start pose is checked on the first state.
+    ws_pre = preflight_workspace(
         entry_point="direct_torque transport",
+        cfg=load_config_dict(config_path),
         config_path=config_path,
+        guard_profile=safety_cfg.guard_profile,
+        workspace_volume=safety_cfg.workspace_volume,
     )
     if abs(frequency_hz - 500.0) > 1.0:
         raise ValueError(
@@ -332,6 +350,13 @@ def run_x_transport_direct_torque(
 
     link.connect()
     state0 = link.read_state()
+    try:
+        # Workspace points come from FK(q): the RTDE TCP must agree with FK, and the start
+        # pose's body/tool balls must be inside the volume -- before any torque is sent.
+        require_start_state_inside(ws_pre, state0.q, state0.tcp_pose, entry_point="direct_torque transport")
+    except ValueError as exc:
+        link.safe_stop(f"workspace startup check failed: {exc}")
+        raise
     x0 = float(state0.tcp_pose[transport_axis_index])
     if local_dynamics is not None:
         J0, M0 = local_dynamics.jacobian_and_mass_matrix(state0.q)
@@ -459,8 +484,14 @@ def run_x_transport_direct_torque(
         state0.tcp_pose,
         move_axis_index=transport_axis_index,
         # tcp_rate_source=model: FK of the Jacobian's site at q0, so the model guard measures the RTDE TCP.
+        # The accel window is seeded with v0 = J(q0) qd0, so the accel guard is live from cycle 1.
         **(
-            {"model_reference_position": local_dynamics.site_position(state0.q)}
+            {
+                "model_reference_position": local_dynamics.site_position(state0.q),
+                "start_qd": state0.qd,
+                "start_jacobian": local_dynamics.jacobian_and_mass_matrix(state0.q)[0],
+                "nominal_dt_s": dt_s,
+            }
             if move_limits.tcp_rate_source == "model"
             else {}
         ),
@@ -653,12 +684,19 @@ def run_x_transport_direct_torque(
             )
             prev_tcp_pos_for_trend = tcp_pos_now
 
+            ws_points = None
+            if ws_pre.active:
+                t_ws = monotonic_ns()
+                ws_points = ws_pre.model.point_set(link_state.q)
+                if phases is not None:
+                    phases.record("workspace_points_ns", monotonic_ns() - t_ws)
             t_safe = monotonic_ns()
             safety_decision = safety.check(
                 robot_state,
                 x_error=float(output.x_error),
                 orientation_error_norm=float(output.orientation_error_norm),
                 axis_target_moving=bool(t_s <= move_duration_s),
+                workspace_points=ws_points,
             )
             if phases is not None:
                 phases.record("safety_ns", monotonic_ns() - t_safe)
@@ -711,6 +749,9 @@ def run_x_transport_direct_torque(
                 axis_target_moving=bool(t_s <= move_duration_s),
                 dt_s=dt_s,
                 jacobian=jacobian,
+                workspace_points=(
+                    ws_points if (ws_points is None or guard_q is link_state.q) else ws_pre.model.point_set(guard_q)
+                ),
             )
             if not move_decision.ok:
                 termination_reason = move_decision.reason or "cartesian_move_stop"

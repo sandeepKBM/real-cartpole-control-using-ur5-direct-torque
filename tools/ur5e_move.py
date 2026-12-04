@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
@@ -51,7 +52,9 @@ from hardware.safety import (  # noqa: E402
     CartesianMoveMonitor,
     EStopLatch,
     UR5eSafetyLimits,
+    WorkspaceVolumeRequiredError,
 )
+from hardware.workspace_guard import DEFAULT_REAL_CONFIG, load_config_dict, preflight_workspace  # noqa: E402
 
 _AXIS_INDEX = {"x": 0, "y": 1, "z": 2}
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -184,6 +187,17 @@ def parse_args() -> argparse.Namespace:
             "Default preserves the normal hardware guard."
         ),
     )
+    p.add_argument(
+        "--config",
+        type=Path,
+        default=DEFAULT_REAL_CONFIG,
+        help=(
+            "Config whose controller.safety.guard_profile / workspace_volume (and pendulum: section, for "
+            "the tool's body points) bound this move. Under the workspace profile the move is refused "
+            "before connecting without a closed volume; every cycle checks the FK body/tool balls at the "
+            f"measured q against it. Default: {DEFAULT_REAL_CONFIG.relative_to(REPO_ROOT)}."
+        ),
+    )
     p.add_argument("--dry-run", action="store_true", help="Plan the move and print it. No connection at all.")
     p.add_argument(
         "--i-understand-this-moves-the-robot",
@@ -245,6 +259,21 @@ def main() -> int:
         f"peak_velocity_mps={peak_v:.4f}  peak_accel_mps2={peak_a:.4f}"
     )
 
+    # Workspace preflight (host-side, no connection): volume present and closed under the
+    # workspace profile. Runs for --dry-run too, so a dry run reports the refusal.
+    try:
+        workspace = preflight_workspace(
+            entry_point="tools/ur5e_move.py", cfg=load_config_dict(args.config), config_path=args.config
+        )
+    except WorkspaceVolumeRequiredError as exc:
+        print(f"[BLOCKED] {exc}", file=sys.stderr)
+        return 2
+    print(
+        f"  guard_profile={workspace.guard_profile}  workspace_volume="
+        f"{'NOT CONFIGURED' if workspace.volume is None else f'{len(workspace.volume.planes)} planes'}  "
+        f"body points={len(workspace.model.point_set([0.0] * 6).names)}"
+    )
+
     if args.dry_run:
         # Waypoints are relative to whatever the start pose happens to be --
         # plan against a zero start pose purely to report waypoint count.
@@ -270,6 +299,7 @@ def main() -> int:
     # move, only on >20% overshoot from what was already planned.
     move_limit_overrides = build_move_limit_overrides(args)
     move_limits = CartesianMoveLimits.for_robot(args.robot_ip, **move_limit_overrides)
+    move_limits = replace(move_limits, guard_profile=workspace.guard_profile, workspace_volume=workspace.volume)
     if peak_v > move_limits.max_tcp_speed_mps:
         print(
             f"[BLOCKED] planned peak velocity {peak_v:.4f} m/s exceeds the monitor's "
@@ -316,6 +346,7 @@ def main() -> int:
             summary_path=summary_path,
             max_shoulder_pan_delta_rad=args.max_shoulder_pan_delta_rad,
             max_stale_state_cycles=args.max_stale_state_cycles,
+            workspace=workspace,
         )
     finally:
         link.disconnect()

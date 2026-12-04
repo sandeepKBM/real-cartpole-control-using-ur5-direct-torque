@@ -19,19 +19,29 @@ direction (the normal points from the free space toward the obstacle). The regio
 ``normal . p <= offset_m`` with ``offset_m = normal . p_taught``, so the taught point lies ON the
 plane. ``margin_m`` then shrinks every plane inward at run time.
 
-What is recorded. ``getActualTCPPose()`` is the PolyScope TCP. Every sample is corrected to the
-FLANGE with ``hardware.pendulum_osc_transport.tcp_pose_to_flange_pose`` and
-``hardware.tcp_offset_in_flange_m`` from ``--config`` (the same correction the run loop applies),
-so taught points are flange points in the robot BASE frame. Touch each boundary with the arm body
-or flange. The pendulum tip is not taught; the run loop checks it separately with the tip-ball
-check against the same planes.
+What is recorded. Touch the boundary with the FLANGE (the tool flange face) as the probe. Each
+live sample is the flange position from forward kinematics of the measured joint angles
+(``controller_core.workspace_points``, the same FK the run loops use for every workspace point),
+in the robot BASE frame -- not the RTDE TCP minus an offset. At connect the RTDE TCP is compared
+with FK(q) + ``hardware.tcp_offset_in_flange_m``; a disagreement above
+``hardware.workspace_guard.TCP_FK_TOLERANCE_M`` ends the session (the FK model would not describe
+this robot). Body points (arm links, flange, tool changer, pendulum hub and rod) are NOT taught:
+the run loops check every one of them, as a ball, against the taught planes. Before writing, the
+tool prints where each body point sits at the start pose and its clearance.
 
 Sim-vs-real frame caveat. The sim world frame is assumed equal to the RTDE base frame. That is
 UNVERIFIED, so ``--check-trajectory`` against a sim trace is advisory only.
 
-Offline use: ``--from-jsonl FILE`` replays rows ``{"name", "normal", "tcp_pose"}`` (``normal`` is a
-keyword such as ``"+y"`` or three numbers; ``tcp_pose`` is a raw 6-vector TCP pose, corrected to the
-flange, or a 3-vector that is taken as a flange position as given).
+Offline use: ``--from-jsonl FILE`` replays rows ``{"name", "normal", "q" | "tcp_pose"}``
+(``normal`` is a keyword such as ``"+y"`` or three numbers). ``q`` (6 joint angles, preferred) gives
+the flange by FK. ``tcp_pose`` is a raw 6-vector PolyScope TCP pose, corrected to the flange with
+the TCP offset, or a 3-vector that is taken as a FLANGE position as given (no correction).
+
+Written only when: the planes are consistent, the volume is CLOSED (bounded in every direction,
+``controller_core.workspace_volume.closed_volume_problems``) and the start pose is checked and
+inside. The start pose is ``pendulum.arm_q`` from ``--config`` (else ``GOAL1_W2NEG90_Q``), checked
+with every body ball (pendulum as its full sweep ball); ``--start-q-rad`` replaces it, and
+``--start-tcp X Y Z`` checks only that FLANGE position (body points are then not checked).
 """
 from __future__ import annotations
 
@@ -56,6 +66,7 @@ if str(REPO_ROOT) not in sys.path:
 from controller_core.workspace_volume import (  # noqa: E402
     WORKSPACE_FRAME_BASE,
     WorkspaceVolume,
+    closed_volume_problems,
     workspace_volume_from_section,
 )
 
@@ -313,8 +324,8 @@ def render_yaml(planes: Sequence[TaughtPlane], margin_m: float, *, generated_at:
     lines = [
         "# Workspace volume taught by hand with tools/workspace_teach_in.py (receive-only).",
         f"# Generated {generated_at}. Frame: robot BASE (RTDE getActualTCPPose frame). Keep normal . p <= offset_m.",
-        "# Taught points are FLANGE positions (PolyScope TCP corrected with hardware.tcp_offset_in_flange_m).",
-        "# The pendulum tip is not taught here; the run loop checks it against these planes at run time.",
+        "# Taught points are FLANGE positions (FK of the measured joints; replayed tcp_pose rows are TCP-offset corrected).",
+        "# Body points (arm links, flange, tool, pendulum) are not taught; the run loops check them against these planes.",
         "# Merge the block below into controller.safety.workspace_volume of the run config; this file edits nothing.",
     ]
     for p in planes:
@@ -381,12 +392,32 @@ def check_contradictions(planes: Sequence[TaughtPlane], margin_m: float) -> tupl
     return contradictions, warnings
 
 
-def start_flange_from_fk() -> np.ndarray:
-    """Flange position at ``hardware/poses.py::GOAL1_W2NEG90_Q`` from the local MuJoCo model."""
-    from hardware.pendulum_osc_transport import _default_fk_fn
+def point_model_for_config(config_path: Optional[Path]):
+    """FK body/tool point model for ``config_path`` (pendulum points iff it has a pendulum: section)."""
+    from hardware.workspace_guard import load_config_dict, point_model_from_config
+
+    return point_model_from_config(None if config_path is None else load_config_dict(config_path))
+
+
+def default_start_q(config_path: Optional[Path]) -> tuple[np.ndarray, str]:
+    """``pendulum.arm_q`` of the config when present, else ``hardware/poses.py::GOAL1_W2NEG90_Q``."""
+    if config_path is not None:
+        cfg = yaml.safe_load(Path(config_path).read_text(encoding="utf-8")) or {}
+        arm_q = (cfg.get("pendulum") or {}).get("arm_q")
+        if arm_q is not None:
+            return np.asarray(arm_q, dtype=np.float64).reshape(6), f"pendulum.arm_q of {Path(config_path).name}"
     from hardware.poses import GOAL1_W2NEG90_Q
 
-    return np.asarray(_default_fk_fn()(np.asarray(GOAL1_W2NEG90_Q, dtype=np.float64)), dtype=np.float64).reshape(3)
+    return np.asarray(GOAL1_W2NEG90_Q, dtype=np.float64).reshape(6), "GOAL1_W2NEG90_Q"
+
+
+def start_flange_from_fk(q: Optional[Sequence[float]] = None) -> np.ndarray:
+    """Flange position by FK (``controller_core.workspace_points``) at ``q`` (default GOAL1_W2NEG90_Q)."""
+    from controller_core.workspace_points import WorkspacePointModel
+    from hardware.poses import GOAL1_W2NEG90_Q
+
+    q = GOAL1_W2NEG90_Q if q is None else q
+    return WorkspacePointModel().flange(np.asarray(q, dtype=np.float64).reshape(6))[0]
 
 
 def start_pose_check(
@@ -395,7 +426,43 @@ def start_pose_check(
     *,
     source: str,
     note: str = "",
+    start_q: Optional[Sequence[float]] = None,
+    point_model: Any = None,
 ) -> dict:
+    """Start pose inside the volume with clearance >= margin.
+
+    With ``start_q``: every FK body/tool ball of ``point_model`` at ``start_q`` (pendulum as its
+    full sweep ball), reported per point. Else with ``start_xyz``: that flange position only.
+    """
+    if start_q is not None:
+        if point_model is None:
+            point_model = point_model_for_config(None)
+        q = np.asarray(start_q, dtype=np.float64).reshape(6)
+        pts = point_model.point_set(q)
+        res = volume.check(pts)
+        full = volume.check(pts.as_dicts()[0], radii=pts.as_dicts()[1])
+        body = []
+        for name, pos, r in zip(pts.names, pts.positions, pts.radii):
+            per = full.clearances[name]
+            plane = min(per, key=per.get)
+            body.append({"point": name, "position_m": [float(v) for v in pos], "radius_m": float(r),
+                         "min_clearance_m": float(per[plane]), "plane": plane})
+        worst = min(body, key=lambda b: b["min_clearance_m"])
+        return {
+            "status": "ok" if res.ok else "outside",
+            "ok": bool(res.ok),
+            "source": source,
+            "q_rad": [float(v) for v in q],
+            "points_checked": "body",
+            "point_m": [float(v) for v in point_model.flange(q)[0]],
+            "min_clearance_m": float(res.min_clearance_m),
+            "required_clearance_m": float(volume.margin_m),
+            "raw_clearance_m": float(res.min_clearance_m + volume.margin_m),
+            "worst_point": worst["point"],
+            "worst_plane": res.worst_plane,
+            "body_points": body,
+            "detail": res.reason,
+        }
     if start_xyz is None:
         return {"status": "unchecked", "ok": None, "source": source, "detail": note}
     res = volume.check({"start_flange": start_xyz})
@@ -403,10 +470,12 @@ def start_pose_check(
         "status": "ok" if res.ok else "outside",
         "ok": bool(res.ok),
         "source": source,
+        "points_checked": "flange_only",
         "point_m": [float(v) for v in np.asarray(start_xyz, dtype=np.float64).reshape(3)],
         "min_clearance_m": float(res.min_clearance_m),
         "required_clearance_m": float(volume.margin_m),
         "raw_clearance_m": float(res.min_clearance_m + volume.margin_m),
+        "worst_point": "start_flange",
         "worst_plane": res.worst_plane,
         "per_plane_raw_clearance_m": {k: float(v + volume.margin_m) for k, v in res.clearances["start_flange"].items()},
         "detail": res.reason,
@@ -536,10 +605,15 @@ def finalize(
     check_trajectory_path: Optional[Path] = None,
     tcp_offset_in_flange_m: Sequence[float] = (0.0, 0.0, 0.0),
     overwrite: bool = False,
+    start_q: Optional[Sequence[float]] = None,
+    point_model: Any = None,
     now_fn: Callable[[], str] = lambda: datetime.now(timezone.utc).isoformat(timespec="seconds"),
     print_fn: Callable[..., None] = print,
 ) -> TeachInReport:
-    """Build the YAML, verify it, run the sanity checks, and write the file only if they pass."""
+    """Build the YAML, verify it, run the sanity checks, and write the file only if they pass.
+
+    Fails (writes nothing) on: contradictory planes, a volume that is not closed (or is empty /
+    larger than the extent cap), an UNCHECKED start pose, or a start pose outside the volume."""
     report = TeachInReport(ok=False, planes=list(planes), margin_m=float(margin_m))
     if not planes:
         report.messages.append("no planes taught; nothing written")
@@ -565,19 +639,37 @@ def finalize(
             f"(< margin {margin_m:.3f} m)"
         )
 
-    report.start_check = start_pose_check(volume, start_xyz, source=start_source, note=start_note)
+    for problem in closed_volume_problems(volume):
+        failures.append(f"NOT A CLOSED VOLUME: {problem}")
+
+    report.start_check = start_pose_check(
+        volume, start_xyz, source=start_source, note=start_note, start_q=start_q, point_model=point_model
+    )
     sc = report.start_check
     if sc["status"] == "unchecked":
         print_fn(f"start pose check: UNCHECKED ({sc['detail']})")
+        failures.append(
+            "START POSE UNCHECKED: the volume is only written once the start pose is shown to be inside it; "
+            "pass --start-q-rad (all body points) or --start-tcp (flange only)"
+        )
     else:
         print_fn(
-            f"start pose check ({sc['source']}): {sc['status'].upper()}  raw clearance {sc['raw_clearance_m']:.4f} m "
-            f"(need >= margin {margin_m:.3f} m), tightest plane {sc['worst_plane']}"
+            f"start pose check ({sc['source']}, {sc['points_checked']}): {sc['status'].upper()}  raw clearance "
+            f"{sc['raw_clearance_m']:.4f} m (need >= margin {margin_m:.3f} m), tightest {sc['worst_point']} vs plane "
+            f"{sc['worst_plane']}"
         )
+        if sc["points_checked"] == "flange_only":
+            print_fn("  body points NOT checked (--start-tcp gives a flange position only; use --start-q-rad)")
+        for b in sc.get("body_points", []):
+            pos = b["position_m"]
+            print_fn(
+                f"  {b['point']:<20s} at ({pos[0]:+.4f}, {pos[1]:+.4f}, {pos[2]:+.4f}) m  r={b['radius_m']:.3f}  "
+                f"clearance {b['min_clearance_m']:+.4f} m to {b['plane']}"
+            )
         if not sc["ok"]:
             failures.append(
-                f"START POSE OUTSIDE the volume: clearance {sc['raw_clearance_m']:.4f} m < margin {margin_m:.3f} m "
-                f"on plane {sc['worst_plane']!r}"
+                f"START POSE OUTSIDE the volume: {sc['worst_point']} clearance {sc['raw_clearance_m']:.4f} m < margin "
+                f"{margin_m:.3f} m on plane {sc['worst_plane']!r}"
             )
 
     if check_trajectory_path is not None:
@@ -619,15 +711,27 @@ def finalize(
 # --------------------------------------------------------------------------------------------
 # Replay and interactive modes
 # --------------------------------------------------------------------------------------------
-def planes_from_jsonl(path: Path, *, tcp_offset_in_flange_m: Sequence[float], now_fn: Callable[[], str]) -> list[TaughtPlane]:
+def planes_from_jsonl(
+    path: Path, *, tcp_offset_in_flange_m: Sequence[float], now_fn: Callable[[], str], point_model: Any = None
+) -> list[TaughtPlane]:
+    """Rows ``{name, normal, q | tcp_pose}``: ``q`` (6) -> FK flange (preferred); ``tcp_pose`` 6 -> TCP
+    corrected to the flange; ``tcp_pose`` 3 -> a flange position as given."""
     planes: list[TaughtPlane] = []
     for i, row in enumerate(_load_jsonl(path)):
-        for key in ("name", "normal", "tcp_pose"):
+        for key in ("name", "normal"):
             if key not in row:
                 raise TeachInError(f"{path}: row {i} is missing {key!r}")
+        if "q" not in row and "tcp_pose" not in row:
+            raise TeachInError(f"{path}: row {i} is missing 'q' or 'tcp_pose'")
         normal = row["normal"]
         n = normal_from_keyword(normal) if isinstance(normal, str) else unit_normal(normal)
-        point = tcp_pose_to_flange_xyz(row["tcp_pose"], tcp_offset_in_flange_m)
+        if "q" in row:
+            q = np.asarray(row["q"], dtype=np.float64).reshape(-1)
+            if q.shape != (6,) or not np.all(np.isfinite(q)):
+                raise TeachInError(f"{path}: row {i}: q must be 6 finite joint angles")
+            point = (point_model or point_model_for_config(None)).flange(q)[0]
+        else:
+            point = tcp_pose_to_flange_xyz(row["tcp_pose"], tcp_offset_in_flange_m)
         planes.append(
             make_plane(str(row["name"]), n, point, timestamp=str(row.get("timestamp") or now_fn()), source="replay")
         )
@@ -733,9 +837,13 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--overwrite", action="store_true")
     p.add_argument("--from-jsonl", type=Path, default=None,
                    help="offline replay of rows {name, normal, tcp_pose}; connects to nothing")
-    p.add_argument("--start-tcp", type=float, nargs=3, default=None, metavar=("X", "Y", "Z"),
-                   help="start position (base frame, taken as the FLANGE position; no TCP-offset correction) used "
-                   "instead of forward kinematics of GOAL1_W2NEG90_Q")
+    start = p.add_mutually_exclusive_group()
+    start.add_argument("--start-q-rad", type=float, nargs=6, default=None, metavar="Q",
+                       help="start joint angles: every body/tool ball at this q must be inside the volume "
+                       "(default: pendulum.arm_q of --config, else GOAL1_W2NEG90_Q)")
+    start.add_argument("--start-tcp", type=float, nargs=3, default=None, metavar=("X", "Y", "Z"),
+                       help="start FLANGE position (base frame; taken as given, no TCP-offset correction). Checks "
+                       "that one point only, not the body points -- prefer --start-q-rad")
     p.add_argument("--check-trajectory", type=Path, default=None,
                    help="jsonl trace with ee_pos or tcp_pose (and optional pendulum_tip); advisory, see caveat")
     p.add_argument("--samples", type=int, default=DEFAULT_SAMPLES)
@@ -757,9 +865,14 @@ def main(
     try:
         offset = tuple(args.tcp_offset_in_flange_m) if args.tcp_offset_in_flange_m else tcp_offset_from_config(args.config)
         now_fn = lambda: datetime.now(timezone.utc).isoformat(timespec="seconds")  # noqa: E731
+        model = point_model_for_config(args.config)
+        print_fn("Probe: touch each boundary with the FLANGE (tool flange face). Body points (arm links, tool, "
+                 "pendulum) are not taught; the run loops check every one of them against these planes.")
 
         if args.from_jsonl is not None:
-            planes: Optional[list[TaughtPlane]] = planes_from_jsonl(args.from_jsonl, tcp_offset_in_flange_m=offset, now_fn=now_fn)
+            planes: Optional[list[TaughtPlane]] = planes_from_jsonl(
+                args.from_jsonl, tcp_offset_in_flange_m=offset, now_fn=now_fn, point_model=model
+            )
             print_fn(f"replayed {len(planes)} planes from {args.from_jsonl} (no robot connection)")
         else:
             ip = args.robot_ip or robot_ip_from_config(args.config)
@@ -774,8 +887,25 @@ def main(
                 raise TeachInError("internal error: control interface is open in a receive-only tool")
             print_fn(f"connected RECEIVE-ONLY to {ip}; TCP offset in flange {list(offset)}")
             try:
+                from hardware.workspace_guard import TCP_FK_TOLERANCE_M, check_tcp_matches_fk
+
+                try:
+                    st0 = link.read_state()
+                except Exception as exc:  # noqa: BLE001 - no usable state: refuse, record nothing
+                    raise TeachInError(
+                        f"state read failed at connect ({type(exc).__name__}: {exc}); nothing recorded"
+                    ) from exc
+                fk_ok, _, detail = check_tcp_matches_fk(st0.tcp_pose, st0.q, model, offset)
+                print_fn(f"TCP vs FK at connect: {detail}")
+                if not fk_ok:
+                    raise TeachInError(
+                        f"the RTDE TCP disagrees with FK(q) by more than {TCP_FK_TOLERANCE_M * 1e3:.1f} mm; taught "
+                        "flange points come from FK(q), so fix hardware.tcp_offset_in_flange_m (or the PolyScope TCP / "
+                        "base calibration) first. Nothing recorded."
+                    )
                 planes = run_session(
-                    lambda: link.read_state().tcp_pose,
+                    # FLANGE from FK of the measured joints (3-vector: no TCP-offset correction applied).
+                    lambda: model.flange(link.read_state().q)[0],
                     tcp_offset_in_flange_m=offset,
                     input_fn=input_fn,
                     print_fn=print_fn,
@@ -791,16 +921,20 @@ def main(
         if planes is None:
             return 2
 
+        start_xyz: Optional[np.ndarray] = None
+        start_q: Optional[np.ndarray] = None
+        start_note = ""
         if args.start_tcp is not None:
-            start_xyz: Optional[np.ndarray] = np.asarray(args.start_tcp, dtype=np.float64)
-            start_source, start_note = "--start-tcp", ""
+            start_xyz = np.asarray(args.start_tcp, dtype=np.float64)
+            start_source = "--start-tcp (flange position)"
+        elif args.start_q_rad is not None:
+            start_q, start_source = np.asarray(args.start_q_rad, dtype=np.float64), "--start-q-rad"
         else:
             try:
-                start_xyz = start_flange_from_fk()
-                start_source, start_note = "FK of GOAL1_W2NEG90_Q", ""
-            except Exception as exc:  # noqa: BLE001 - FK needs mujoco; absence downgrades to an explicit UNCHECKED
-                start_xyz, start_source = None, "none"
-                start_note = f"forward kinematics unavailable ({type(exc).__name__}: {exc}); pass --start-tcp X Y Z"
+                start_q, start_source = default_start_q(args.config)
+            except Exception as exc:  # noqa: BLE001 - an unreadable start pose is an explicit UNCHECKED (fatal)
+                start_source = "none"
+                start_note = f"start pose unavailable ({type(exc).__name__}: {exc}); pass --start-q-rad or --start-tcp"
 
         report = finalize(
             planes,
@@ -814,6 +948,8 @@ def main(
             overwrite=args.overwrite,
             now_fn=now_fn,
             print_fn=print_fn,
+            start_q=start_q,
+            point_model=model,
         )
         return 0 if report.ok else 1
     except TeachInError as exc:

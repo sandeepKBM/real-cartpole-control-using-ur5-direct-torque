@@ -276,32 +276,60 @@ def test_tuned_v2_config_is_applied_not_the_default(rig):
     assert max(abs(x["x_dev"] - y["x_dev"]) for x, y in zip(a, b)) > 1e-6
 
 
-def test_tiny_volume_trips_on_tcp(rig):
+def test_tiny_volume_trips_on_the_fk_body_points(rig):
     tcp, tip = _hang_positions(rig)
     vol = {"margin_m": 0.0, "planes": [{"name": "ceiling", "normal": [0, 0, 1],
                                         "offset_m": float(tcp[2]) - 0.5}]}   # tcp is 0.5 m above
     out = _run(rig, duration_s=0.2, workspace_volume=vol)
     assert out["guard_fired"] and out["steps_completed"] == 0
-    assert "tcp crossed ceiling" in out["guard_reason"]
+    assert "crossed ceiling" in out["guard_reason"] and "tcp crossed" not in out["guard_reason"]
     assert out["conditions"]["workspace_volume"]["planes"][0]["name"] == "ceiling"
 
 
-def test_pendulum_tip_is_checked_as_an_extra_point(rig):
-    tcp, tip = _hang_positions(rig)
-    assert tip[2] < tcp[2] - 0.05, (tcp, tip)   # hanging tip is below the TCP
-    zc = 0.5 * (float(tip[2]) + float(tcp[2]))
-    # keep z >= zc  (normal.p <= offset  with normal = -z): TCP satisfies it, the tip does not.
-    vol = {"margin_m": 0.0, "planes": [{"name": "floor", "normal": [0, 0, -1], "offset_m": -zc}]}
-    out = _run(rig, duration_s=0.2, workspace_volume=vol)
-    assert out["guard_fired"], "tip below the plane must trip"
-    assert "pendulum_tip crossed floor" in out["guard_reason"]
-    assert "tcp crossed" not in out["guard_reason"]
-    # without the tip point the same volume would not have tripped on step 0:
-    vol_ok = {"margin_m": 0.0, "planes": [{"name": "floor", "normal": [0, 0, -1],
-                                           "offset_m": -(float(tip[2]) - 1.0)}]}
-    ok = _run(rig, duration_s=0.2, workspace_volume=vol_ok)
-    assert not ok["guard_fired"]
-    assert ok["conditions"]["workspace_min_clearance_m"] > 0.5
+def _shared_point_model():
+    from controller_core.workspace_points import PendulumGeometry, WorkspacePointModel
+
+    cfg = yaml.safe_load(sim.STOCK_CONFIG.read_text())
+    return WorkspacePointModel(pendulum=PendulumGeometry.from_section(cfg.get("pendulum") or {}))
+
+
+def test_sim_uses_the_shared_fk_point_set_and_its_tip_matches_mujoco(rig):
+    """Sim parity: the cascade sim's volume check runs on controller_core.workspace_points (the
+    real loops' code), and that code's tip matches the MuJoCo pendulum_tip_site (< 2 mm)."""
+    from controller_core.workspace_volume import workspace_volume_from_section
+
+    model = rig["model"]
+    pm = _shared_point_model()
+    d = mujoco.MjData(model)
+    jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "/pendulum_hinge")
+    tip_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, "/pendulum_tip_site")
+    for th in np.linspace(-np.pi, np.pi, 25):
+        d.qpos[:6] = rig["arm_q"]
+        d.qpos[model.jnt_qposadr[jid]] = th
+        mujoco.mj_forward(model, d)
+        assert np.linalg.norm(pm.point_set(rig["arm_q"], th).get("pendulum_tip") - d.site_xpos[tip_id]) < 2e-3
+    # One control step: the monitor's clearance is exactly the shared point set's at (arm_q, theta_start).
+    vol = {"margin_m": 0.0, "planes": [
+        {"name": "x_max", "normal": [1, 0, 0], "offset_m": 1.0}, {"name": "x_min", "normal": [-1, 0, 0], "offset_m": 1.0},
+        {"name": "y_max", "normal": [0, 1, 0], "offset_m": 1.0}, {"name": "y_min", "normal": [0, -1, 0], "offset_m": 1.0},
+        {"name": "ceiling", "normal": [0, 0, 1], "offset_m": 1.0}, {"name": "floor", "normal": [0, 0, -1], "offset_m": 0.1}]}
+    out = _run(rig, duration_s=sim.CONTROL_DT, workspace_volume=vol)
+    expect = workspace_volume_from_section(vol).check(pm.point_set(rig["arm_q"], rig["hanging_angle"]))
+    assert out["conditions"]["workspace_min_clearance_m"] == pytest.approx(expect.min_clearance_m, abs=1e-12)
+    assert expect.worst_point != "tcp"
+
+
+def test_pendulum_tip_is_part_of_the_sim_point_set_at_the_seen_angle(rig):
+    # At the w2=-90 pose the wrist balls sit below the hanging tip (measured: 4.1 cm over a
+    # lift/elbow/wrist_1 grid), so no single plane isolates the tip. The one-step parity test
+    # above shows the monitor runs on this point set; here: the tip follows the angle it is given
+    # (chord L * 2 sin(dtheta/2)), and an unknown angle becomes the full sweep ball.
+    pm = _shared_point_model()
+    a = pm.point_set(rig["arm_q"], rig["hanging_angle"]).get("pendulum_tip")
+    b = pm.point_set(rig["arm_q"], rig["hanging_angle"] + 0.1).get("pendulum_tip")
+    assert np.linalg.norm(b - a) == pytest.approx(2 * 0.12 * np.sin(0.05), rel=1e-9)
+    assert "pendulum_tip" in pm.point_set(rig["arm_q"], 0.0).names
+    assert "pendulum_sweep" in pm.point_set(rig["arm_q"], None).names
 
 
 def test_workspace_volume_yaml_loader(tmp_path):

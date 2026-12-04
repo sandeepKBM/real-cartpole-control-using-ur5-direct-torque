@@ -68,10 +68,10 @@ from .safety import (
     UR5eSafetyLimits,
     is_robot_safety_normal,
     rate_fields_from_section,
-    require_workspace_volume_for_live_torque,
 )
 from .timing import TimingTracker, monotonic_ns
 from .transport_common import impedance_safety_config_from_section
+from .workspace_guard import point_model_from_config, preflight_workspace
 
 #: Pre-flight thresholds (user-specified for the real rig).
 POSE_TOL_RAD = 0.03
@@ -205,6 +205,8 @@ class PendulumOscConfig:
     asset: Optional[str]
     params_json: Optional[str]
     rod_length_m: float
+    #: Legacy key (world-z hinge offset). No longer used for geometry: the workspace points and
+    #: tip_floor come from FK + controller_core.workspace_points.PendulumGeometry (pendulum: keys).
     hinge_offset_z_m: float
     expected_payload_kg: Optional[float]
     envelopes_raw: dict
@@ -676,10 +678,15 @@ def check_motion_prerequisites(
     if stage == "r3_flip_hold" and params_bundle.get("flip_hold_validated_robust") is not True:
         raise ValueError(FLIP_HOLD_NOT_ROBUST_MSG)
     safety_cfg = config.envelope_for(stage).safety_cfg
-    require_workspace_volume_for_live_torque(
-        safety_cfg.guard_profile,
-        safety_cfg.workspace_volume,
+    # Volume present + closed (workspace profile), and every body/tool ball at pendulum.arm_q
+    # (pendulum: full sweep ball, the angle is unknown before connecting) inside it.
+    preflight_workspace(
         entry_point=f"pendulum stage {stage!r}",
+        cfg=config.raw,
+        guard_profile=safety_cfg.guard_profile,
+        workspace_volume=safety_cfg.workspace_volume,
+        start_q=config.arm_q,
+        start_label="pendulum.arm_q (pendulum: full sweep ball)",
     )
     return payload
 
@@ -737,6 +744,7 @@ def construct_run_objects(stage: str, config: PendulumOscConfig, *, cascade_fact
         "fk_fn": _default_fk_fn(),
         "safety": ImpedanceSafetyMonitor(envelope.safety_cfg),
         "move_monitor": CartesianMoveMonitor(envelope.move_limits),
+        "workspace_points": point_model_from_config(config.raw),
     }
     if stage != "r0_receive":
         objs["dynamics"] = build_dynamics(config.dynamics_source)
@@ -842,6 +850,10 @@ def run_pendulum_osc(
 
     safety = ImpedanceSafetyMonitor(envelope.safety_cfg)
     move_monitor = CartesianMoveMonitor(envelope.move_limits)
+    # Workspace balls (arm links, flange, tool changer, hub, rod tip) from FK(q) and the encoder
+    # angle -- one shared implementation (controller_core.workspace_points); nothing from the RTDE TCP.
+    ws_model = point_model_from_config(config.raw)
+    ws_volume = envelope.safety_cfg.workspace_volume
     estop = EStopLatch()
     tracker = TimingTracker(config.frequency_hz)
     phases = PhaseLatencyRecorder() if record_latency else None
@@ -901,6 +913,15 @@ def run_pendulum_osc(
             _check("qd_fresh", fresh_qd <= FRESH_QD_TOL_RADPS,
                    f"max|qd|={fresh_qd:.4f} rad/s after preflight (tol {FRESH_QD_TOL_RADPS})", max_qd=fresh_qd)
         )
+        if ws_volume is not None:
+            theta_now, _ = feed.theta_thetadot()
+            ws0 = ws_volume.check(ws_model.point_set(fresh.q, theta_now))
+            fresh_checks.append(
+                _check("workspace_start", ws0.ok,
+                       f"body/tool points at the measured start pose: min clearance {ws0.min_clearance_m:.4f} m "
+                       f"(worst {ws0.worst_point} vs {ws0.worst_plane}){'; ' + ws0.reason if ws0.reason else ''}",
+                       min_clearance_m=ws0.min_clearance_m)
+            )
         preflight["checks"].extend(fresh_checks)
         preflight["ok"] = all(c["ok"] for c in preflight["checks"])
         state0 = fresh
@@ -926,8 +947,13 @@ def run_pendulum_osc(
             # same attachment_site the local Jacobian is taken at, so the model guard measures the flange too.
             move_monitor.set_start(
                 state0.tcp_pose, move_axis_index=transport_axis,
+                # The accel window is seeded with v0 = J(q0) qd0, so the accel guard is live from cycle 1
+                # (the monitor is only checked on control-law stages, which always have local_dynamics).
                 **({"model_reference_position": fk_fn(state0.q)}
                    if envelope.move_limits.tcp_rate_source == "model" else {}),
+                **({"start_qd": state0.qd, "start_jacobian": local_dynamics.jacobian_and_mass_matrix(state0.q)[0],
+                    "nominal_dt_s": dt_s}
+                   if envelope.move_limits.tcp_rate_source == "model" and local_dynamics is not None else {}),
             )
             target_x, target_x_vel, target_x_accel = x0, 0.0, 0.0
             energy_hist: deque = deque(maxlen=max(1, int(round(envelope.damp_energy_window_s / dt_s))))
@@ -1036,20 +1062,17 @@ def run_pendulum_osc(
                     if phases is not None:
                         phases.record("controller_ns", monotonic_ns() - t_ctrl)
 
-                    # Pendulum tip for the workspace volume: below the hinge by L*cos(phi_sw); its
-                    # horizontal offset (L*|sin(phi_sw)|, direction set by the uncalibrated hinge axis)
-                    # is covered by a ball of that radius.
-                    tip_points = tip_radii = None
-                    if out is not None:
-                        hinge = np.array([float(tcp[0]), float(tcp[1]), float(tcp[2]) + config.hinge_offset_z_m])
-                        tip_points = {
-                            "pendulum_tip": hinge - np.array([0.0, 0.0, config.rod_length_m * math.cos(out.phi_sw)])
-                        }
-                        tip_radii = {"pendulum_tip": abs(config.rod_length_m * math.sin(out.phi_sw))}
+                    # Workspace balls from FK(q) + the encoder angle (theta None -> full sweep ball).
+                    ws_points = None
+                    if ws_volume is not None or envelope.min_tip_z_m is not None:
+                        t_ws = monotonic_ns()
+                        ws_points = ws_model.point_set(link_state.q, theta)
+                        if phases is not None:
+                            phases.record("workspace_points_ns", monotonic_ns() - t_ws)
                     d = safety.check(
                         robot_state, x_error=float(output.x_error),
                         orientation_error_norm=float(output.orientation_error_norm), axis_target_moving=True,
-                        extra_points=tip_points, point_radii=tip_radii,
+                        workspace_points=ws_points if ws_volume is not None else None,
                     )
                     if not d.ok:
                         trips.append(("safety", d.reason or "safety_stop"))
@@ -1060,6 +1083,7 @@ def run_pendulum_osc(
                         target_tcp_pose=target_tcp_pose,
                         orientation_error_rad=float(output.orientation_error_norm),
                         axis_target_moving=True, dt_s=real_dt_s, jacobian=jacobian,
+                        workspace_points=ws_points if ws_volume is not None else None,
                     )
                     if not md.ok:
                         trips.append(("cartesian", md.reason or "cartesian_move_stop"))
@@ -1078,14 +1102,19 @@ def run_pendulum_osc(
                         row["tube_advisory"] = "; ".join(tube_advisories)
                     if d.workspace_min_clearance_m is not None:
                         row["workspace_min_clearance_m"] = d.workspace_min_clearance_m
+                        row["workspace_worst_point"] = d.workspace_worst_point
+                    if ws_points is not None:
+                        tip_trace = ws_points.get("pendulum_tip")
+                        if tip_trace is not None:
+                            row["pendulum_tip_m"] = [float(v) for v in tip_trace]
                     if out is not None:
                         if out.phase == "lqr" and abs(out.phi_up) > envelope.fall_phi_rad:
                             trips.append(
                                 ("pendulum_fell", f"pendulum_fell: |phi_up|={abs(out.phi_up):.3f} rad > {envelope.fall_phi_rad}")
                             )
-                        if envelope.min_tip_z_m is not None:
-                            hinge_z = float(tcp[2]) + config.hinge_offset_z_m
-                            tip_z = hinge_z - config.rod_length_m * math.cos(out.phi_sw)
+                        tip_fk = None if ws_points is None else ws_points.get("pendulum_tip")
+                        if envelope.min_tip_z_m is not None and tip_fk is not None:
+                            tip_z = float(tip_fk[2])  # FK tip centre (same point set as the volume)
                             row["tip_z_m"] = tip_z
                             if tip_z < envelope.min_tip_z_m:
                                 trips.append(

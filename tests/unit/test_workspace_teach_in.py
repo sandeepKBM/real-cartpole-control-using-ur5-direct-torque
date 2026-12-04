@@ -37,6 +37,17 @@ def plane(name, normal, point):
     return wti.make_plane(name, normal, point, timestamp=TS)
 
 
+def closing_planes(*, x=1.0, y=1.0, z_top=1.0, z_floor=None, skip=()):
+    """Far planes that close a region (written volumes must be closed); names not in ``skip``."""
+    zm = 0.5 * z_top  # side-plane points at mid height, inside any floor/ceiling used here
+    out = [plane("far_x_max", (1, 0, 0), (x, 0, zm)), plane("far_x_min", (-1, 0, 0), (-x, 0, zm)),
+           plane("far_y_max", (0, 1, 0), (0, y, zm)), plane("far_y_min", (0, -1, 0), (0, -y, zm)),
+           plane("far_ceiling", (0, 0, 1), (0, 0, z_top))]
+    if z_floor is not None:
+        out.append(plane("far_floor", (0, 0, -1), (0, 0, z_floor)))
+    return [p for p in out if p.name not in skip]
+
+
 def volume_for(planes, margin=0.0):
     text = wti.render_yaml(planes, margin, generated_at=TS)
     return wti.verify_roundtrip(text, planes, margin)
@@ -158,6 +169,7 @@ def test_roundtrip_detects_tampering():
 
 def test_finalize_writes_new_file_and_refuses_overwrite(tmp_path):
     planes = [plane("wall", (0, 1, 0), (0.1, 0.4, 0.2)), plane("floor", (0, 0, -1), (0.0, 0.0, 0.05))]
+    planes += closing_planes(skip=("far_y_max",))
     out = tmp_path / "vol.yaml"
     msgs = []
     rep = wti.finalize(planes, margin_m=0.03, out_path=out, start_xyz=(0.0, 0.0, 0.3), start_source="t", print_fn=msgs.append)
@@ -177,7 +189,7 @@ def test_finalize_refuses_on_contradiction_and_writes_nothing(tmp_path):
 
 
 def test_start_pose_must_be_inside_with_margin(tmp_path):
-    planes = [plane("floor", (0, 0, -1), (0, 0, 0.05))]
+    planes = [plane("floor", (0, 0, -1), (0, 0, 0.05))] + closing_planes()
     out = tmp_path / "vol.yaml"
     # 2 cm above the floor plane < 3 cm margin -> fail, nothing written
     rep = wti.finalize(planes, margin_m=0.03, out_path=out, start_xyz=(0, 0, 0.07), start_source="t", print_fn=lambda *_: None)
@@ -188,13 +200,91 @@ def test_start_pose_must_be_inside_with_margin(tmp_path):
     assert rep.ok and out.exists()
 
 
-def test_start_pose_unchecked_is_explicit_but_not_fatal(tmp_path):
-    planes = [plane("floor", (0, 0, -1), (0, 0, 0.05))]
+def test_start_pose_unchecked_is_fatal_and_writes_nothing(tmp_path):
+    planes = [plane("floor", (0, 0, -1), (0, 0, 0.05))] + closing_planes()
     msgs = []
-    rep = wti.finalize(planes, margin_m=0.03, out_path=tmp_path / "v.yaml", start_xyz=None, start_source="none",
+    out = tmp_path / "v.yaml"
+    rep = wti.finalize(planes, margin_m=0.03, out_path=out, start_xyz=None, start_source="none",
                        start_note="no FK", print_fn=msgs.append)
-    assert rep.ok and rep.start_check["status"] == "unchecked"
+    assert not rep.ok and rep.start_check["status"] == "unchecked" and not out.exists()
     assert any("UNCHECKED" in m for m in msgs)
+    assert any("START POSE UNCHECKED" in m for m in rep.messages)
+
+
+@pytest.mark.parametrize("n_planes", [1, 2, 5])
+def test_finalize_refuses_an_open_volume_and_writes_nothing(tmp_path, n_planes):
+    planes = ([plane("floor", (0, 0, -1), (0, 0, 0.05))] + closing_planes())[:n_planes]
+    out = tmp_path / "v.yaml"
+    msgs = []
+    rep = wti.finalize(planes, margin_m=0.03, out_path=out, start_xyz=(0, 0, 0.3), start_source="t", print_fn=msgs.append)
+    assert not rep.ok and not out.exists()
+    assert any(m.startswith("NOT A CLOSED VOLUME: workspace volume is UNBOUNDED") for m in rep.messages), rep.messages
+    # one more plane closes it -> written
+    planes6 = [plane("floor", (0, 0, -1), (0, 0, 0.05))] + closing_planes()
+    assert wti.finalize(planes6, margin_m=0.03, out_path=out, start_xyz=(0, 0, 0.3), start_source="t",
+                        print_fn=msgs.append).ok
+
+
+def test_start_q_checks_every_body_point_and_reports_them(tmp_path):
+    q0 = np.array([-2.3688, -2.1801, -1.8838, -0.7962, -1.5707963, 0.0206])
+    model = wti.point_model_for_config(wti.DEFAULT_CONFIG)  # pendulum section -> hub/tool/sweep balls
+    pts = model.point_set(q0)
+    lo = pts.positions - pts.radii[:, None]
+    hi = pts.positions + pts.radii[:, None]
+    # A box 5 cm around every body ball (each face 2 cm beyond the 3 cm margin): passes.
+    c = 0.5 * (lo.min(axis=0) + hi.max(axis=0))
+
+    def at(axis, value):
+        pt = c.copy()
+        pt[axis] = value
+        return tuple(pt)
+
+    box = [plane("x_max", (1, 0, 0), at(0, hi[:, 0].max() + 0.05)), plane("x_min", (-1, 0, 0), at(0, lo[:, 0].min() - 0.05)),
+           plane("y_max", (0, 1, 0), at(1, hi[:, 1].max() + 0.05)), plane("y_min", (0, -1, 0), at(1, lo[:, 1].min() - 0.05)),
+           plane("ceiling", (0, 0, 1), at(2, hi[:, 2].max() + 0.05)), plane("floor", (0, 0, -1), at(2, lo[:, 2].min() - 0.05))]
+    msgs = []
+    rep = wti.finalize(box, margin_m=0.03, out_path=tmp_path / "a.yaml", start_xyz=None, start_source="q",
+                       start_q=q0, point_model=model, print_fn=msgs.append)
+    assert rep.ok, rep.messages
+    sc = rep.start_check
+    assert sc["points_checked"] == "body" and sc["min_clearance_m"] == pytest.approx(0.02, abs=2e-6)  # offsets rounded to 1 um in the YAML
+    assert {b["point"] for b in sc["body_points"]} == set(pts.names) and "pendulum_sweep" in pts.names
+    assert sum(1 for m in msgs if " clearance " in m and " to " in m) == len(pts.names)  # one line per body point
+    # Pull the floor up by 3 cm: the flange alone would still pass, a body ball does not.
+    i_low = int(np.argmin(lo[:, 2]))
+    box[-1] = plane("floor", (0, 0, -1), at(2, lo[:, 2].min() - 0.05 + 0.03))
+    rep = wti.finalize(box, margin_m=0.03, out_path=tmp_path / "b.yaml", start_xyz=None, start_source="q",
+                       start_q=q0, point_model=model, print_fn=lambda *_: None)
+    assert not rep.ok and not (tmp_path / "b.yaml").exists()
+    assert rep.start_check["worst_point"] == pts.names[i_low] and rep.start_check["worst_plane"] == "floor"
+    flange_only = wti.start_pose_check(rep.volume, model.flange(q0)[0], source="t")
+    assert flange_only["ok"]  # the flange-only check would have missed it
+
+
+def test_cli_default_start_is_config_arm_q_with_body_points(tmp_path):
+    f = tmp_path / "taught.jsonl"
+    write_jsonl(f, [{"name": "floor", "normal": "-z", "tcp_pose": [0.0, 0.0, -0.3]}]
+                + [{"name": p.name, "normal": list(p.normal), "tcp_pose": list(p.point)} for p in closing_planes(x=1.0, y=1.0, z_top=1.2)])  # corners < 2 m extent cap
+    msgs = []
+    out = tmp_path / "vol.yaml"
+    assert wti.main(["--from-jsonl", str(f), "--out", str(out), "--tcp-offset-in-flange-m", "0", "0", "0"],
+                    print_fn=msgs.append) == 0, msgs
+    assert any("pendulum.arm_q of ur5e_real_pendulum_goal1_osc.yaml, body" in m for m in msgs)
+    assert any(m.strip().startswith("pendulum_sweep") for m in msgs)
+    assert any("FLANGE" in m for m in msgs)
+
+
+def test_replay_q_rows_use_fk_flange(tmp_path):
+    q = [-2.3688, -2.1801, -1.8838, -0.7962, -1.5707963, 0.0206]
+    f = tmp_path / "taught.jsonl"
+    write_jsonl(f, [{"name": "floor", "normal": "-z", "q": q}, {"name": "w", "normal": "+y", "tcp_pose": [0, 0.4, 0.2]}])
+    planes = wti.planes_from_jsonl(f, tcp_offset_in_flange_m=(0, 0, 0.03), now_fn=NOW)
+    assert planes[0].point == pytest.approx(tuple(wti.start_flange_from_fk(q)), abs=1e-12)
+    assert planes[0].point == pytest.approx((-0.5186, -0.3185, 0.2833), abs=5e-4)
+    assert planes[1].point == pytest.approx((0, 0.4, 0.2))  # 3-vector tcp_pose: a flange position as given
+    write_jsonl(f, [{"name": "floor", "normal": "-z", "q": [0, 1]}])
+    with pytest.raises(wti.TeachInError, match="6 finite"):
+        wti.planes_from_jsonl(f, tcp_offset_in_flange_m=(0, 0, 0), now_fn=NOW)
 
 
 def test_start_flange_from_fk_matches_documented_pose():
@@ -355,14 +445,14 @@ def test_cli_replay_end_to_end(tmp_path):
     write_jsonl(f, [
         {"name": "wall", "normal": "+y", "tcp_pose": [0.1, 0.40, 0.3]},
         {"name": "floor", "normal": "-z", "tcp_pose": [0.0, 0.0, 0.05]},
-    ])
+    ] + [{"name": p.name, "normal": list(p.normal), "tcp_pose": list(p.point)} for p in closing_planes(skip=("far_y_max",))])
     out = tmp_path / "vol.yaml"
     msgs = []
     argv = ["--from-jsonl", str(f), "--out", str(out), "--start-tcp", "-0.5", "-0.3", "0.28", "--margin-m", "0.03",
             "--tcp-offset-in-flange-m", "0", "0", "0"]
     assert wti.main(argv, print_fn=msgs.append) == 0
     vol = workspace_volume_from_section(yaml.safe_load(out.read_text())["controller"]["safety"]["workspace_volume"])
-    assert vol.margin_m == pytest.approx(0.03) and len(vol.planes) == 2
+    assert vol.margin_m == pytest.approx(0.03) and len(vol.planes) == 6
     assert any("no robot connection" in m for m in msgs)
     assert wti.main(argv, print_fn=msgs.append) == 1  # existing file is never overwritten silently
     assert wti.main(argv + ["--overwrite"], print_fn=msgs.append) == 0
@@ -461,6 +551,7 @@ def test_trajectory_check_no_usable_rows(tmp_path):
 
 def test_finalize_includes_trajectory_report(tmp_path):
     planes = [plane("wall", (0, 1, 0), (0.0, 0.40, 0.2)), plane("floor", (0, 0, -1), (0.0, 0.0, 0.05))]
+    planes += closing_planes(skip=("far_y_max",))
     f = tmp_path / "t.jsonl"
     write_jsonl(f, [{"ee_pos": [0, 0.5, 0.3]}])
     msgs = []

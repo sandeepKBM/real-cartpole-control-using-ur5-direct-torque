@@ -128,16 +128,23 @@ def _make_link_with_movej():
     return link, control
 
 
+def _legacy_preflight():
+    """legacy_tube profile, no volume: the moveJ is allowed but nothing is spatially checked."""
+    from hardware.workspace_guard import preflight_workspace
+
+    return preflight_workspace(entry_point="test", cfg={"controller": {"safety": {"guard_profile": "legacy_tube"}}})
+
+
 def test_joint_move_defaults_to_height_alpha_0_5():
     link, control = _make_link_with_movej()
-    _joint_move_ur5e_link(link, motion_opt_in=True)
+    _joint_move_ur5e_link(link, motion_opt_in=True, workspace=_legacy_preflight())
     assert len(control.move_j_calls) == 1
     np.testing.assert_allclose(control.move_j_calls[0], HEIGHT_ALPHA_0_5_CLEARANCE_Q, atol=1e-9)
 
 
 def test_joint_move_uses_caller_supplied_target():
     link, control = _make_link_with_movej()
-    _joint_move_ur5e_link(link, motion_opt_in=True, target_q_rad=ALPHA_0_1_Q)
+    _joint_move_ur5e_link(link, motion_opt_in=True, target_q_rad=ALPHA_0_1_Q, workspace=_legacy_preflight())
     assert len(control.move_j_calls) == 1
     np.testing.assert_allclose(control.move_j_calls[0], ALPHA_0_1_Q, atol=1e-9)
     # sanity: not the default pose
@@ -149,6 +156,95 @@ def test_joint_move_requires_motion_opt_in():
     with pytest.raises(ValueError, match="motion_opt_in"):
         _joint_move_ur5e_link(link, motion_opt_in=False, target_q_rad=ALPHA_0_1_Q)
     assert control.move_j_calls == []
+
+
+def test_joint_move_without_a_workspace_preflight_is_refused_before_connecting():
+    link, control = _make_link_with_movej()
+    with pytest.raises(ValueError, match="moveJ refused: no workspace preflight"):
+        _joint_move_ur5e_link(link, motion_opt_in=True, target_q_rad=ALPHA_0_1_Q)
+    assert control.move_j_calls == [] and not link.has_control
+
+
+def _fk_consistent_receive(receive, q):
+    """Make the fake report q and the FK flange pose as its RTDE TCP (offset 0)."""
+    from controller_core.workspace_points import WorkspacePointModel
+    from scipy.spatial.transform import Rotation
+
+    p, R = WorkspacePointModel().flange(q)
+    receive.q = list(q)
+    receive.tcp_pose = list(p) + list(Rotation.from_matrix(R).as_rotvec())
+
+
+def _box_preflight(**offsets):
+    from hardware.workspace_guard import preflight_workspace
+
+    o = dict(x_max=1.0, x_min=1.0, y_max=1.0, y_min=1.0, z_max=1.0, z_min=0.1)
+    o.update(offsets)
+    planes = [{"name": "x_max", "normal": [1, 0, 0], "offset_m": o["x_max"]},
+              {"name": "x_min", "normal": [-1, 0, 0], "offset_m": o["x_min"]},
+              {"name": "y_max", "normal": [0, 1, 0], "offset_m": o["y_max"]},
+              {"name": "y_min", "normal": [0, -1, 0], "offset_m": o["y_min"]},
+              {"name": "z_max", "normal": [0, 0, 1], "offset_m": o["z_max"]},
+              {"name": "z_min", "normal": [0, 0, -1], "offset_m": o["z_min"]}]
+    return preflight_workspace(entry_point="test", cfg={"controller": {"safety": {
+        "guard_profile": "workspace", "workspace_volume": {"margin_m": 0.0, "planes": planes}}}})
+
+
+def _path_crossing_plane():
+    """(q_start, q_end, axis, offset): both ends inside a plane that the joint path between them crosses."""
+    from controller_core.workspace_points import WorkspacePointModel, interpolate_joint_path
+
+    pm = WorkspacePointModel()
+    q0 = np.asarray(HEIGHT_ALPHA_0_5_CLEARANCE_Q, dtype=float)
+    q1 = q0 + np.array([3.0, 0, 0, 0, 0, 0])
+    for axis, sign in ((0, 1), (0, -1), (1, 1), (1, -1)):
+        n = np.zeros(3)
+        n[axis] = sign
+        sup = [float(np.max(pm.point_set(q).positions @ n + pm.point_set(q).radii)) for q in interpolate_joint_path(q0, q1)]
+        if max(sup) > max(sup[0], sup[-1]) + 0.05:
+            return q0, q1, n, 0.5 * (max(sup) + max(sup[0], sup[-1]))
+    raise AssertionError("no crossing plane found")
+
+
+def test_joint_move_refused_when_the_path_leaves_the_volume_even_with_both_ends_inside():
+    q0, q1, n, offset = _path_crossing_plane()
+    key = {(0, 1.0): "x_max", (0, -1.0): "x_min", (1, 1.0): "y_max", (1, -1.0): "y_min"}[
+        (int(np.argmax(np.abs(n))), float(n[np.argmax(np.abs(n))]))]
+    pre = _box_preflight(**{key: offset})
+    from controller_core.workspace_points import WorkspacePointModel
+
+    pm = WorkspacePointModel()
+    assert pre.volume.check(pm.point_set(q0)).ok and pre.volume.check(pm.point_set(q1)).ok
+    link, control = _make_link_with_movej()
+    _fk_consistent_receive(link_receive(link), q0)
+    with pytest.raises(ValueError, match="refused before sending moveJ: joint path sample"):
+        _joint_move_ur5e_link(link, motion_opt_in=True, target_q_rad=q1, workspace=pre)
+    assert control.move_j_calls == []
+
+
+def test_joint_move_refused_when_rtde_tcp_disagrees_with_fk():
+    pre = _box_preflight()
+    link, control = _make_link_with_movej()
+    q0 = np.asarray(HEIGHT_ALPHA_0_5_CLEARANCE_Q, dtype=float)
+    rec = link_receive(link)
+    _fk_consistent_receive(rec, q0)
+    rec.tcp_pose[2] += 0.010   # 10 mm off FK
+    with pytest.raises(ValueError, match="disagrees with it"):
+        _joint_move_ur5e_link(link, motion_opt_in=True, target_q_rad=q0, workspace=pre)
+    assert control.move_j_calls == []
+
+
+def test_joint_move_inside_the_volume_is_sent():
+    pre = _box_preflight()
+    link, control = _make_link_with_movej()
+    q0 = np.asarray(HEIGHT_ALPHA_0_5_CLEARANCE_Q, dtype=float)
+    _fk_consistent_receive(link_receive(link), q0)
+    _joint_move_ur5e_link(link, motion_opt_in=True, target_q_rad=q0 + np.array([0.1, 0, 0, 0, 0, 0]), workspace=pre)
+    assert len(control.move_j_calls) == 1
+
+
+def link_receive(link):
+    return link._receive_factory("127.0.0.1", 125.0)
 
 
 # --------------------------------------------------------------------------- #

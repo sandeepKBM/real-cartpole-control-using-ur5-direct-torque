@@ -38,6 +38,9 @@ class PhaseLatencyRecorder:
     # candidate set below so it cannot change that field's existing output.
     tracker_sample_ns: list[int] = field(default_factory=list)
     trace_append_ns: list[int] = field(default_factory=list)
+    # FK workspace body/tool points (controller_core.workspace_points), added 2026-12-03:
+    # their per-cycle cost is reported separately from the safety checks that consume them.
+    workspace_points_ns: list[int] = field(default_factory=list)
 
     def record(self, name: str, duration_ns: int) -> None:
         bucket = getattr(self, name)
@@ -61,6 +64,7 @@ class PhaseLatencyRecorder:
             "lateness": self.lateness_ns,
             "tracker_sample": self.tracker_sample_ns,
             "trace_append": self.trace_append_ns,
+            "workspace_points": self.workspace_points_ns,
         }
         out: dict[str, Any] = {"phase_count": len(self.total_work_ns)}
         for name, values in phases.items():

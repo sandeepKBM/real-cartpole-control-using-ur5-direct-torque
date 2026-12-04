@@ -47,6 +47,7 @@ from controller_core.cartpole.real_contracts import (  # noqa: E402
 )
 from controller_core.cartpole.velocity_estimators import CausalLSSlope  # noqa: E402
 from controller_core.cartpole.state_predictor import PendulumDelayPredictor  # noqa: E402
+from controller_core.workspace_points import PendulumGeometry, WorkspacePointModel  # noqa: E402
 from simulation.ur5e_pendulum_compose import (  # noqa: E402
     REALROD_PENDULUM_XML, compose_ur5e_pendulum_model, derive_pendulum_constants,
 )
@@ -454,11 +455,14 @@ def _run_goal1_cascade_sim(
     cascade.reset(x0)
     adapter.actuation_delay_steps = max(int(actuation_delay_steps), 0)
     eff_safety = adapter.safety_monitor.cfg
-    if eff_safety.workspace_volume is not None and tip_site_id >= 0:
-        # The monitor checks the TCP itself; the pendulum tip rides along as an extra point
-        # (truth tip site, so no uncertainty radius).
-        adapter.extra_points_fn = lambda _state: (
-            {"pendulum_tip": np.array(data.site_xpos[tip_site_id], dtype=np.float64)}, None)
+    # Same body/tool point code as the real loops (controller_core.workspace_points): FK of the
+    # arm joints plus the pendulum at the angle the LAW SEES (encoder emulator output when one is
+    # configured, else truth), with the encoder-zero uncertainty ball on the tip. Geometry from
+    # the config's pendulum: section, defaults = the realrod asset.
+    ws_model = WorkspacePointModel(pendulum=PendulumGeometry.from_section(config.get("pendulum") or {}))
+    ws_seen = {"theta": float(theta_start)}
+    if eff_safety.workspace_volume is not None:
+        adapter.workspace_points_fn = lambda st: ws_model.point_set(st.q, ws_seen["theta"])
     ws_min_clearance = float("inf"); advisory_steps = 0; first_advisory = None
 
     pred = None
@@ -507,6 +511,7 @@ def _run_goal1_cascade_sim(
             max_seen_err_theta = max(max_seen_err_theta,
                                      abs(wrap_pi(theta - theta_true)))
             max_seen_err_thd = max(max_seen_err_thd, abs(thetadot - thd_true))
+        ws_seen["theta"] = float(theta)
         phi_up_true = wrap_pi(theta_true - inverted_angle)
         phi_sw_true = wrap_pi(theta_true - hanging_angle)
         min_theta_dist = min(min_theta_dist, abs(phi_up_true))

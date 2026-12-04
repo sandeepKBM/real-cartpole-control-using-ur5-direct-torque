@@ -26,12 +26,18 @@ from .safety import (
     is_robot_safety_normal,
     rate_fields_from_section,
     require_jacobian_for_model_rate,
-    require_workspace_volume_for_live_torque,
 )
 from .transport_common import (
     impedance_safety_config_from_section,
     safety_section_from_config,
     validate_transport_axis_index,
+)
+from .workspace_guard import (
+    load_config_dict,
+    preflight_workspace,
+    require_joint_path_inside,
+    require_start_state_inside,
+    require_tcp_matches_fk,
 )
 from .urscript_gen import (
     DEFAULT_CONFIG,
@@ -175,11 +181,23 @@ def run_urscript_x_transport(
 
     control_cls, receive_cls = _load_rtde_classes()
     safety_cfg = _load_safety_cfg(config_path)
-    require_workspace_volume_for_live_torque(
-        safety_cfg.guard_profile,
-        safety_cfg.workspace_volume,
+    joint_move_target = (
+        None
+        if skip_joint_move
+        else np.asarray(
+            HEIGHT_ALPHA_0_5_CLEARANCE_Q if joint_target_q is None else joint_target_q, dtype=np.float64
+        ).reshape(6)
+    )
+    # Volume present + closed (workspace profile); the moveJ target (when there is a moveJ)
+    # must have every body/tool ball inside it. All before any RTDE object exists.
+    ws_pre = preflight_workspace(
         entry_point="urscript transport",
+        cfg=load_config_dict(config_path),
         config_path=config_path,
+        guard_profile=safety_cfg.guard_profile,
+        workspace_volume=safety_cfg.workspace_volume,
+        start_q=joint_move_target,
+        start_label="the moveJ start pose",
     )
     safety = ImpedanceSafetyMonitor(safety_cfg)
 
@@ -193,10 +211,20 @@ def run_urscript_x_transport(
 
     try:
         if not skip_joint_move:
-            target_q = np.asarray(
-                HEIGHT_ALPHA_0_5_CLEARANCE_Q if joint_target_q is None else joint_target_q,
-                dtype=np.float64,
-            ).reshape(6)
+            target_q = joint_move_target
+            if ws_pre.active:
+                # Before sending moveJ: TCP == FK(q), and the whole joint path inside the volume.
+                try:
+                    st_pre = _read_state_from_receive(receive)
+                    require_tcp_matches_fk(st_pre.tcp_pose, st_pre.q, ws_pre, entry_point="urscript moveJ")
+                    require_joint_path_inside(ws_pre, st_pre.q, target_q, entry_point="urscript moveJ")
+                except Exception as exc:
+                    return UrscriptTransportResult(
+                        ok=False,
+                        reason=f"moveJ refused: {exc}",
+                        summary={"success": False, "termination_reason": f"moveJ_refused: {exc}"},
+                        script_path=script_path,
+                    )
             try:
                 control.moveJ(target_q.tolist(), 0.5, 0.5)
             except Exception as exc:
@@ -223,6 +251,15 @@ def run_urscript_x_transport(
                 )
 
         state0 = _read_state_from_receive(receive)
+        try:
+            require_start_state_inside(ws_pre, state0.q, state0.tcp_pose, entry_point="urscript transport")
+        except ValueError as exc:
+            return UrscriptTransportResult(
+                ok=False,
+                reason=str(exc),
+                summary={"success": False, "termination_reason": f"workspace_startup_refused: {exc}"},
+                script_path=script_path,
+            )
         x0 = float(state0.tcp_pose[transport_axis_index])
         safety.reset()
         safety.set_initial_position(
@@ -322,11 +359,14 @@ def run_urscript_x_transport(
                 }
                 orientation_error_rad = float(np.linalg.norm(st.tcp_pose[3:] - state0.tcp_pose[3:]))
                 axis_target_moving = elapsed <= float(move_duration_s)
+                # Workspace balls from FK(measured q) -- the OSC runs on PolyScope, the volume is host-side.
+                ws_points = ws_pre.model.point_set(st.q) if ws_pre.active else None
                 decision = safety.check(
                     robot_state,
                     x_error=float((x0 + float(target_x_delta_m)) - st.tcp_pose[transport_axis_index]),
                     orientation_error_norm=orientation_error_rad,
                     axis_target_moving=axis_target_moving,
+                    workspace_points=ws_points,
                 )
                 if not decision.ok:
                     monitor_fault.append(decision.reason or "safety_stop")
@@ -340,6 +380,7 @@ def run_urscript_x_transport(
                     orientation_error_rad=orientation_error_rad,
                     axis_target_moving=axis_target_moving,
                     dt_s=dt_monitor,
+                    workspace_points=ws_points,
                 )
                 if not move_decision.ok:
                     monitor_fault.append(move_decision.reason or "cartesian_move_stop")

@@ -17,16 +17,17 @@ import yaml
 
 _OUT_DIR = Path(tempfile.mkdtemp(prefix="guard_profile_cfg_"))
 
-#: A volume far larger than any mocked pose: every plane 5 m from the base origin.
+#: A volume larger than any mocked pose: every plane 1.1 m from the base origin (closed, and
+#: inside MAX_WORKSPACE_VOLUME_RADIUS_M: corners at 1.91 m).
 WIDE_WORKSPACE_VOLUME: dict[str, Any] = {
     "margin_m": 0.0,
     "planes": [
-        {"name": "x_max", "normal": [1.0, 0.0, 0.0], "offset_m": 5.0},
-        {"name": "x_min", "normal": [-1.0, 0.0, 0.0], "offset_m": 5.0},
-        {"name": "y_max", "normal": [0.0, 1.0, 0.0], "offset_m": 5.0},
-        {"name": "y_min", "normal": [0.0, -1.0, 0.0], "offset_m": 5.0},
-        {"name": "z_max", "normal": [0.0, 0.0, 1.0], "offset_m": 5.0},
-        {"name": "floor", "normal": [0.0, 0.0, -1.0], "offset_m": 5.0},
+        {"name": "x_max", "normal": [1.0, 0.0, 0.0], "offset_m": 1.1},
+        {"name": "x_min", "normal": [-1.0, 0.0, 0.0], "offset_m": 1.1},
+        {"name": "y_max", "normal": [0.0, 1.0, 0.0], "offset_m": 1.1},
+        {"name": "y_min", "normal": [0.0, -1.0, 0.0], "offset_m": 1.1},
+        {"name": "z_max", "normal": [0.0, 0.0, 1.0], "offset_m": 1.1},
+        {"name": "floor", "normal": [0.0, 0.0, -1.0], "offset_m": 1.1},
     ],
 }
 

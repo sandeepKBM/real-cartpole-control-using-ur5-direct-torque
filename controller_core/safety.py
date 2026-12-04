@@ -9,7 +9,7 @@ from typing import Any
 import numpy as np
 
 from .state_types import RobotState
-from .workspace_volume import WorkspaceVolume, workspace_volume_from_section
+from .workspace_volume import WorkspaceVolume, check_monitor_points, workspace_volume_from_section
 
 #: Guard profiles. Under ``workspace`` the path-relative TUBE checks (drift from
 #: the start pose, orientation error, tracking-error growth, and on the hardware
@@ -130,6 +130,8 @@ class ImpedanceSafetyStatus:
     guard_profile: str = DEFAULT_GUARD_PROFILE
     #: Smallest workspace-volume clearance this cycle; ``None`` when no volume is set.
     workspace_min_clearance_m: float | None = None
+    #: The point with that clearance (e.g. ``pendulum_tip``); ``None`` when no volume is set.
+    workspace_worst_point: str | None = None
 
 
 #: Tolerance on ``R.T @ R - I`` for a supplied task-frame rotation. A basis
@@ -314,12 +316,16 @@ class ImpedanceSafetyMonitor:
         task_rotation: np.ndarray | None = None,
         extra_points: Mapping[str, Any] | None = None,
         point_radii: Mapping[str, float] | None = None,
+        workspace_points: Any = None,
     ) -> ImpedanceSafetyStatus:
         """Evaluate every guard for one cycle.
 
         ``extra_points`` (e.g. ``{"pendulum_tip": p}``) are checked against the
         workspace volume alongside the end-effector, which is checked as
         ``"tcp"``; ``point_radii`` gives an optional uncertainty radius per point.
+        ``workspace_points`` (a ``WorkspacePointSet`` from
+        ``controller_core.workspace_points``, or a ``{name: xyz}`` mapping) REPLACES
+        that point set: only those balls are checked (the FK body/tool points).
         """
         reasons: list[str] = []
         # Tube checks (drift, orientation, growth) all run after the
@@ -436,13 +442,18 @@ class ImpedanceSafetyMonitor:
             advisories = tube
 
         ws_clearance: float | None = None
+        ws_worst: str | None = None
         volume = self.cfg.workspace_volume
         if volume is not None:
-            points: dict[str, Any] = {"tcp": ee}
-            if extra_points:
-                points.update(extra_points)
-            ws = volume.check(points, radii=point_radii)
+            ws = check_monitor_points(
+                volume,
+                default_points={"tcp": ee},
+                extra_points=extra_points,
+                point_radii=point_radii,
+                workspace_points=workspace_points,
+            )
             ws_clearance = float(ws.min_clearance_m)
+            ws_worst = ws.worst_point
             if not ws.ok:
                 reasons.append(ws.reason)
 
@@ -453,4 +464,5 @@ class ImpedanceSafetyMonitor:
             advisory_reason="; ".join(advisories),
             guard_profile=self.cfg.guard_profile,
             workspace_min_clearance_m=ws_clearance,
+            workspace_worst_point=ws_worst,
         )

@@ -35,7 +35,15 @@ from .safety import (
     EStopLatch,
     StaleStateMonitor,
     UR5eSafetyLimits,
+    WorkspaceVolumeRequiredError,
     is_robot_safety_normal,
+    require_workspace_volume_for_live_torque,
+)
+from .workspace_guard import (
+    WorkspaceModelMismatchError,
+    WorkspacePreflight,
+    point_model_from_config,
+    require_tcp_matches_fk,
 )
 
 
@@ -122,12 +130,19 @@ def move_cartesian_bounded(
     summary_path: Path | None = None,
     max_shoulder_pan_delta_rad: float | None = None,
     max_stale_state_cycles: int = 5,
+    workspace: WorkspacePreflight | None = None,
 ) -> MoveResult:
     """Stream one bounded, safety-monitored Cartesian move.
 
     Every cycle: send one servoL waypoint, read state, run the monitor. Any
     problem stops the loop immediately via ``link.safe_stop()`` +
     ``estop.trip()`` -- this function never retries or reconnects mid-move.
+
+    Workspace volume (``monitor.limits.workspace_volume``): the monitor checks the FK
+    body/tool balls of ``workspace.model`` at the measured q every cycle (not the RTDE
+    TCP), and before the first waypoint the measured TCP must match FK(q) and the start
+    pose's balls must be inside the volume. Without ``workspace`` the arm-only point set
+    is used.
     """
     estop.raise_if_tripped()
     if not motion_opt_in:
@@ -142,6 +157,11 @@ def move_cartesian_bounded(
         raise RuntimeError("move_cartesian_bounded requires link.connect(with_control=True)")
     if max_stale_state_cycles < 1:
         raise ValueError("max_stale_state_cycles must be >= 1")
+    # Under the `workspace` guard profile the drift tube no longer trips: refuse without a
+    # (closed) volume. Raises before the first state read / waypoint.
+    require_workspace_volume_for_live_torque(
+        monitor.limits.guard_profile, monitor.limits.workspace_volume, entry_point="servoL move"
+    )
 
     trace_rows: list[dict[str, Any]] = []
 
@@ -204,6 +224,27 @@ def move_cartesian_bounded(
 
     start_pose = start_state.tcp_pose
     start_q = start_state.q.copy()
+    ws_volume = monitor.limits.workspace_volume
+    ws_model = None
+    if ws_volume is not None:
+        if workspace is None:
+            workspace = WorkspacePreflight(
+                guard_profile=monitor.limits.guard_profile, volume=ws_volume,
+                model=point_model_from_config(None), tcp_offset_in_flange_m=np.zeros(3),
+            )
+        ws_model = workspace.model
+        try:
+            require_tcp_matches_fk(start_state.tcp_pose, start_state.q, workspace, entry_point="servoL move")
+            ws0 = ws_volume.check(ws_model.point_set(start_state.q))
+            if not ws0.ok:
+                raise WorkspaceVolumeRequiredError(f"servoL move refused: start pose outside the volume: {ws0.reason}")
+        except (WorkspaceModelMismatchError, WorkspaceVolumeRequiredError) as exc:
+            reason = str(exc)
+            link.safe_stop(reason)
+            estop.trip(reason)
+            return _write_artifacts(
+                MoveResult(ok=False, reason=reason, waypoints_sent=0, stopped_early=True, final_tcp_pose=start_pose)
+            )
     monitor.set_start(start_pose, axis_index)
     waypoints = plan_waypoints(
         start_pose,
@@ -324,6 +365,7 @@ def move_cartesian_bounded(
                 orientation_error_rad=orientation_error_rad,
                 axis_target_moving=(i < len(waypoints) - 1),
                 dt_s=dt_s,
+                workspace_points=None if ws_model is None else ws_model.point_set(state.q),
             )
             if not decision.ok:
                 link.safe_stop(decision.reason)

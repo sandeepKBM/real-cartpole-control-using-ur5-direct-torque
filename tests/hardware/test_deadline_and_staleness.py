@@ -283,7 +283,7 @@ def test_motion_aborts_on_frozen_timestamp():
     link = _motion_link(receive)
     link.connect(with_control=True)
     monitor = CartesianMoveMonitor(
-        CartesianMoveLimits(max_tcp_speed_mps=1e3, max_tcp_accel_mps2=1e6, max_waypoint_jump_m=1e3)
+        CartesianMoveLimits(guard_profile="legacy_tube", max_tcp_speed_mps=1e3, max_tcp_accel_mps2=1e6, max_waypoint_jump_m=1e3)
     )
     estop = EStopLatch()
     result = move_cartesian_bounded(
@@ -303,7 +303,7 @@ def test_motion_aborts_on_deadline_overrun():
     link = _motion_link(receive)
     link.connect(with_control=True)
     monitor = CartesianMoveMonitor(
-        CartesianMoveLimits(max_tcp_speed_mps=1e3, max_tcp_accel_mps2=1e6, max_waypoint_jump_m=1e3)
+        CartesianMoveLimits(guard_profile="legacy_tube", max_tcp_speed_mps=1e3, max_tcp_accel_mps2=1e6, max_waypoint_jump_m=1e3)
     )
     estop = EStopLatch()
     result = move_cartesian_bounded(

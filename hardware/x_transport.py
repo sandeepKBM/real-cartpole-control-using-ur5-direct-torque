@@ -5,7 +5,6 @@ from __future__ import annotations
 import time
 
 import numpy as np
-import yaml
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,7 +15,14 @@ from .direct_torque_link import UR5eDirectTorqueLink
 from .direct_torque_transport import DirectTorqueTransportResult, run_x_transport_direct_torque
 from .link import UR5eLink
 from .position_transport import PositionTransportResult, run_x_transport_position
-from .safety import UR5eSafetyLimits, require_workspace_volume_for_live_torque
+from .safety import UR5eSafetyLimits
+from .workspace_guard import (
+    WorkspacePreflight,
+    load_config_dict,
+    preflight_workspace,
+    require_joint_path_inside,
+    require_tcp_matches_fk,
+)
 from .transport_common import impedance_safety_config_from_section, validate_transport_axis_index
 from .urscript_transport import UrscriptTransportResult, run_urscript_x_transport
 from .velocity_transport import VelocityTransportResult, run_x_transport_velocity
@@ -68,18 +74,24 @@ def _check_wrist_singularity_for_cartesian_mode(mode: str, start_q_rad: np.ndarr
 LIVE_TORQUE_CONTROL_MODES = ("direct_torque", "urscript", "position", "velocity")
 
 
-def _check_workspace_volume_for_live_torque(mode: str, config_path: Path) -> None:
-    """Refuse a live-torque mode whose config has no workspace volume under
-    the ``workspace`` guard profile. Host-side; runs before any connection."""
-    if mode not in LIVE_TORQUE_CONTROL_MODES:
-        return
-    cfg = yaml.safe_load(Path(config_path).read_text(encoding="utf-8")) or {}
+def _check_workspace_volume_for_live_torque(
+    mode: str, config_path: Path, start_q_rad: np.ndarray | None = None
+) -> WorkspacePreflight | None:
+    """Refuse a motion mode whose config has no (closed) workspace volume under the
+    ``workspace`` guard profile, or whose known start pose (the moveJ target) puts a
+    body/tool ball outside it. Host-side; runs before any connection. Applies to EVERY
+    mode (the name is historical): the moveJ every mode starts with is checked with the
+    returned preflight, and the position/velocity loops refuse the same configs themselves."""
+    cfg = load_config_dict(config_path)
     safety_cfg = impedance_safety_config_from_section((cfg.get("controller", {}) or {}).get("safety", {}) or {})
-    require_workspace_volume_for_live_torque(
-        safety_cfg.guard_profile,
-        safety_cfg.workspace_volume,
+    return preflight_workspace(
         entry_point=f"control_mode={mode!r}",
+        cfg=cfg,
         config_path=config_path,
+        guard_profile=safety_cfg.guard_profile,
+        workspace_volume=safety_cfg.workspace_volume,
+        start_q=start_q_rad,
+        start_label="the moveJ start pose",
     )
 
 
@@ -189,7 +201,12 @@ def run_x_transport(
     if start_q_rad is not None:
         start_q_rad = _validate_start_q_rad(start_q_rad)
     _check_wrist_singularity_for_cartesian_mode(mode, start_q_rad)
-    _check_workspace_volume_for_live_torque(mode, config_path)
+    from .poses import HEIGHT_ALPHA_0_5_CLEARANCE_Q
+
+    joint_move_target = None if skip_joint_move else (
+        HEIGHT_ALPHA_0_5_CLEARANCE_Q if start_q_rad is None else start_q_rad
+    )
+    ws_pre = _check_workspace_volume_for_live_torque(mode, config_path, joint_move_target)
     if trajectory_profile != "min_jerk_move_hold" and mode != "direct_torque":
         # accel/duration profiles are wired for the direct_torque OSC loop
         # only tonight -- position/urscript have their own separate
@@ -232,7 +249,7 @@ def run_x_transport(
     if mode == "position":
         link = UR5eLink(robot_ip, frequency_hz=125.0)
         if not skip_joint_move:
-            _joint_move_ur5e_link(link, motion_opt_in=motion_opt_in, target_q_rad=start_q_rad)
+            _joint_move_ur5e_link(link, motion_opt_in=motion_opt_in, target_q_rad=start_q_rad, workspace=ws_pre)
         raw_pos: PositionTransportResult = run_x_transport_position(
             link,
             config_path=config_path,
@@ -265,7 +282,7 @@ def run_x_transport(
     if mode == "velocity":
         link_v = UR5eLink(robot_ip, frequency_hz=125.0)
         if not skip_joint_move:
-            _joint_move_ur5e_link(link_v, motion_opt_in=motion_opt_in, target_q_rad=start_q_rad)
+            _joint_move_ur5e_link(link_v, motion_opt_in=motion_opt_in, target_q_rad=start_q_rad, workspace=ws_pre)
         raw_vel: VelocityTransportResult = run_x_transport_velocity(
             link_v,
             config_path=config_path,
@@ -316,6 +333,7 @@ def run_x_transport(
             estop,
             target_q_rad=target_q_rad,
             motion_opt_in=motion_opt_in,
+            workspace=ws_pre,
         )
         ok_v, reason_v, _ = verify_joint_pose(link, target_q_rad=target_q_rad)
         if not jres.ok or not ok_v:
@@ -370,7 +388,11 @@ def run_x_transport(
 
 
 def _joint_move_ur5e_link(
-    link: UR5eLink, *, motion_opt_in: bool, target_q_rad: np.ndarray | None = None
+    link: UR5eLink,
+    *,
+    motion_opt_in: bool,
+    target_q_rad: np.ndarray | None = None,
+    workspace: WorkspacePreflight | None = None,
 ) -> None:
     from .poses import HEIGHT_ALPHA_0_5_CLEARANCE_Q
 
@@ -379,11 +401,31 @@ def _joint_move_ur5e_link(
     target_q = (
         HEIGHT_ALPHA_0_5_CLEARANCE_Q if target_q_rad is None else np.asarray(target_q_rad, dtype=np.float64).reshape(6)
     )
+    if workspace is None:
+        raise ValueError(
+            "moveJ refused: no workspace preflight (hardware.workspace_guard.preflight_workspace) was given, "
+            "so the joint path cannot be checked against controller.safety.workspace_volume"
+        )
     link.connect(with_control=True)
+    ws_active = workspace.active
+    if ws_active:
+        # Before sending moveJ: TCP == FK(q), and the whole joint path inside the volume.
+        st0 = link.read_state()
+        try:
+            require_tcp_matches_fk(st0.tcp_pose, st0.q, workspace, entry_point="moveJ")
+            require_joint_path_inside(workspace, st0.q, target_q, entry_point="moveJ")
+        except ValueError as exc:
+            link.safe_stop(f"moveJ refused: {exc}")
+            raise
     link.move_j(target_q, speed_rad_s=0.5, acceleration_rad_s2=0.5)
     deadline = time.monotonic() + 30.0
     while time.monotonic() < deadline:
         st = link.read_state()
+        if ws_active:
+            ws = workspace.volume.check(workspace.model.point_set(st.q))
+            if not ws.ok:
+                link.safe_stop(f"moveJ stopped: {ws.reason}")
+                raise RuntimeError(f"moveJ stopped: {ws.reason}")
         if float(np.max(np.abs(st.q - target_q))) <= 0.03:
             return
         time.sleep(0.05)

@@ -9,7 +9,13 @@ import numpy as np
 
 from .direct_torque_link import UR5eDirectTorqueLink
 from .link import RTDEStateError
-from .safety import EStopLatch, UR5eSafetyLimits, check_joint_state
+from .safety import EStopLatch, UR5eSafetyLimits, WorkspaceVolumeRequiredError, check_joint_state
+from .workspace_guard import (
+    WorkspaceModelMismatchError,
+    WorkspacePreflight,
+    require_joint_path_inside,
+    require_tcp_matches_fk,
+)
 
 
 @dataclass
@@ -30,8 +36,17 @@ def move_joints_to_pose(
     acceleration_rad_s2: float = 0.5,
     q_tolerance_rad: float = 0.03,
     settle_timeout_s: float = 30.0,
+    workspace: WorkspacePreflight | None = None,
 ) -> JointMoveResult:
-    """Move to a named joint pose with ``moveJ`` before a direct-torque session."""
+    """Move to a named joint pose with ``moveJ`` before a direct-torque session.
+
+    ``workspace`` (from ``hardware.workspace_guard.preflight_workspace``): when it carries a
+    volume, the measured TCP must match FK(q), and the WHOLE joint-space path from the current
+    q to ``target_q_rad`` (linear interpolation, <= 1 deg steps, every body/tool ball, pendulum
+    as its full sweep ball) must stay inside the volume -- checked BEFORE ``moveJ`` is sent;
+    while the robot moves, every state poll is checked again and a violation stops it.
+    ``workspace=None`` is refused: build it with ``preflight_workspace`` (which also refuses a
+    missing volume under the ``workspace`` guard profile; ``legacy_tube`` passes with no volume)."""
     estop.raise_if_tripped()
     if not motion_opt_in:
         return JointMoveResult(
@@ -43,6 +58,23 @@ def move_joints_to_pose(
 
     target_q = np.asarray(target_q_rad, dtype=np.float64).reshape(6)
     t0 = time.monotonic()
+    if workspace is None:
+        reason = (
+            "moveJ refused: no workspace preflight (hardware.workspace_guard.preflight_workspace) was "
+            "given, so the joint path cannot be checked against controller.safety.workspace_volume"
+        )
+        estop.trip(reason)
+        return JointMoveResult(ok=False, reason=reason, final_q_rad=None, elapsed_s=0.0)
+    ws_active = workspace.active
+    if ws_active:
+        try:
+            state0 = link.read_state()
+            require_tcp_matches_fk(state0.tcp_pose, state0.q, workspace, entry_point="moveJ")
+            require_joint_path_inside(workspace, state0.q, target_q, entry_point="moveJ")
+        except (WorkspaceVolumeRequiredError, WorkspaceModelMismatchError, RTDEStateError) as exc:
+            reason = f"moveJ refused: {exc}"
+            estop.trip(reason)
+            return JointMoveResult(ok=False, reason=reason, final_q_rad=None, elapsed_s=time.monotonic() - t0)
     try:
         try:
             link.direct_torque(np.zeros(6), friction_comp=True)
@@ -58,6 +90,13 @@ def move_joints_to_pose(
         while time.monotonic() < deadline:
             state = link.read_state()
             final_q = np.asarray(state.q, dtype=np.float64).reshape(6)
+            if ws_active:
+                ws = workspace.volume.check(workspace.model.point_set(final_q))
+                if not ws.ok:
+                    reason = f"moveJ stopped: {ws.reason}"
+                    link.safe_stop(reason)
+                    estop.trip(reason)
+                    return JointMoveResult(ok=False, reason=reason, final_q_rad=final_q, elapsed_s=time.monotonic() - t0)
             if float(np.max(np.abs(final_q - target_q))) <= float(q_tolerance_rad):
                 return JointMoveResult(
                     ok=True,

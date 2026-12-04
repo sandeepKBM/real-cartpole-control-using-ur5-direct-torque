@@ -569,6 +569,10 @@ class MujocoUR5eTorqueAdapter:
         # each cycle and handed to ``ImpedanceSafetyMonitor.check``. None = legacy
         # behavior (TCP only), byte-identical.
         self.extra_points_fn = None
+        # Opt-in FK body/tool point set (controller_core.workspace_points.WorkspacePointModel
+        # .point_set) REPLACING the default TCP point: ``fn(state) -> WorkspacePointSet``. The same
+        # point code the real loops use. Mutually exclusive with extra_points_fn. None = legacy.
+        self.workspace_points_fn = None
         # Task-frame drift checking. All three default to None, which is the
         # historical world-frame guard behavior, byte-for-byte.
         self._task_rotation: np.ndarray | None = None
@@ -751,6 +755,7 @@ class MujocoUR5eTorqueAdapter:
             ),
             extra_points=extra_points,
             point_radii=point_radii,
+            workspace_points=(self.workspace_points_fn(state) if self.workspace_points_fn is not None else None),
         )
         diag = {
             **(controller_diag or {}),
