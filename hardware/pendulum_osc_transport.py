@@ -1052,6 +1052,8 @@ def run_pendulum_osc(
                     "sensor_last_reason": sensor_last_reason,
                     "phase": "receive",
                 }
+                if link_state.robot_timestamp_s is not None:  # robot clock, for jitter / stale-read analysis
+                    row["robot_timestamp_s"] = float(link_state.robot_timestamp_s)
 
                 tau = None
                 tau_controller = None

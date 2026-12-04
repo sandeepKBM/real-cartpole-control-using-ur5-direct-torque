@@ -912,6 +912,8 @@ def run_x_transport_direct_torque(
             tube_advisory = "; ".join(
                 r for r in (safety_decision.advisory_reason, move_decision.advisory_reason) if r
             )
+            if link_state.robot_timestamp_s is not None:  # robot clock, for jitter / stale-read analysis
+                trace_rows[-1]["robot_timestamp_s"] = float(link_state.robot_timestamp_s)
             if tube_advisory:
                 trace_rows[-1]["tube_advisory"] = tube_advisory
             if safety_decision.workspace_min_clearance_m is not None:

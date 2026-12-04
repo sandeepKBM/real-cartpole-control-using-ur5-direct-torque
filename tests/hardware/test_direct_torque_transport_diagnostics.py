@@ -100,3 +100,29 @@ def test_trace_rows_include_controller_diagnostics(tmp_path: Path) -> None:
     assert np.isfinite(row["task_scale"])
     assert isinstance(row["task_backtrack_iters"], int)
     assert row["task_backtrack_iters"] >= 0
+
+
+class _StampedDTLink(_MockDTLink):
+    """Same mock link, but the robot reports its clock (``getTimestamp``)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._robot_t = 1000.0
+
+    def read_state(self) -> UR5eState:
+        st = super().read_state()
+        self._robot_t += 0.002
+        return UR5eState(q=st.q, qd=st.qd, tcp_pose=st.tcp_pose, host_stamp_ns=st.host_stamp_ns,
+                         robot_timestamp_s=self._robot_t, safety_status=st.safety_status)
+
+
+def test_trace_rows_log_robot_timestamp_only_when_reported(tmp_path: Path) -> None:
+    kw = dict(config_path=CONFIG, target_x_delta_m=0.01, move_duration_s=0.02, duration_s=0.03,
+              motion_opt_in=True, record_latency=False, dynamics_source="local")
+    stamped = run_x_transport_direct_torque(_StampedDTLink(), output_dir=tmp_path / "a", **kw)  # type: ignore[arg-type]
+    rows = [json.loads(line) for line in stamped.trace_path.read_text().splitlines()]
+    stamps = [r["robot_timestamp_s"] for r in rows]
+    assert stamps and all(isinstance(t, float) for t in stamps) and stamps == sorted(stamps)
+    plain = run_x_transport_direct_torque(_MockDTLink(), output_dir=tmp_path / "b", **kw)  # type: ignore[arg-type]
+    rows = [json.loads(line) for line in plain.trace_path.read_text().splitlines()]
+    assert rows and all("robot_timestamp_s" not in r for r in rows)  # row shape unchanged without a robot clock

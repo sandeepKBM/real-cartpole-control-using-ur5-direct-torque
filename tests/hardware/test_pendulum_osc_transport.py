@@ -484,8 +484,12 @@ def test_artifacts_written_and_loop_runs_live(tmp_path, fk, dyn):
     assert summ["stage"] == "r2_damp" and summ["preflight"]["ok"] and summ["contract_version"] == 1
     row = json.loads((out / "trace.jsonl").read_text().splitlines()[-1])
     for key in ("theta", "thetadot", "phi_up", "phi_sw", "s", "energy_j", "target_x", "target_x_vel",
-                "target_x_accel", "encoder_seq", "encoder_age_ms", "sensor_last_reason", "guard_reasons", "phase"):
+                "target_x_accel", "encoder_seq", "encoder_age_ms", "sensor_last_reason", "guard_reasons", "phase",
+                "robot_timestamp_s"):
         assert key in row, key
+    rows = [json.loads(l) for l in (out / "trace.jsonl").read_text().splitlines()]
+    stamps = [r["robot_timestamp_s"] for r in rows]
+    assert all(isinstance(t, float) for t in stamps) and stamps == sorted(stamps)  # robot clock logged per cycle
 
 
 def test_default_dynamics_and_fk_paths_construct(tmp_path):
