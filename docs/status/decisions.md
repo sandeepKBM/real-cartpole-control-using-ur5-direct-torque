@@ -4,6 +4,9 @@ User rulings, newest first. Only the user's own words count as a ruling.
 
 | date | ruling (user's words / selected option) | replaces |
 |---|---|---|
+| 2026-12-04 | Guards with the delay predictor on: "keep them on" — guards read the MEASURED pendulum state, not the predicted one | — |
+| 2026-12-04 | UR friction compensation: "stay on built in version no need to do for our case for now" — `friction_comp=True` (v1); no v2 per-joint viscous/coulomb scales | — |
+| 2026-12-03 | Catch inner loop: "try both okay" — arm A (gain switch at the LQR handoff) and arm B (one gain set for swing-up and catch), both searched in sim | — |
 | 2026-12-03 | Friction: "Not yet" — keep UR friction_comp only; no controller-side friction compensation for now | — |
 | 2026-12-03 | "Velocity control then torque switch": "Neither for now" — no velocity-reference hold port, no speedL→directTorque switch; Goal 1 keeps position reference | — |
 | 2026-12-03 | Guards: "our guards are too hard and bad ... I want to overhaul in fact delete them" / "and rewrite them" / "they are being a impedance to our development"; group 4 (timing, stale state, connection, e-stop latch, NaN, robot safety status, joint limits, torque clip) "okay" to keep. Path-relative tube guards (Y/Z/orthogonal drift, orientation error, axis-error growth, waypoint jump, drive travel) stop tripping by default (`guard_profile: workspace`); spatial safety = absolute workspace volume in the robot base frame; old tube kept as `guard_profile: legacy_tube` | CLAUDE.md §4 "do not weaken" for the tube guards; 0.03 m drift / 0.25 rad orientation as trip limits |
