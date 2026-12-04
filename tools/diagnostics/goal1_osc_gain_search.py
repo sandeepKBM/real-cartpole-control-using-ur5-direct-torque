@@ -48,6 +48,7 @@ import yaml
 REPO = Path(__file__).resolve().parents[2]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
+from simulation.real_arm_noise import noise_spec_from_args  # noqa: E402
 PY = sys.executable
 GOAL1_Q = [-2.3688, -2.1801, -1.8838, -0.7962, -1.5707963267948966, 0.0206]
 BASE_CONFIG = REPO / "config" / "ur5e_real_pendulum_goal1_osc.yaml"
@@ -98,7 +99,7 @@ def hf_osc_rms(trace: Path, period_s: float = 0.002, half_win: int = 12, win: in
 
 
 def run_cell(cfg_path: Path, dx: float, move_s: float, hold_s: float, out: Path, seed: int,
-             keep_traces: bool = False, delay: int = 0) -> dict:
+             keep_traces: bool = False, delay: int = 0, noise_spec: dict | None = None) -> dict:
     out.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, OMP_NUM_THREADS="1", MKL_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1",
                NUMEXPR_NUM_THREADS="1", MUJOCO_GL="egl")
@@ -108,6 +109,13 @@ def run_cell(cfg_path: Path, dx: float, move_s: float, hold_s: float, out: Path,
            "--duration", str(move_s + hold_s), "--seed", str(seed), "--no-plot", "--output-dir", str(out)]
     if delay:
         cmd += ["--actuation-delay-steps", str(delay), "--enable-tcp-accel-guard", "--tcp-accel-guard-noise-robust"]
+    elif noise_spec is not None:  # the noise episode supplies the delay; the guard stays on as on the real arm
+        cmd += ["--enable-tcp-accel-guard", "--tcp-accel-guard-noise-robust"]
+    if noise_spec is not None:
+        # real-arm noise model (simulation/real_arm_noise.py): noisy/stale observation, delay / wrist gain /
+        # friction drawn per episode. The episode seed is --seed (the run seed) + the spec seed.
+        from simulation.real_arm_noise import noise_spec_to_cli
+        cmd += noise_spec_to_cli({**noise_spec, "seed": int(noise_spec.get("seed", 0)) + int(seed)})
     p = subprocess.run(cmd, cwd=REPO, env=env, capture_output=True, text=True, timeout=1800)
     summaries = sorted(out.glob("**/summary.json"))
     if not summaries:  # rc=1 alone is NOT an error: the rollout exits 1 when a guard fires
@@ -156,7 +164,7 @@ def evaluate(trial_id: int, gains: dict, args_d: dict) -> dict:
                 for sign in (1, -1):
                     dx = sign * mag
                     r = run_cell(cfg_path, dx, move_s, args_d["hold_s"], out / f"d{delay}_dx{dx:+.3f}_T{move_s:g}",
-                                 args_d["seed"], args_d["keep_traces"], delay)
+                                 args_d["seed"], args_d["keep_traces"], delay, args_d.get("noise_spec"))
                     r.update(dx=dx, move_s=move_s)
                     cells.append(r)
                     costs.append(cell_cost(dx, r))
@@ -183,6 +191,8 @@ def transport_main(argv=None) -> int:
     ap.add_argument("--move-durations", type=float, nargs="+", default=[1.0, 3.0])
     ap.add_argument("--hold-s", type=float, default=3.0)
     ap.add_argument("--keep-traces", action="store_true", help="keep per-cell trace.jsonl (~1 MB each)")
+    from simulation.real_arm_noise import add_noise_arguments
+    add_noise_arguments(ap)
     ap.add_argument("--delays", type=int, nargs="+", default=[0],
                     help="actuation delays (control steps) every cell is run at; >0 also enables the sim TCP-accel guard")
     ap.add_argument("--enqueue-config", type=Path, nargs="*", default=[],
@@ -198,7 +208,8 @@ def transport_main(argv=None) -> int:
     log = args.out / "trials.jsonl"
     args_d = {"out": str(args.out), "base_config": str(args.base_config), "diag": not args.no_diag,
               "deltas": args.deltas, "move_durations": args.move_durations, "hold_s": args.hold_s, "seed": args.seed,
-              "keep_traces": args.keep_traces, "delays": args.delays}
+              "keep_traces": args.keep_traces, "delays": args.delays,
+              "noise_spec": noise_spec_from_args(args, default_seed=0)}
     (args.out / "search_args.json").write_text(json.dumps({**args_d, "n_trials": args.n_trials,
                                                           "workers": args.workers, "space": SPACE}, indent=2))
     dists = {k: optuna.distributions.FloatDistribution(lo, hi, log=lg) for k, (lo, hi, lg) in SPACE.items()}
@@ -438,6 +449,23 @@ def make_world(wid: str, seed: int, *, delay: int, latency_ms: float, fs: float,
             "fs": float(fs), "rod_scale": float(rod_scale), "ff": bool(ff)}
 
 
+def attach_noise(worlds: list[dict], spec: dict | None) -> list[dict]:
+    """Opt-in real-arm noise (simulation/real_arm_noise.py) on every world. The noise episode then OWNS the
+    actuation delay and the friction scale (world delay -> 0 so the drawn delay is used, world fs -> 1.0 so the
+    friction scale is not drawn twice); the encoder latency / rod scale / ff of the world stay. The episode
+    seed is the spec seed + the world seed (distinct per world, reproducible). ``None`` -> unchanged."""
+    if spec is None:
+        return worlds
+    out = []
+    for w in worlds:
+        w = dict(w)
+        w["noise"] = {**spec, "seed": int(spec.get("seed", 0)) + int(w["seed"])}
+        w["delay"] = 0
+        w["fs"] = 1.0
+        out.append(w)
+    return out
+
+
 def random_worlds(n: int, base_seed: int, *, delay: int, latency_ms=None, fs=None, ff=None,
                   prefix: str = "v") -> list[dict]:
     """``n`` worlds with sim seeds base_seed..base_seed+n-1. Unfixed factors are drawn per world
@@ -615,6 +643,18 @@ def run_world(p: dict, world: dict, *, cfg_dir: Path, hold_s: float = HOLD_S, du
     jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "/pendulum_hinge")
     padr = int(model.jnt_qposadr[jid])
     buf = {"q": [], "qd": [], "pos": [], "rotvec": [], "jac": [], "theta": []}
+    noisy = bool(world.get("noise"))
+    # With noise on, the production-monitor replay below must read what the real guards read: the OBSERVED
+    # (noisy / deadbanded / stale, TCP = FK of noisy q) state, one sample per executed control tick. The truth
+    # buffer above is kept for the physical floor-clearance check.
+    obs_buf = {"q": [], "qd": [], "pos": [], "rotvec": [], "jac": []}
+
+    def obs_hook(st):
+        obs_buf["q"].append(np.array(st.q, dtype=float)); obs_buf["qd"].append(np.array(st.qd, dtype=float))
+        obs_buf["pos"].append(np.array(st.ee_pos, dtype=float))
+        obs_buf["rotvec"].append(g1sim._rotvec_from_quat_wxyz(st.ee_quat))
+        obs_buf["jac"].append(np.array(st.jacobian, dtype=float))
+
     orig = g1sim.build_mujoco_state
 
     def recording_build_state(model_, data_, *a, **kw):
@@ -636,14 +676,15 @@ def run_world(p: dict, world: dict, *, cfg_dir: Path, hold_s: float = HOLD_S, du
             duration_s=float(duration_s), hold_s=float(hold_s), s_switch=float(b["switch"]["s_switch"]),
             phi_switch_max_rad=float(b["switch"]["phi_switch_max_rad"]), v_max=float(b["lqr"]["v_max"]),
             encoder=_encoder(world["latency_ms"]), seed=int(world["seed"]),
-            actuation_delay_steps=int(world["delay"]), guard_profile="workspace", cascade_constants=cc)
+            actuation_delay_steps=int(world["delay"]), guard_profile="workspace", cascade_constants=cc,
+            **({"noise": world["noise"], "observed_state_hook": obs_hook} if noisy else {}))
     finally:
         g1sim.build_mujoco_state = orig
     with contextlib.suppress(Exception):
         r.pop("history", None)
     series = {k: np.asarray(v) for k, v in buf.items()}
     limits, env = stage_move_limits()
-    rep = replay_rate_guards(series, limits)
+    rep = replay_rate_guards({k: np.asarray(v) for k, v in obs_buf.items()} if noisy else series, limits)
     pend_sec = yaml.safe_load(MODELRATE.read_text()).get("pendulum")
     fc = floor_clearance(series, pend_sec)
     inv = float(rig["inverted_angle"])
@@ -759,8 +800,9 @@ def _run_transport_task(task: dict) -> dict:
     p = task["params"]
     out = Path(task["cfg_dir"]).parent / "transport_cells" / task["task_id"]
     cfg = write_catch_config(p, False, Path(task["cfg_dir"]) / f"{params_key({k: p[k] for k in (*INNER_GAIN_KEYS, 'diag')})}_ff0.yaml")
+    nz = task.get("noise")
     r = run_cell(cfg, task["dx"], task["move_s"], TRANSPORT_TERM_HOLD_S, out, 0, keep_traces=False,
-                 delay=TRANSPORT_TERM_DELAY)
+                 delay=(0 if nz else TRANSPORT_TERM_DELAY), noise_spec=nz)
     r.update(dx=task["dx"], move_s=task["move_s"], kind="transport")
     r["tcost"] = transport_cell_cost(r)
     return r
@@ -911,9 +953,13 @@ def make_tasks(p: dict, worlds: list[dict], *, cfg_dir: Path, hold_s: float, dur
 
 # ------------------------------- search ---------------------------------------------
 
+ACTIVE_NOISE_SPEC: dict | None = None   # set by catch_main from --noise-*; None = off (bit-identical)
+
+
 def transport_tasks(p: dict, cfg_dir: Path) -> list[dict]:
     return [{"kind": "transport", "task_id": f"{params_key(p)}_xport{dx:+.3f}_T{m:g}", "params": p,
-             "cfg_dir": str(cfg_dir), "dx": dx, "move_s": m} for dx, m in TRANSPORT_TERM_CELLS]
+             "cfg_dir": str(cfg_dir), "dx": dx, "move_s": m,
+             **({"noise": ACTIVE_NOISE_SPEC} if ACTIVE_NOISE_SPEC else {})} for dx, m in TRANSPORT_TERM_CELLS]
 
 
 def evaluate_population(pop, *, backend, worlds, cfg_dir: Path, hold_s: float, race_n: int = 4,
@@ -961,7 +1007,7 @@ def cmd_catch_search(a) -> int:
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     backend = make_backend(a.backend)
-    worlds = search_worlds()
+    worlds = attach_noise(search_worlds(), ACTIVE_NOISE_SPEC)
     bounds = de_bounds()
     ndim = len(bounds)
     npop = a.popsize * ndim
@@ -1081,7 +1127,7 @@ def clopper_pearson(k: int, n: int, alpha: float = 0.05) -> tuple[float, float]:
 
 def cmd_catch_probe(a) -> int:
     backend = make_backend(a.backend)
-    worlds = search_worlds()[: a.n_worlds]
+    worlds = attach_noise(search_worlds()[: a.n_worlds], ACTIVE_NOISE_SPEC)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     rows = {}
@@ -1135,7 +1181,7 @@ def cmd_catch_validate(a) -> int:
     backend = make_backend(a.backend)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    suites = validation_suites(a.n)
+    suites = {k: attach_noise(v, ACTIVE_NOISE_SPEC) for k, v in validation_suites(a.n).items()}
     names = a.suites or list(suites)
     tasks, index = [], {}
     for name in names:
@@ -1218,7 +1264,9 @@ def cmd_catch_transport(a) -> int:
                 for move_s in a.move_durations:
                     for dx in (0.05, -0.05):
                         cdir = out / name / f"d{delay}_dx{dx:+.3f}_T{move_s:g}"
-                        r = run_cell(cfg, dx, move_s, a.hold_s, cdir, 0, keep_traces=True, delay=delay)
+                        r = run_cell(cfg, dx, move_s, a.hold_s, cdir, 0, keep_traces=True,
+                                     delay=(0 if ACTIVE_NOISE_SPEC else delay),
+                                     noise_spec=ACTIVE_NOISE_SPEC)
                         tr = sorted(cdir.glob("**/trace.jsonl"))
                         r["settle_s"] = transport_settle_s(tr[-1], move_s, r.get("achieved_x_delta_m") or dx) if tr else None
                         r["settle_to_target_s"] = transport_settle_s(tr[-1], move_s, dx) if tr else None
@@ -1365,7 +1413,12 @@ def catch_main(argv) -> int:
     wr.add_argument("--search-dir", required=True)
     wr.add_argument("--base", choices=["tuned_v2", "modelrate"], default="tuned_v2")
     wr.add_argument("--note", action="append", default=[], help="extra header comment line (repeatable)")
+    from simulation.real_arm_noise import add_noise_arguments
+    for sp in (s, pr, v, t):
+        add_noise_arguments(sp)
     a = ap.parse_args(argv)
+    global ACTIVE_NOISE_SPEC
+    ACTIVE_NOISE_SPEC = noise_spec_from_args(a, default_seed=0) if hasattr(a, "noise_level") else None
     return {"catch-search": cmd_catch_search, "catch-probe": cmd_catch_probe, "catch-worker": cmd_catch_worker,
             "catch-validate": cmd_catch_validate, "catch-transport": cmd_catch_transport,
             "catch-write": cmd_catch_write}[a.cmd](a)

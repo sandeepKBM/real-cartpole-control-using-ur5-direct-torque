@@ -1,0 +1,535 @@
+{
+ "schema": "real_noise_model/v1",
+ "created": "2026-12-04",
+ "how_to_use": "Per quantity: 'realistic' = typical real level, 'worst' = worst observed in our logs. Tags: MEASURED (direct from logs), MODEL (derived through a stated model), ASSUMED (no data). Units are SI (rad, rad/s, m, s, Nm) unless the key says otherwise.",
+ "joint_order": [
+  "shoulder_pan",
+  "shoulder_lift",
+  "elbow",
+  "wrist_1",
+  "wrist_2",
+  "wrist_3"
+ ],
+ "joint_position_noise": {
+  "tag": "MEASURED",
+  "distribution": "normal, white (flat PSD 1-125 Hz, lag-1 autocorr |r|<0.04), independent across joints (|corr|<0.04), no tones",
+  "std_rad": {
+   "realistic": {
+    "shoulder_pan": 1.624429258000161e-05,
+    "shoulder_lift": 1.287245352467843e-05,
+    "elbow": 1.6381708610106934e-05,
+    "wrist_1": 1.1000819656896936e-05,
+    "wrist_2": 1.1181191449790129e-05,
+    "wrist_3": 1.3735259706301425e-05
+   },
+   "worst": {
+    "shoulder_pan": 1.6947860916818248e-05,
+    "shoulder_lift": 1.4214736002278274e-05,
+    "elbow": 1.771658902170701e-05,
+    "wrist_1": 1.1120062143470977e-05,
+    "wrist_2": 1.1434829643669761e-05,
+    "wrist_3": 1.3898729424363263e-05
+   }
+  },
+  "quantization_step_rad": {
+   "shoulder_pan": 3.337860107421875e-06,
+   "shoulder_lift": 3.516674041748047e-06,
+   "elbow": 3.5762786865234375e-06,
+   "wrist_1": 3.5837292671203613e-06,
+   "wrist_2": 3.598630428314209e-06,
+   "wrist_3": 3.6638230085372925e-06
+  },
+  "apply_to": "q reported to the controller each cycle (not to the plant). Not reflected in qd (see joint_velocity).",
+  "source": [
+   "outputs/real_pendulum/state_noise_goal1_still.jsonl",
+   "outputs/hardware_state_noise/capture_20260728_154018.jsonl",
+   "outputs/hardware_state_noise/capture_20260728_161326.jsonl"
+  ],
+  "n": 14361
+ },
+ "joint_velocity": {
+  "tag": "MEASURED",
+  "at_rest": "exactly 0.0 on 100% of samples at all three still poses (RTDE actual_qd is NOT d(q)/dt of the noisy q)",
+  "deadband": "qd is reported as 0 / denormal (<1e-20) for a joint whose true speed is below ~1-2 mrad/s; see qd_exact_zero_frac_when_true_speed_0p5_to_2_mradps in analysis_details.json",
+  "lag_cycles_vs_smoothed_dq_dt": {
+   "shoulder_pan": 0.0,
+   "shoulder_lift": 0.0,
+   "elbow": 1.0,
+   "wrist_1": -1.0,
+   "wrist_2": -2.0,
+   "wrist_3": 0.0
+  },
+  "gain_vs_smoothed_dq_dt": {
+   "shoulder_pan": 1.0004557664694003,
+   "shoulder_lift": 0.9991507303786049,
+   "elbow": 0.9996381575599066,
+   "wrist_1": 0.9467013856603759,
+   "wrist_2": 1.0247162923310085,
+   "wrist_3": 0.9962316973440077
+  },
+  "hf_rms_radps_on_clean_real_moves": {
+   "p50": 0.0002714799170256059,
+   "p99": 0.001293844456938986,
+   "p99.9": 0.0015124240185949154,
+   "p100": 0.0019854509083005573,
+   "n": 183757
+  },
+  "sim_recipe": "qd_reported = 0 if |qd_true| < deadband_radps else qd_true + N(0, hf_std); deadband_radps ~ 0.0015 (MODEL), hf_std ~ 1e-4 rad/s (MODEL, from the clean-move hf-RMS p50)",
+  "deadband_radps": {
+   "realistic": 0.0015,
+   "worst": 0.004,
+   "tag": "MODEL",
+   "basis": "speed at which >=50 % of reports are exactly 0: ~1-2 mrad/s (pan, wrists), ~0.5 mrad/s (lift); <10 % zero above 4-8 mrad/s"
+  },
+  "white_std_radps": {
+   "realistic": 0.0001,
+   "worst": 0.0015124240185949154,
+   "tag": "MODEL"
+  },
+  "source": "outputs/hardware_transport_remote/hardware_transport/direct_torque_*/trace.jsonl + outputs/real_pendulum/xport_*"
+ },
+ "tcp_pose_noise": {
+  "tag": "MEASURED",
+  "pos_std_m": {
+   "realistic": 7.744533836493908e-06,
+   "worst_axis": 1.0968479113624277e-05
+  },
+  "rot_std_rad": {
+   "realistic": 2.152997034439787e-05,
+   "worst_axis": 3.117613013434601e-05
+  },
+  "note": "tcp_pose noise is consistent with FK of the q noise (see analysis_details rest_noise.*.tcp_minus_fk_resid_std_m): generate it from noisy q, not independently.",
+  "source": [
+   "outputs/real_pendulum/state_noise_goal1_still.jsonl",
+   "outputs/hardware_state_noise/capture_20260728_154018.jsonl",
+   "outputs/hardware_state_noise/capture_20260728_161326.jsonl"
+  ]
+ },
+ "control_period": {
+  "tag": "MEASURED",
+  "nominal_s": 0.002,
+  "loop": "host sleep-based fixed deadline grid, not synchronised to the robot clock",
+  "distribution": "empirical percentiles (ms) of 2 ms + lateness_i - lateness_{i-1}",
+  "percentiles_ms": {
+   "p0.01": 1.7318579326,
+   "p0.1": 1.7881320059999999,
+   "p1": 1.81439766,
+   "p50": 2.000608,
+   "p99": 2.18087578,
+   "p99.9": 2.208341014000007,
+   "p99.99": 2.3644658967999557,
+   "p100": 14.302944,
+   "n": 292523
+  },
+  "lateness_ms": {
+   "p50": 0.238342,
+   "p90": 0.35504220000000003,
+   "p99": 0.4285526799999999,
+   "p99.9": 0.461618928000001,
+   "p99.99": 0.5469595461999993,
+   "p100": 12.416342,
+   "n": 292639
+  },
+  "p_lateness_gt_ms": {
+   "0.5": 0.00015719025830460056,
+   "1.0": 2.392025669852617e-05,
+   "2.0": 6.8343590567217626e-06,
+   "3.0": 6.8343590567217626e-06,
+   "5.0": 6.8343590567217626e-06
+  },
+  "source": "outputs/hardware_transport_remote/hardware_transport/direct_torque_*/trace.jsonl (lateness_ms)",
+  "n": 292639
+ },
+ "state_read": {
+  "tag": "MEASURED",
+  "p_repeated_sample_per_cycle": {
+   "realistic": 0.0024184421531844363,
+   "worst": 0.25396825396825395
+  },
+  "p_skipped_robot_sample_per_cycle": {
+   "realistic": 0.047948272174782904,
+   "worst": 0.06111228589553817
+  },
+  "max_consecutive_repeats": 4,
+  "robot_timestamp_repeat_is_not_stale": "when robot_timestamp repeats, q still changed on most of those reads (see analysis_details); detect staleness from the data, not the timestamp",
+  "startup_stale_trips": {
+   "direct_torque": {
+    "other": 78,
+    "deadline_overrun": 3,
+    "stale_state": 11,
+    "duration_complete": 44
+   },
+   "position": {
+    "other": 20,
+    "duration_complete": 11
+   },
+   "servo_move": {
+    "other": 2,
+    "stale_state": 2
+   }
+  },
+  "source": [
+   "outputs/real_pendulum/state_noise_goal1_still.jsonl",
+   "outputs/hardware_state_noise/capture_20260728_154018.jsonl",
+   "outputs/hardware_state_noise/capture_20260728_161326.jsonl",
+   "direct_torque traces (all-6-q-identical rows)"
+  ]
+ },
+ "actuation": {
+  "delay": {
+   "tag": "MEASURED (one self-excited event) + MODEL (mapping to sim steps)",
+   "forward_path_lag_ms_at_oscillation": {
+    "wrist_1": 8.530341418077539,
+    "wrist_2": 8.1695280378114
+   },
+   "sim_actuation_delay_steps": {
+    "realistic": 3,
+    "worst": 4,
+    "note": "MODEL: measured wrist forward-path lag 7.6-8.5 ms (31-35 Hz bins) = d*2 ms + ~1 ms zero-order hold; d=3 -> ~7 ms, d=4 -> ~9 ms. Loop model reproduces 30-36 Hz growth for tuned_v1 at d=3-4."
+   },
+   "distribution": "NOT IDENTIFIABLE from the logs (closed loop, no external excitation above ~5 Hz); only the tuned_v1 oscillation gives a usable estimate",
+   "source": "outputs/real_pendulum/xport_tunedv1_p05"
+  },
+  "torque_to_accel_gain_vs_model": {
+   "tag": "MEASURED (one event, 31-35 Hz)",
+   "wrist_1": 0.4918278671338242,
+   "wrist_2": 0.432567519721676,
+   "note": "measured |qdd| / |M^-1 tau| of the local model (no pendulum payload in the model). <1 means the real wrist accelerates less than the model predicts (payload inertia / torque gain).",
+   "sim_recipe": "multiply applied wrist torque by U(0.45, 1.0) or add the pendulum payload inertia to the wrist bodies; shoulder/elbow not identified"
+  },
+  "torque_ripple": {
+   "tag": "NOT AVAILABLE",
+   "note": "no actual_current / actual_joint_torques logged"
+  }
+ },
+ "oscillatory_mode": {
+  "tag": "MEASURED + MODEL",
+  "observed": {
+   "config": "config/ur5e_real_pendulum_goal1_osc_tuned_v1.yaml",
+   "freq_hz": 32.25806451612903,
+   "sigma_per_s": 17.655278061046218,
+   "zeta": -0.08710766802739937,
+   "joints": "wrist_1, wrist_2 dominant; shoulder_lift, elbow coupled",
+   "tcp_band_amplitude": {
+    "vx_mps": 0.006440477984058977,
+    "vy_mps": 0.0052910046569484845,
+    "vz_mps": 0.03487240337131474,
+    "wx_radps": 0.09606592284888889,
+    "wy_radps": 0.1068776967803327,
+    "wz_radps": 0.0012977363027963128,
+    "linear_accel_peak_mps2": 8.243867357337107
+   }
+  },
+  "kind": "control-loop instability (delay x joint/rotational damping), not a structural resonance; see report",
+  "sim_recipe": "reproduce with actuation_delay_steps>=3; no extra structural mode needs to be injected"
+ },
+ "friction_residual_after_firmware_comp": {
+  "tag": "MEASURED (residual = M(q)(qdd_pred - qdd_meas), local model, includes model error)",
+  "per_joint": {
+   "shoulder_pan": {
+    "n_groups_fit_r2_gt_0p3": 0,
+    "n_groups_fit": 0,
+    "coulomb_nm": {
+     "n": 0
+    },
+    "viscous_nm_s_per_rad": {
+     "n": 0
+    },
+    "r2": {
+     "n": 0
+    },
+    "fits": [],
+    "held_without_moving_p99_abs_tau_nm": {
+     "p10": 0.809144936827106,
+     "p50": 1.3237658098922636,
+     "p90": 1.8038161396822874,
+     "p100": 6.614298560304459,
+     "n": 45
+    }
+   },
+   "shoulder_lift": {
+    "n_groups_fit_r2_gt_0p3": 4,
+    "n_groups_fit": 4,
+    "coulomb_nm": {
+     "p0": 6.341056358446868,
+     "p50": 6.454207573029789,
+     "p100": 6.470680882826018,
+     "n": 4
+    },
+    "viscous_nm_s_per_rad": {
+     "p0": -8.521130053670689,
+     "p50": -0.29047976505645545,
+     "p100": 2.640761524644828,
+     "n": 4
+    },
+    "r2": {
+     "p0": 0.9605510253908901,
+     "p50": 0.9789233323483866,
+     "p100": 0.9869430380467821,
+     "n": 4
+    },
+    "fits": [
+     {
+      "coulomb_nm": 6.455759426424888,
+      "viscous_nm_s_per_rad": -8.521130053670689,
+      "offset_nm": -0.10220331385153786,
+      "r2": 0.9825639669508754,
+      "n": 676,
+      "config": "ur5e_mujoco_torque_osc_tuned_wrist_orient_friction_ff.yaml",
+      "n_runs": 3
+     },
+     {
+      "coulomb_nm": 6.470680882826018,
+      "viscous_nm_s_per_rad": -3.141278862044123,
+      "offset_nm": 0.13406865874416884,
+      "r2": 0.9869430380467821,
+      "n": 11964,
+      "config": "ur5e_mujoco_torque_osc_tuned_split_base_wrist.yaml",
+      "n_runs": 12
+     },
+     {
+      "coulomb_nm": 6.341056358446868,
+      "viscous_nm_s_per_rad": 2.640761524644828,
+      "offset_nm": 0.17016315187261152,
+      "r2": 0.9752826977458978,
+      "n": 13730,
+      "config": "ur5e_mujoco_torque_osc_tuned_wrist_orient_friction_ff.yaml",
+      "n_runs": 13
+     },
+     {
+      "coulomb_nm": 6.452655719634691,
+      "viscous_nm_s_per_rad": 2.5603193319312116,
+      "offset_nm": 0.032844738189626334,
+      "r2": 0.9605510253908901,
+      "n": 20991,
+      "config": "ur5e_mujoco_torque_osc_tuned_wrist_orient_friction_ff_calibrated.yaml",
+      "n_runs": 12
+     }
+    ],
+    "held_without_moving_p99_abs_tau_nm": {
+     "p10": 3.0472984273228474,
+     "p50": 5.433167743816034,
+     "p90": 6.034121014399309,
+     "p100": 6.741886255268987,
+     "n": 40
+    }
+   },
+   "elbow": {
+    "n_groups_fit_r2_gt_0p3": 0,
+    "n_groups_fit": 0,
+    "coulomb_nm": {
+     "n": 0
+    },
+    "viscous_nm_s_per_rad": {
+     "n": 0
+    },
+    "r2": {
+     "n": 0
+    },
+    "fits": [],
+    "held_without_moving_p99_abs_tau_nm": {
+     "p10": 1.7205317174182486,
+     "p50": 2.667802587594173,
+     "p90": 4.2843364768323555,
+     "p100": 4.508072853930057,
+     "n": 44
+    }
+   },
+   "wrist_1": {
+    "n_groups_fit_r2_gt_0p3": 0,
+    "n_groups_fit": 1,
+    "coulomb_nm": {
+     "n": 0
+    },
+    "viscous_nm_s_per_rad": {
+     "n": 0
+    },
+    "r2": {
+     "n": 0
+    },
+    "fits": [],
+    "held_without_moving_p99_abs_tau_nm": {
+     "p10": 0.3146119612797548,
+     "p50": 0.5582783390888801,
+     "p90": 0.9168930482939222,
+     "p100": 0.9655188799611932,
+     "n": 45
+    }
+   },
+   "wrist_2": {
+    "n_groups_fit_r2_gt_0p3": 0,
+    "n_groups_fit": 0,
+    "coulomb_nm": {
+     "n": 0
+    },
+    "viscous_nm_s_per_rad": {
+     "n": 0
+    },
+    "r2": {
+     "n": 0
+    },
+    "fits": [],
+    "held_without_moving_p99_abs_tau_nm": {
+     "p10": 0.0019120319508796832,
+     "p50": 0.1536051751661696,
+     "p90": 0.33235953789619516,
+     "p100": 0.6152083208946326,
+     "n": 45
+    }
+   },
+   "wrist_3": {
+    "n_groups_fit_r2_gt_0p3": 0,
+    "n_groups_fit": 1,
+    "coulomb_nm": {
+     "n": 0
+    },
+    "viscous_nm_s_per_rad": {
+     "n": 0
+    },
+    "r2": {
+     "n": 0
+    },
+    "fits": [],
+    "held_without_moving_p99_abs_tau_nm": {
+     "p10": 0.28141462400816736,
+     "p50": 0.4216687733582878,
+     "p90": 0.8022990433861167,
+     "p100": 0.8561685190572056,
+     "n": 45
+    }
+   }
+  },
+  "hold": {
+   "n_runs": 45,
+   "achieved_frac": {
+    "p0": 0.06043558060696563,
+    "p10": 0.5676520201621009,
+    "p50": 0.9250947866030075,
+    "p90": 0.952984095958696,
+    "p100": 0.954047133913525,
+    "n": 44
+   },
+   "final_x_err_m": {
+    "p50": 0.009395644193930353,
+    "p90": 0.011690066508617846,
+    "p100": 0.022100688462750262,
+    "n": 45
+   },
+   "creep_x_mps": {
+    "p50": 3.640096518842324e-05,
+    "p90": 0.00010121839074499324,
+    "p100": 0.0028973846129422666,
+    "n": 45
+   }
+  },
+  "note": "real runs use directTorque(friction_comp=True): this is what remains after UR firmware compensation"
+ },
+ "pendulum_encoder": {
+  "tag": "NOT AVAILABLE",
+  "note": "no saved AMT22 sample logs in the repo or downloads (bench numbers only in docs/hardware/PENDULUM_ENCODER.md: 1.000 ms mean period, p99 1.001, max 1.002 ms, 0/9910 lost; 14-bit)"
+ },
+ "loop_model_summary": {
+  "base_goal1_osc": {
+   "diag_D_nm_s_per_rad": [
+    29.278478383844593,
+    29.84950427440122,
+    17.26530718846625,
+    5.52447335740866,
+    5.08085670865776,
+    5.148433929482137
+   ],
+   "diag_K_nm_per_rad": [
+    178.7395273460744,
+    153.83571659354425,
+    81.52333555721422,
+    1.6233166245630877,
+    -0.0877172722835573,
+    5.392278099397026e-12
+   ],
+   "diag_M_kgm2": [
+    1.563753443668893,
+    1.7900004842733046,
+    0.713554503415985,
+    0.12042277569847977,
+    0.10341817569855173,
+    0.10013213400000001
+   ],
+   "diag_D_over_M_per_s": [
+    18.723206335617178,
+    16.675696200450677,
+    24.19619959766548,
+    45.87565205473338,
+    49.12924323348813,
+    51.416400747857196
+   ]
+  },
+  "tuned_v1": {
+   "diag_D_nm_s_per_rad": [
+    63.409680654147806,
+    208.134768014637,
+    92.73441886176701,
+    46.71298894508185,
+    45.55551598749383,
+    36.576512801011994
+   ],
+   "diag_K_nm_per_rad": [
+    1845.0782828456756,
+    3521.765457303221,
+    1456.4376539570112,
+    155.02825608510545,
+    42.410897086602894,
+    -6.744726892386415
+   ],
+   "diag_M_kgm2": [
+    1.563753443668893,
+    1.7900004842733046,
+    0.713554503415985,
+    0.12042277569847977,
+    0.10341817569855173,
+    0.10013213400000001
+   ],
+   "diag_D_over_M_per_s": [
+    40.5496665160816,
+    116.27637525424161,
+    129.9612270931252,
+    387.90825634217265,
+    440.49815885634297,
+    365.28246567692236
+   ]
+  },
+  "tuned_v2": {
+   "diag_D_nm_s_per_rad": [
+    37.47534046068485,
+    59.83711211313155,
+    33.48119492083987,
+    15.849846287617533,
+    14.313095175239813,
+    11.986944263922096
+   ],
+   "diag_K_nm_per_rad": [
+    2666.532876710588,
+    3442.645232962111,
+    1445.2145132151716,
+    156.15643981518505,
+    50.163000336387064,
+    -4.032690883346293
+   ],
+   "diag_M_kgm2": [
+    1.563753443668893,
+    1.7900004842733046,
+    0.713554503415985,
+    0.12042277569847977,
+    0.10341817569855173,
+    0.10013213400000001
+   ],
+   "diag_D_over_M_per_s": [
+    23.96499308277132,
+    33.42854520926229,
+    46.921706415636116,
+    131.61834375337043,
+    138.4001900880587,
+    119.71126335849483
+   ]
+  }
+ }
+}

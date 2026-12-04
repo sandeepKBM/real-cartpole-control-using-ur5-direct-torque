@@ -131,6 +131,25 @@ def decode(x) -> dict:
     }
 
 
+NOISE_SPEC: dict | None = None   # real-arm noise model spec (simulation/real_arm_noise.py); None = off
+
+
+def set_noise_spec(spec: dict | None) -> None:
+    global NOISE_SPEC
+    NOISE_SPEC = spec
+
+
+def _attach_noise(scens: list[dict]) -> list[dict]:
+    """Opt-in real-arm noise on every scenario. The episode then OWNS the actuation delay and the friction
+    scale (scenario delay -> 0 so the drawn delay is used, fric -> 1.0 so friction is not drawn twice); the
+    episode seed is the spec seed + the scenario seed. The spec rides in the scenario dict, so spawned pool
+    workers and the world.json resume check both see it."""
+    if NOISE_SPEC is None:
+        return scens
+    return [dict(s, noise={**NOISE_SPEC, "seed": int(NOISE_SPEC.get("seed", 0)) + int(s["seed"])},
+                 delay=0, fric=1.0) for s in scens]
+
+
 def make_scenarios(n: int, rng_seed: int, seed_base: int, *, delay5_frac: float = 0.25) -> list[dict]:
     """Seeded randomized conditions. delay / friction scale / friction_ff are BALANCED (exact
     shares, shuffled); latency U{2..8} ms integers and rod scale U[0.95, 1.05] drawn."""
@@ -141,9 +160,9 @@ def make_scenarios(n: int, rng_seed: int, seed_base: int, *, delay5_frac: float 
     ffw = rng.permutation([bool(i % 2) for i in range(n)])
     lat = rng.integers(2, 9, size=n)
     rod = rng.uniform(0.95, 1.05, size=n)
-    return [{"id": i, "seed": int(seed_base + i), "delay": int(delays[i]),
-             "latency_ms": float(lat[i]), "fric": float(fric[i]), "rod": float(rod[i]),
-             "ffw": bool(ffw[i])} for i in range(n)]
+    return _attach_noise([{"id": i, "seed": int(seed_base + i), "delay": int(delays[i]),
+                           "latency_ms": float(lat[i]), "fric": float(fric[i]), "rod": float(rod[i]),
+                           "ffw": bool(ffw[i])} for i in range(n)])
 
 
 def search_scenarios() -> list[dict]:
@@ -183,6 +202,8 @@ def scenario_job(scen: dict, *, hold_s: float = HOLD_S, duration_s: float = DURA
                controller_overrides=({"friction_feedforward": True} if scen["ffw"] else None),
                extra_metrics=True, fall_abort_rad=FALL_ABORT_RAD,
                K=list(WP6_K), lqr_a_max=WP6_A_MAX)
+    if scen.get("noise"):
+        job["noise"] = scen["noise"]
     if rate_guard:
         job["rate_guard"] = {"config": str(MODELRATE), "stage": STAGE}
     if decoded is not None:
@@ -736,7 +757,11 @@ def main(argv=None) -> int:
     s3.add_argument("--winner", type=Path, required=True)
     s3.add_argument("--out", type=Path, required=True)
     s3.add_argument("--header", default="")
+    from simulation.real_arm_noise import add_noise_arguments, noise_spec_from_args
+    for sp in (s0, s1, s2):
+        add_noise_arguments(sp)
     a = p.parse_args(argv)
+    set_noise_spec(noise_spec_from_args(a, default_seed=0) if hasattr(a, "noise_level") else None)
     if a.cmd == "smoke":
         return cmd_smoke(a)
     if a.cmd == "search":

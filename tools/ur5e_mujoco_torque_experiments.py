@@ -51,6 +51,9 @@ from simulation.ur5e_mujoco_torque import (  # noqa: E402
     x_profile_accel,
     x_profile_target,
 )
+from simulation.real_arm_noise import (  # noqa: E402
+    RealArmNoise, episode_from_spec, graft_observation, make_fk, noise_spec_from_args,
+)
 from transport_metrics import compute_valid_move_hold_metrics, controller_gain_summary, summarize_move_hold_trace, summarize_residual_torque_trace, summarize_transport_trace  # noqa: E402
 
 
@@ -331,6 +334,16 @@ def parse_args() -> argparse.Namespace:
             "(after --safety-profile), else workspace. Recorded in summary.json."
         ),
     )
+    from simulation.real_arm_noise import add_noise_arguments
+    add_noise_arguments(p, include_seed=False)  # --noise-seed above doubles as the episode seed
+    p.add_argument(
+        "--rate-guard-config", type=Path, default=None,
+        help=("Opt-in: replay the PRODUCTION hardware.safety.CartesianMoveMonitor in-loop with the move limits of "
+              "this real-pendulum config's envelope (--rate-guard-stage), on the OBSERVED state (noisy / stale "
+              "when --noise-level is set), sim clock. A trip ends the run (never loosened). Default off."),
+    )
+    p.add_argument("--rate-guard-stage", default="r1_shadow",
+                   help="envelope stage of --rate-guard-config (r1_shadow|r2_damp|r3_catch|r3_flip_hold)")
     return p.parse_args()
 
 
@@ -870,6 +883,18 @@ def run() -> int:
             # whole point is testing against a worse PLANT, not a worse
             # sensor.
             model.dof_frictionloss[:] = model.dof_frictionloss * friction_multiplier
+        nrt = None
+        noise_spec = noise_spec_from_args(args, default_seed=int(args.seed)) if hasattr(args, "noise_level") else None
+        if noise_spec is not None:
+            if q_noise_std > 0.0 or qd_noise_std > 0.0 or telemetry_duplicate_prob > 0.0 or state_delay_steps > 0 \
+                    or torque_noise_std > 0.0:
+                raise SystemExit("--noise-level conflicts with the legacy --q-noise-std-rad / --qd-noise-std-radps / "
+                                 "--telemetry-duplicate-prob / --state-delay-steps / --torque-noise-std-nm proxies")
+            _has_payload = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "/pendulum_rod") >= 0
+            noise_ep = episode_from_spec(noise_spec, plant_has_payload=_has_payload)
+            model.dof_frictionloss[:6] = (model.dof_frictionloss[:6] * float(noise_ep.friction_scale)
+                                          * np.asarray(noise_ep.friction_scale_joints, float))
+            model.dof_damping[:6] = model.dof_damping[:6] * np.asarray(noise_ep.damping_scale_joints, float)
         # Reused by every build_mujoco_state()/build_initial_state_and_adapter()
         # call below with gravity_compensation active, instead of letting
         # compute_gravity_torque allocate a brand new mujoco.MjData (plus a
@@ -962,6 +987,20 @@ def run() -> int:
         gravity_scratch_data=gravity_scratch,
     )
     adapter.actuation_delay_steps = max(int(args.actuation_delay_steps), 0)
+    if noise_spec is not None:
+        if adapter.actuation_delay_steps == 0:
+            adapter.actuation_delay_steps = int(noise_ep.delay_steps)
+        nrt = RealArmNoise(noise_ep, fk=make_fk(model, site_id, joint_ids))
+        summary["actuation_delay_steps"] = int(adapter.actuation_delay_steps)
+        summary["noise"] = {"level": noise_spec["level"], "seed": noise_spec["seed"]}
+    rguard = None
+    if args.rate_guard_config is not None:
+        from tools.diagnostics.pendulum_goal1_cascade_sim import SimRateGuard, stage_rate_limits
+        rguard = SimRateGuard(stage_rate_limits(args.rate_guard_config, args.rate_guard_stage), state0=state0)
+        summary["rate_guard"] = {"config": str(args.rate_guard_config), "stage": str(args.rate_guard_stage)}
+    obs_pending = None
+    late_hold_left = 0
+    last_plant_tau = None
     summary["control_period_s"] = float(model.opt.timestep)
     dt = float(model.opt.timestep)
     steps = max(1, int(np.ceil(float(args.duration) / max(dt, 1e-9))))
@@ -1012,6 +1051,15 @@ def run() -> int:
 
     with JsonlTraceWriter(trace_path) as trace_writer:
         for step_idx in range(steps):
+            if late_hold_left > 0:
+                # late control cycle: previous torque stays applied, no state read / control / guard tick
+                late_hold_left -= 1
+                if rguard is not None:
+                    rguard.skip_ticks(1)
+                data.ctrl[:6] = last_plant_tau
+                mujoco.mj_step(model, data)
+                obs_pending = None
+                continue
             # The reference is generated along the SELECTED transport axis:
             # seeded from that axis' own start value and written into that
             # component of target_ee_pos/target_ee_vel. For the default
@@ -1114,6 +1162,11 @@ def run() -> int:
                     q=controller_state.q + (noise_rng.normal(0.0, q_noise_std, size=6) if q_noise_std > 0.0 else 0.0),
                     qd=controller_state.qd + (noise_rng.normal(0.0, qd_noise_std, size=6) if qd_noise_std > 0.0 else 0.0),
                 )
+            if nrt is not None:
+                # one sample per tick: the one the guards read after the previous step (stale / noisy), or a
+                # fresh one on the first tick / after a late-cycle hold
+                controller_state = (graft_observation(pre_state, obs_pending) if obs_pending is not None
+                                    else nrt.observe(pre_state))
             last_delivered_controller_state = controller_state
             if state_delay_steps > 0:
                 state_delay_fifo.append(controller_state)
@@ -1152,6 +1205,10 @@ def run() -> int:
             # this is a plant realism addition, not a controller term. Set
             # every step (even when disabled, where it is all-zeros) since
             # nothing else in this script's step loop touches qfrc_applied.
+            if nrt is not None:
+                tau = nrt.plant_torque(tau, diag["tau_controller"])
+                last_plant_tau = np.asarray(tau, dtype=np.float64).reshape(6).copy()
+                late_hold_left = nrt.late_check()
             extra_friction_tau = asymmetric_coulomb_backdrive_torque(pre_state.qd, tau, asym_friction_cfg)
             data.qfrc_applied[:6] = extra_friction_tau
 
@@ -1299,6 +1356,10 @@ def run() -> int:
                 gravity_compensation=bool(gravity_mode == "gravity_comp"),
                 gravity_scratch_data=gravity_scratch,
             )
+            guard_state = post_state
+            if nrt is not None:
+                obs_pending = nrt.observe(post_state)
+                guard_state = obs_pending
             post_orient_ref = (
                 np.asarray(post_state.reference_quat, dtype=np.float64).reshape(4)
                 if post_state.reference_quat is not None
@@ -1306,15 +1367,15 @@ def run() -> int:
             )
             post_orient_err = float(
                 np.linalg.norm(
-                    orientation_error_vec_wxyz(post_orient_ref, np.asarray(post_state.ee_quat, dtype=np.float64).reshape(4))
+                    orientation_error_vec_wxyz(post_orient_ref, np.asarray(guard_state.ee_quat, dtype=np.float64).reshape(4))
                 )
             )
             post_axis_err = float(
-                (post_state.target_x - post_state.ee_pos[0])
+                (post_state.target_x - guard_state.ee_pos[0])
                 if int(args.transport_axis_index) == 0
                 else (
                     (post_state.target_axis if post_state.target_axis is not None else post_state.target_x)
-                    - post_state.ee_pos[int(args.transport_axis_index)]
+                    - guard_state.ee_pos[int(args.transport_axis_index)]
                 )
             )
             post_axis_target_vel = float(
@@ -1323,7 +1384,7 @@ def run() -> int:
                 else (post_state.target_axis_vel if post_state.target_axis_vel is not None else post_state.target_x_vel)
             )
             post_safety = adapter.safety_monitor.check(
-                post_state.as_robot_state(),
+                guard_state.as_robot_state(),
                 axis_error=post_axis_err,
                 orientation_error_norm=post_orient_err,
                 axis_target_moving=bool(abs(post_axis_target_vel) > 1e-9),
@@ -1336,14 +1397,14 @@ def run() -> int:
             move_guard_decision = None
             if move_monitor is not None:
                 tcp_pose_now = np.concatenate(
-                    [np.asarray(post_state.ee_pos, dtype=np.float64).reshape(3), np.zeros(3, dtype=np.float64)]
+                    [np.asarray(guard_state.ee_pos, dtype=np.float64).reshape(3), np.zeros(3, dtype=np.float64)]
                 )
                 target_tcp_pose_now = np.concatenate(
                     [np.asarray(target_ee_pos, dtype=np.float64).reshape(3), np.zeros(3, dtype=np.float64)]
                 )
                 move_guard_decision = move_monitor.check(
-                    q=post_state.q,
-                    qd=post_state.qd,
+                    q=guard_state.q,
+                    qd=guard_state.qd,
                     tcp_pose=tcp_pose_now,
                     target_tcp_pose=target_tcp_pose_now,
                     orientation_error_rad=post_orient_err,
@@ -1352,6 +1413,12 @@ def run() -> int:
                 )
             row_safety_ok = bool(post_safety.ok)
             row_safety_reason = str(post_safety.reason)
+            if rguard is not None:
+                rg_reason = rguard.check(guard_state, t=float(data.time), target_x=float(target_x_now),
+                                         target_x_vel=float(target_x_vel_now), orientation_error_rad=post_orient_err)
+                if rg_reason is not None:
+                    row_safety_ok = False
+                    row_safety_reason = f"{row_safety_reason}; {rg_reason}" if row_safety_reason else rg_reason
             if move_guard_decision is not None and not move_guard_decision.ok:
                 guard_reason = f"tcp_accel_guard: {move_guard_decision.reason}"
                 row_safety_ok = False
@@ -1448,6 +1515,12 @@ def run() -> int:
                 "raw_mode_used": bool(diag.get("raw_mode_used", gravity_mode == "raw")),
                 "trajectory_profile": trajectory_profile,
             }
+            if nrt is not None:
+                row["obs_q"] = guard_state.q.tolist()
+                row["obs_qd"] = guard_state.qd.tolist()
+                row["obs_ee_pos"] = guard_state.ee_pos.tolist()
+                row["obs_ee_quat"] = guard_state.ee_quat.tolist()
+                row["obs_stale"] = bool(nrt.last_stale)
             if move_monitor is not None:
                 row["tcp_accel_guard_ok"] = bool(move_guard_decision.ok) if move_guard_decision is not None else True
                 row["tcp_accel_guard_reason"] = str(move_guard_decision.reason) if move_guard_decision is not None else ""
@@ -1567,6 +1640,10 @@ def run() -> int:
             }
         )
         summary.update(summarize_residual_torque_trace(trace_rows, torque_limit_nm=adapter.torque_limit_nm))
+        if nrt is not None:
+            summary["noise"] = {**nrt.summary(), "actuation_delay_steps_effective": int(adapter.actuation_delay_steps)}
+        if rguard is not None:
+            summary["rate_guard"] = {**summary.get("rate_guard", {}), **rguard.summary()}
         if trajectory_profile in _MOVE_DURATION_PROFILES:
             summary.update(
                 summarize_move_hold_trace(

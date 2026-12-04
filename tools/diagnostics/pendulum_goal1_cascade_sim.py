@@ -308,7 +308,8 @@ def _pendulum_body_ids(model) -> list[int]:
 
 
 @contextlib.contextmanager
-def perturbed_model(model, *, frictionloss_scale: float = 1.0, rod_scale: float = 1.0):
+def perturbed_model(model, *, frictionloss_scale: float = 1.0, rod_scale: float = 1.0,
+                    frictionloss_scale_joints=None, damping_scale_joints=None):
     """Temporarily perturb ``model`` IN PLACE (the rig's model is shared across rollouts in a
     process, so restoration is part of the contract; done in ``finally``).
 
@@ -327,15 +328,24 @@ def perturbed_model(model, *, frictionloss_scale: float = 1.0, rod_scale: float 
     if fs <= 0.0 or rs <= 0.0:
         raise ValueError("frictionloss_scale and rod_scale must be > 0")
     saved_fric = None
+    saved_damp = None
     saved_rod = None
     arm_dofs = None
     bids = None
+    fj = None if frictionloss_scale_joints is None else np.asarray(frictionloss_scale_joints, float).reshape(6)
+    dj = None if damping_scale_joints is None else np.asarray(damping_scale_joints, float).reshape(6)
+    fj = None if fj is not None and np.all(fj == 1.0) else fj
+    dj = None if dj is not None and np.all(dj == 1.0) else dj
     try:
-        if fs != 1.0:
+        if fs != 1.0 or fj is not None or dj is not None:
             arm_dofs = [int(model.jnt_dofadr[mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, n)])
                         for n in _JOINTS]
+        if fs != 1.0 or fj is not None:
             saved_fric = model.dof_frictionloss[arm_dofs].copy()
-            model.dof_frictionloss[arm_dofs] = saved_fric * fs
+            model.dof_frictionloss[arm_dofs] = saved_fric * fs * (1.0 if fj is None else fj)
+        if dj is not None:
+            saved_damp = model.dof_damping[arm_dofs].copy()
+            model.dof_damping[arm_dofs] = saved_damp * dj
         if rs != 1.0:
             bids = _pendulum_body_ids(model)
             saved_rod = [(model.body_mass[b].copy(), model.body_inertia[b].copy()) for b in bids]
@@ -346,6 +356,8 @@ def perturbed_model(model, *, frictionloss_scale: float = 1.0, rod_scale: float 
     finally:
         if saved_fric is not None:
             model.dof_frictionloss[arm_dofs] = saved_fric
+        if saved_damp is not None:
+            model.dof_damping[arm_dofs] = saved_damp
         if saved_rod is not None:
             for b, (m, i) in zip(bids, saved_rod):
                 model.body_mass[b] = m
@@ -607,6 +619,10 @@ class SimRateGuard:
             return reason if self.hard else None
         return None
 
+    def skip_ticks(self, n: int) -> None:
+        """A late control cycle: the sim clock advances without a check (no state was read)."""
+        self._clock["ns"] += int(round(CONTROL_DT * 1e9)) * int(n)
+
     def summary(self) -> dict:
         lim = self.limits
         return {"limits": {"qd_max_radps": float(lim.qd_max_radps),
@@ -649,7 +665,26 @@ def run_goal1_cascade_sim(model, *, frictionloss_scale: float = 1.0, rod_scale: 
         the diagnostics keep ``constants`` (truth). Used for bundle-vs-plant mismatch.
       * ``conditions_extra`` (dict): merged into ``result["conditions"]``.
     """
-    with perturbed_model(model, frictionloss_scale=frictionloss_scale, rod_scale=rod_scale):
+    nspec = kwargs.pop("noise", None)
+    if nspec is not None:
+        # Real-arm noise model (simulation/real_arm_noise.py), opt-in: ``noise`` is a spec dict
+        # {"model": path|None, "level": off|realistic|worst, "seed": int, "overrides": {...}} or an
+        # EpisodeParams. Its per-episode friction scale multiplies ``frictionloss_scale``; its delay is
+        # used unless the caller passed an explicit nonzero ``actuation_delay_steps``.
+        from simulation.real_arm_noise import EpisodeParams, episode_from_spec
+        noise_ep = nspec if isinstance(nspec, EpisodeParams) else episode_from_spec(nspec)
+        if noise_ep is not None and noise_ep.level != "off":
+            frictionloss_scale = float(frictionloss_scale) * float(noise_ep.friction_scale)
+            if int(kwargs.get("actuation_delay_steps", 0)) == 0:
+                kwargs["actuation_delay_steps"] = int(noise_ep.delay_steps)
+        else:
+            noise_ep = None
+        kwargs["noise_episode"] = noise_ep
+    pj = {}
+    if nspec is not None and noise_ep is not None:
+        pj = dict(frictionloss_scale_joints=noise_ep.friction_scale_joints,
+                  damping_scale_joints=noise_ep.damping_scale_joints)
+    with perturbed_model(model, frictionloss_scale=frictionloss_scale, rod_scale=rod_scale, **pj):
         out = _run_goal1_cascade_sim(model, **kwargs)
     out["conditions"]["frictionloss_scale"] = float(frictionloss_scale)
     out["conditions"]["rod_scale"] = float(rod_scale)
@@ -670,8 +705,18 @@ def _run_goal1_cascade_sim(
     controller_overrides: dict | None = None, catch_schedule: dict | None = None,
     rate_guard: dict | None = None, extra_metrics: bool = False,
     switch_hook=None, fall_abort_rad: float | None = None,
+    noise_episode=None, observed_state_hook=None,
 ) -> dict:
-    """WP7 knobs (all default off = bit-identical):
+    """``noise_episode`` (EpisodeParams from simulation/real_arm_noise.py, None = off = bit-identical):
+    the cascade, the adapter's safety monitor and the production rate-guard replay read the CORRUPTED
+    observed state (q / qd noise, deadband, stale repeats, TCP = FK of noisy q); the plant stays true.
+    Late cycles hold the previous plant torque for k extra steps; the per-joint torque gain scales the
+    controller torque on its way to the plant. ``result["noise"]`` carries the drawn parameters.
+    ``observed_state_hook(state)`` (None = off): called once per executed control tick with the state the
+    controller / adapter / rate guard read (the corrupted one when noise is on) -- search plumbing that must
+    replay the production monitor on exactly that state.
+
+    WP7 knobs (all default off = bit-identical):
     ``controller_overrides`` (dict merged into the config's ``controller:`` section, ``gains``
     merged key by key; e.g. ``{"friction_feedforward": True}``) applies to the WHOLE rollout.
     ``catch_schedule`` (see ``validated_catch_schedule``): swing-up runs the config's gains; from
@@ -778,6 +823,10 @@ def _run_goal1_cascade_sim(
     if start_cart_vel is not None and float(start_cart_vel) != 0.0:
         cascade.target_x_vel = float(start_cart_vel)
     adapter.actuation_delay_steps = max(int(actuation_delay_steps), 0)
+    nrt = None
+    if noise_episode is not None and noise_episode.level != "off":
+        from simulation.real_arm_noise import RealArmNoise, make_fk
+        nrt = RealArmNoise(noise_episode, fk=make_fk(model, site_id, joint_ids))
     eff_safety = adapter.safety_monitor.cfg
     # Same body/tool point code as the real loops (controller_core.workspace_points): FK of the
     # arm joints plus the pendulum at the angle the LAW SEES (encoder emulator output when one is
@@ -844,8 +893,19 @@ def _run_goal1_cascade_sim(
     history = [] if track_history else None
     hold_target_steps = int(hold_s * RATE_HZ)
 
+    late_hold_left = 0
     for step in range(n_steps):
         t = step * CONTROL_DT
+        if late_hold_left > 0:
+            # late control cycle (real: host loop overran): the previous torque stays applied, no new
+            # state read / control / guard check this tick; the plant keeps running.
+            late_hold_left -= 1
+            if rguard is not None:
+                rguard.skip_ticks(1)
+            data.ctrl[:6] = nrt.last_plant_tau
+            mujoco.mj_step(model, data)
+            steps_done += 1
+            continue
         theta_true = float(data.qpos[pend_qpos_adr])
         thd_true = float(data.qvel[pend_dof_adr])
         if emu is None:
@@ -869,6 +929,11 @@ def _run_goal1_cascade_sim(
             model, data, site_id=site_id, joint_ids=joint_ids, time_s=t, dt_s=CONTROL_DT,
             target_x=x0, target_x_vel=0.0, target_x_accel=0.0,
             reference_quat=state0.ee_quat, transport_axis_index=0, gravity_compensation=True)
+        state_true = state
+        if nrt is not None:
+            state = nrt.observe(state)   # what the cascade, the adapter and the guards read
+        if observed_state_hook is not None:
+            observed_state_hook(state)
         cascade_pre = (copy.deepcopy(cascade)
                        if switch_hook is not None and cascade.phase != "lqr" else None)
         out = cascade.step(t=t, theta=theta, thetadot=thetadot,
@@ -936,12 +1001,12 @@ def _run_goal1_cascade_sim(
                     switch_bump = [float(v) for v in np.abs(tf - tb)]
                 sched.start(t)
 
-        v_vec = np.asarray(state.ee_lin_vel, dtype=np.float64)
+        v_vec = np.asarray(state_true.ee_lin_vel, dtype=np.float64)
         max_speed = max(max_speed, float(np.linalg.norm(v_vec)))
         if prev_v is not None:
             max_accel = max(max_accel, float(np.linalg.norm(v_vec - prev_v)) / CONTROL_DT)
         prev_v = v_vec.copy()
-        max_qd = np.maximum(max_qd, np.abs(np.asarray(state.qd, dtype=np.float64)))
+        max_qd = np.maximum(max_qd, np.abs(np.asarray(state_true.qd, dtype=np.float64)))
 
         if sched is not None:
             w_now = sched.apply(t)
@@ -979,6 +1044,9 @@ def _run_goal1_cascade_sim(
             if first_advisory is None:
                 first_advisory = {"t_s": t, "reason": str(diag["safety_advisory_reason"])}
         tau_arr = np.asarray(tau, dtype=np.float64).reshape(6)
+        if nrt is not None:
+            tau_arr = nrt.plant_torque(tau_arr, diag["tau_controller"])
+            late_hold_left = nrt.late_check()
         max_tau = np.maximum(max_tau, np.abs(tau_arr))
 
         data.ctrl[:6] = tau_arr
@@ -1114,6 +1182,8 @@ def _run_goal1_cascade_sim(
             controller=(adapter.controller if sched is None else sched.live_controller()))
         result["wp7"]["phase_envelope"] = {
             k: {"swingup": v[0], "after_switch": v[1]} for k, v in phase_env.items()}
+    if nrt is not None:   # key absent with noise off, so the off result is the legacy dict bit-for-bit
+        result["noise"] = nrt.summary()
     return result
 
 
