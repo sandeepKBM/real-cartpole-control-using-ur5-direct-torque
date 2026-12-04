@@ -431,6 +431,20 @@ def _run_goal1_cascade_sim(
     data.qvel[:] = 0.0
     data.qvel[pend_dof_adr] = thd_start
     mujoco.mj_forward(model, data)
+    # Optional moving-cart start (additive, 2026-12-03): the real swing-up arrival has the
+    # arm MID-STROKE. ``start["cart_vel_mps"]`` sets the arm joint velocities to the
+    # minimum-norm solution of J6 qd = [v, 0, 0, 0, 0, 0] (world-X TCP velocity, no
+    # rotation) and carries the same velocity into the cascade's reference (target_x_vel),
+    # as the flip_hold path does across the switch. Absent -> bit-identical behaviour.
+    start_cart_vel = None if start is None else start.get("cart_vel_mps")
+    if start_cart_vel is not None and float(start_cart_vel) != 0.0:
+        _jp = np.zeros((3, model.nv)); _jr = np.zeros((3, model.nv))
+        _sid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, "attachment_site")
+        mujoco.mj_jacSite(model, data, _jp, _jr, _sid)
+        _j6 = np.vstack([_jp[:, :6], _jr[:, :6]])
+        _tw = np.array([float(start_cart_vel), 0, 0, 0, 0, 0], dtype=np.float64)
+        data.qvel[:6] = np.linalg.lstsq(_j6, _tw, rcond=None)[0]
+        mujoco.mj_forward(model, data)
 
     controller_cfg = config["controller"]
     if guard_profile is not None or workspace_volume is not None:
@@ -453,6 +467,8 @@ def _run_goal1_cascade_sim(
         torque_limit_scale=1.0)
     x0 = float(state0.ee_pos[0]); y0 = float(state0.ee_pos[1]); z0 = float(state0.ee_pos[2])
     cascade.reset(x0)
+    if start_cart_vel is not None and float(start_cart_vel) != 0.0:
+        cascade.target_x_vel = float(start_cart_vel)
     adapter.actuation_delay_steps = max(int(actuation_delay_steps), 0)
     eff_safety = adapter.safety_monitor.cfg
     # Same body/tool point code as the real loops (controller_core.workspace_points): FK of the
