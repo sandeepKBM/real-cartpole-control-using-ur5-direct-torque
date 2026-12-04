@@ -63,8 +63,13 @@ from hardware.poses import (  # noqa: E402
 from hardware.position_transport import run_x_transport_position  # noqa: E402
 from simulation.ur5e_mujoco_torque import load_model, x_profile_target  # noqa: E402
 
+sys.path.insert(0, str(REPO_ROOT / "tests" / "hardware"))
+from _guard_profile_configs import legacy_tube_copy  # noqa: E402
+
 SCENE_PATH = REPO_ROOT / "assets" / "ur5e_torque" / "scene.xml"
-POSITION_CONFIG = REPO_ROOT / "config" / "ur5e_mujoco_torque_osc_tuned.yaml"
+# The waypoint check exercises loop mechanics, not spatial guards: run on a legacy_tube copy so the
+# position transport does not refuse for lack of a workspace volume.
+POSITION_CONFIG = legacy_tube_copy(REPO_ROOT / "config" / "ur5e_mujoco_torque_osc_tuned.yaml")
 
 
 def _load_axis_check_module():
