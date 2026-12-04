@@ -78,3 +78,27 @@ Action RMSE vs the law (action units, +-1): policy on its own states 0.0092 (V1)
 states 0.0082 (V1) / 0.0088 (V2). |s| true at switch V1: law iface p50 0.525 max 1.31; policy p50 0.774 max 1.55
 (policy arrives with a larger |s| on average; 1.2 gate is on the estimate). Paired V1 policy vs law-iface: both 49,
 only-law 1, only-policy 0. Rate trips V1: law iface 0, policy 1.
+
+## 3. Stage-2 PILOT (pre-registered 2026-12-04 BEFORE training; experiment-diagnostic, NOT a pass rule)
+
+Purpose: debug training dynamics before the real run. The inner loop is PROVISIONAL (`cand_s2_g17` sags 15-29 mm in Z
+on transport; the phase-2 arm gains will replace it), so nothing here is an acceptance claim.
+
+- Training: `rl_swingup.stage2`, PPO initialised from the stage-1 policy, `cand_s2_g17`, decimation 5, hold 10 s,
+  KL penalty to stage 1 (coef0 0.5, linear decay), critic warm-up 3 PPO iterations, 22 envs, <= ~3 h wall,
+  TRAINING hold window 3 s (changed from 10 s before any result: a first launch at 10 s ran ~60 steps/s because the
+  lockstep VecEnv waits for each success episode's 10 s hold fast-forward; aborted, no result used; EVAL keeps 10 s), noise
+  curriculum off -> realistic (from 34% of steps) -> worst (from 67%), spec `{"model": null, "seed": 1000}` (per-episode
+  seed derived), noise delay overrides the world delay while noise is on. Training seeds come from the env's own seeded
+  stream (>= 100000 base); the pilot eval seeds below are never used for training or selection.
+- Collapse watch (logged per episode in `episodes.jsonl` + SB3 `progress.csv`): success rate, guard-trip rate and
+  outcome mix per noise level, KL to stage 1, action-rate RMS and mean |action|, |s| at switch.
+- Eval (diagnostic): 50 NEW worlds `random_worlds(50, 600000, delay=0, prefix="n")` = seeds 600000..600049 (suite N50;
+  delay 0 so the noise model supplies the actuation delay), at noise level `realistic` and at `worst`
+  (`{"model": null, "level": L, "seed": 1000}`; per-episode seed derived exactly as in training). Same scoring as the
+  gain search (harness flip-and-hold, post-hoc rate-guard replay, tip floor). Three actors on identical worlds + identical
+  noise draws: law at decimation 5 (interface), stage-1 policy, stage-2 pilot (final checkpoint = the last saved model;
+  no checkpoint selection on the eval seeds).
+- Reported: success counts with Clopper-Pearson 95% CIs, paired discordant counts, |s| at switch (true) p50/p95/max,
+  rate-guard trips, harness guards; failure modes by outcome. No threshold is set; a pilot that does not beat the
+  stage-1 policy is a result about reward / KL / curriculum, reported as is.

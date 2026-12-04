@@ -43,7 +43,7 @@ def env_kwargs(a) -> dict:
     return {"params": a.params, "decimation": a.decimation, "history_k": a.history_k, "hold_s": a.hold_s,
             "duration_s": a.duration_s, "online_rate_guard": True, "online_tip_guard": True,
             "action_scale": a.action_scale if a.action_scale in (None, "kick_peak") else float(a.action_scale),
-            "cfg_dir": str(a.cfg_dir), "reward": {"gamma": a.gamma},
+            "cfg_dir": str(a.cfg_dir), "noise_delay_rule": "override", "reward": {"gamma": a.gamma},
             "init_noise": json.loads(a.init_noise) if a.init_noise else None}
 
 
@@ -149,9 +149,9 @@ def build_callbacks(a, out: Path, venv):
     class NoiseCurriculum(BaseCallback):
         """off -> realistic -> worst at the fractions of ``total_timesteps`` in ``stages``."""
 
-        def __init__(self, noise_spec, stages=(0.0, 0.34, 0.67)):
+        def __init__(self, noise_spec, total, stages=(0.0, 0.34, 0.67)):
             super().__init__()
-            self.spec, self.stages, self.level = noise_spec, stages, None
+            self.spec, self.stages, self.level, self.total = noise_spec, stages, None, float(total)
 
         def _level_for(self, frac):
             lv = NOISE_LEVELS[0]
@@ -163,8 +163,7 @@ def build_callbacks(a, out: Path, venv):
         def _on_step(self) -> bool:
             if self.spec is None:
                 return True
-            lv = self._level_for(self.num_timesteps / float(self.locals["total_timesteps"])
-                                 if "total_timesteps" in self.locals else 0.0)
+            lv = self._level_for(self.num_timesteps / self.total)
             if lv != self.level:
                 self.level = lv
                 self.training_env.env_method("set_noise", {**self.spec, "level": lv})
@@ -193,11 +192,24 @@ def build_callbacks(a, out: Path, venv):
                 if done and "outcome" in info:
                     with Path(self.path).open("a") as fh:
                         fh.write(json.dumps({"steps": self.num_timesteps, "outcome": info["outcome"],
-                                             "t_end_s": info.get("t_end_s"), "seed": info.get("seed")}) + "\n")
+                                             "t_end_s": info.get("t_end_s"), "seed": info.get("seed"),
+                                             "level": (info.get("noise") or {}).get("level", "off"),
+                                             "abs_s": None if not info.get("switch") else abs(info["switch"]["unstable_mode_s"]),
+                                             "act_rate_rms": info.get("action_rate_rms"),
+                                             "act_abs": info.get("action_abs_mean"),
+                                             "guard": (info.get("guard") or {}).get("reason", "")[:60]}) + "\n")
             return True
 
+    class WallStop(BaseCallback):
+        def __init__(self, max_wall_s):
+            super().__init__()
+            self.max, self.t0 = max_wall_s, time.time()
+
+        def _on_step(self) -> bool:
+            return not (self.max and time.time() - self.t0 > self.max)
+
     noise_spec = json.loads(a.noise_spec) if a.noise_spec else None
-    return [NoiseCurriculum(noise_spec), Ckpt(a.ckpt_every, out), EpLog(out / "episodes.jsonl")]
+    return [NoiseCurriculum(noise_spec, a.total_steps, tuple(a.curriculum)), WallStop(a.max_wall_s), Ckpt(a.ckpt_every, out), EpLog(out / "episodes.jsonl")]
 
 
 def main(argv=None) -> int:
@@ -213,6 +225,9 @@ def main(argv=None) -> int:
     ap.add_argument("--kl-coef0", type=float, default=0.5)
     ap.add_argument("--vf-warmup-iters", type=int, default=3)
     ap.add_argument("--noise-spec", default=None, help="JSON real-arm noise spec; curriculum steps its level")
+    ap.add_argument("--curriculum", type=float, nargs=3, default=[0.0, 0.34, 0.67],
+                    help="progress fractions at which noise level becomes off/realistic/worst")
+    ap.add_argument("--max-wall-s", type=float, default=0.0, help="stop (and save) after this wall time")
     ap.add_argument("--hold-s", type=float, default=10.0)
     ap.add_argument("--duration-s", type=float, default=30.0)
     ap.add_argument("--init-noise", default=None, help='JSON {"phi_sw_rad": std, "thetadot": std}')

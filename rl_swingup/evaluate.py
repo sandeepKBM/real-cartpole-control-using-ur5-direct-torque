@@ -31,16 +31,19 @@ from rl_swingup.rollout import run_tasks
 
 SUITES = {"V1": "V1_delay3_latU2_8", "V2": "V2_delay5_latU2_8", "V3": "V3_K0_delay3_hold4"}
 CAL_BASE, CAL_N = 400_000, 30
+PILOT_BASE = 600_000
 
 
 def suite_worlds(name: str, n: int) -> list[dict]:
     if name == "CAL30":
         return W.gs_module().random_worlds(CAL_N, CAL_BASE, delay=3, prefix="d")
+    if name == "N50":   # noise-pilot set: delay 0 so the noise model supplies the actuation delay
+        return W.gs_module().random_worlds(n, PILOT_BASE, delay=0, prefix="n")
     return W.validation_worlds(SUITES[name], n)
 
 
 def suite_settings(name: str) -> dict:
-    if name == "CAL30":
+    if name in ("CAL30", "N50"):
         return W.suite_run_settings("V1")
     return W.suite_run_settings(SUITES[name])
 
@@ -48,7 +51,7 @@ def suite_settings(name: str) -> dict:
 def env_kwargs_for(a, st: dict) -> dict:
     kw = {"params": a.params, "decimation": a.decimation, "history_k": a.history_k,
           "hold_s": st["hold_s"], "duration_s": st["duration_s"], "k_override": st["k_override"],
-          "online_rate_guard": False, "online_tip_guard": False, "record_series": True,
+          "online_rate_guard": bool(a.online_guard), "online_tip_guard": bool(a.online_guard), "record_series": True,
           "action_scale": a.action_scale if a.action_scale in (None, "kick_peak") else float(a.action_scale),
           "cfg_dir": str(a.cfg_dir)}
     if a.noise_spec:
@@ -129,13 +132,15 @@ def paired(a_succ: list[bool], b_succ: list[bool]) -> dict:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--actors", nargs="+", required=True)
-    ap.add_argument("--suites", nargs="+", default=["V1"], choices=list(SUITES) + ["CAL30"])
+    ap.add_argument("--suites", nargs="+", default=["V1"], choices=list(SUITES) + ["CAL30", "N50"])
     ap.add_argument("--n", type=int, default=50)
     ap.add_argument("--workers", type=int, default=1)
     ap.add_argument("--params", default=None, help="parameter set (default cand_s2_g17)")
     ap.add_argument("--decimation", type=int, default=5)
     ap.add_argument("--history-k", type=int, default=8)
     ap.add_argument("--action-scale", default="kick_peak", help="kick_peak (default, calibrated) | None (= a_max) | float")
+    ap.add_argument("--online-guard", action="store_true", help="also END episodes on the online SimRateGuard / tip guard "
+                    "(sees the NOISY state, as training does); default: gain-search post-hoc replay on the true series")
     ap.add_argument("--probe", default=None, help="actor evaluated on law_iface's states (RMSE)")
     ap.add_argument("--noise-spec", default=None, help="JSON real-arm noise spec (stage 2); default clean")
     ap.add_argument("--cfg-dir", default=str(W.default_cfg_dir()))

@@ -121,7 +121,7 @@ class Goal1SwingupEnv(gym.Env):
         k_override=None, action_scale: Optional[float | str] = "kick_peak",
         reward: Optional[RewardConfig] = None, workspace_volume=None,
         predictor: Optional[dict] = None, abort_on_fall: bool = True,
-        law_mode: str = "policy",
+        law_mode: str = "policy", noise_delay_rule: str = "harness",
     ) -> None:
         """``decimation``: control ticks per policy step (500 Hz / decimation).
         ``hold_s``: LQR hold window after the handoff (0 -> terminate at the handoff, used for
@@ -138,6 +138,7 @@ class Goal1SwingupEnv(gym.Env):
         peak accel), with the law's a_max clip re-applied after the kick; None -> a_max; float).
         Calibrated 2026-12-04 (prereg): a_max alone clips the 7.8 m/s^2 kick and loses 6/30. ``abort_on_fall``: stop the hold window
         once |phi_up| exceeds ``hold_tol`` (outcome identical: ``bounded`` can no longer hold).
+        ``noise_delay_rule``: "harness" | "override" (see reset).
         ``law_mode``: "policy" (default, the interface) or "harness" (ignore the action and
         actuate the cascade's own output at every tick: the parity mode)."""
         super().__init__()
@@ -164,6 +165,9 @@ class Goal1SwingupEnv(gym.Env):
         self.predictor_cfg = predictor
         self.abort_on_fall = bool(abort_on_fall)
         self.law_mode = law_mode
+        if noise_delay_rule not in ("harness", "override"):
+            raise ValueError("noise_delay_rule must be 'harness' or 'override'")
+        self.noise_delay_rule = noise_delay_rule
         self.hold_tol_rad = 0.35
 
         su = self.params["swingup"]
@@ -245,7 +249,10 @@ class Goal1SwingupEnv(gym.Env):
             # same rules as the harness's run_goal1_cascade_sim: friction scale multiplies,
             # delay is used only when the world's own delay is 0
             world["fs"] = float(world["fs"]) * float(noise_ep.friction_scale)
-            if int(world.get("delay", 0)) == 0:
+            if int(world.get("delay", 0)) == 0 or self.noise_delay_rule == "override":
+                # harness rule: noise delay only when the world's is 0; "override": the noise
+                # model's delay always replaces the world's (curriculum: off -> sampled 3/5-step
+                # world delay, realistic/worst -> the measured delay)
                 world["delay"] = int(noise_ep.delay_steps)
         rig = self.rig
         model = rig["model"]
@@ -253,8 +260,12 @@ class Goal1SwingupEnv(gym.Env):
         hanging, inverted = rig["hanging_angle"], rig["inverted_angle"]
         arm_q = rig["arm_q"]
         self._stack = contextlib.ExitStack()
+        pj = {}
+        if noise_ep is not None:   # per-joint stiction / damping scales of the noise model (harness rule)
+            pj = {"frictionloss_scale_joints": getattr(noise_ep, "friction_scale_joints", None),
+                  "damping_scale_joints": getattr(noise_ep, "damping_scale_joints", None)}
         self._stack.enter_context(g1.perturbed_model(
-            model, frictionloss_scale=world["fs"], rod_scale=world["rod_scale"]))
+            model, frictionloss_scale=world["fs"], rod_scale=world["rod_scale"], **pj))
 
         # ---- config: exactly as gain-search run_world (or an explicit inner config)
         if self.inner_config is not None:
@@ -381,6 +392,8 @@ class Goal1SwingupEnv(gym.Env):
         ns.done = False
         ns.reason = None
         ns.prev_a = 0.0
+        ns.act_rate_sq = ns.act_abs = 0.0
+        ns.n_act = 0
         ns.ep_return = 0.0
         self._ep = ns
         self._sense()
@@ -601,6 +614,9 @@ class Goal1SwingupEnv(gym.Env):
         a = float(np.clip(np.asarray(action, dtype=np.float64).reshape(-1)[0], -1.0, 1.0))
         u_cmd = None if self.law_mode == "harness" else a * self.action_scale
         reward = -rc.w_rate * (a - ep.prev_a) ** 2
+        ep.act_rate_sq += (a - ep.prev_a) ** 2
+        ep.act_abs += abs(a)
+        ep.n_act += 1
         ep.prev_a = a
         ep.prox = 0.0
         self._push_history(a)
@@ -697,6 +713,8 @@ class Goal1SwingupEnv(gym.Env):
             "fk_tip_min_z_m": None if ep.fk_tip_min == float("inf") else ep.fk_tip_min,
             "t_end_s": ep.step_i * self._g1.CONTROL_DT,
             "world": dict(ep.world), "seed": ep.seed,
+            "action_rate_rms": math.sqrt(ep.act_rate_sq / max(ep.n_act, 1)),
+            "action_abs_mean": ep.act_abs / max(ep.n_act, 1), "n_policy_steps": ep.n_act,
             "rate_guard": None if ep.rguard is None else ep.rguard.summary(),
         }
         if ep.nrt is not None:
