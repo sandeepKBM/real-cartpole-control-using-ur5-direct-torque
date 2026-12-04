@@ -39,11 +39,19 @@ from rl_swingup import worlds as W
 from rl_swingup.noise_hook import NOISE_LEVELS
 
 
+# Curriculum stages: (label, real-arm noise level, extra overrides). "mid" = worst with the per-episode
+# stale fraction drawn U(0, 0.10) (``stale_p_range``, resolved by the env) and delay U{3,4} (worst's own
+# range, stated explicitly; the real-noise delay never exceeds 4).
+CURRICULUM_STAGES = (("off", "off", {}), ("realistic", "realistic", {}),
+                     ("mid", "worst", {"stale_p_range": [0.0, 0.10], "delay_range": [3, 4]}),
+                     ("worst", "worst", {}))
+
+
 def env_kwargs(a) -> dict:
     return {"params": a.params, "decimation": a.decimation, "history_k": a.history_k, "hold_s": a.hold_s,
             "duration_s": a.duration_s, "online_rate_guard": True, "online_tip_guard": True,
             "action_scale": a.action_scale if a.action_scale in (None, "kick_peak") else float(a.action_scale),
-            "cfg_dir": str(a.cfg_dir), "noise_delay_rule": "override", "reward": {"gamma": a.gamma},
+            "cfg_dir": str(a.cfg_dir), "noise_delay_rule": "override", "sample_ff": a.sample_ff, "reward": {"gamma": a.gamma, "guard": a.guard_penalty},
             "init_noise": json.loads(a.init_noise) if a.init_noise else None}
 
 
@@ -149,13 +157,13 @@ def build_callbacks(a, out: Path, venv):
     class NoiseCurriculum(BaseCallback):
         """off -> realistic -> worst at the fractions of ``total_timesteps`` in ``stages``."""
 
-        def __init__(self, noise_spec, total, stages=(0.0, 0.34, 0.67)):
+        def __init__(self, noise_spec, total, stages=(0.0, 0.10, 0.45, 0.75)):
             super().__init__()
             self.spec, self.stages, self.level, self.total = noise_spec, stages, None, float(total)
 
         def _level_for(self, frac):
-            lv = NOISE_LEVELS[0]
-            for name, f in zip(NOISE_LEVELS, self.stages):
+            lv = CURRICULUM_STAGES[0][0]
+            for (name, _, _), f in zip(CURRICULUM_STAGES, self.stages):
                 if frac >= f:
                     lv = name
             return lv
@@ -166,8 +174,10 @@ def build_callbacks(a, out: Path, venv):
             lv = self._level_for(self.num_timesteps / self.total)
             if lv != self.level:
                 self.level = lv
-                self.training_env.env_method("set_noise", {**self.spec, "level": lv})
-                self.logger.record("curriculum/noise_level", NOISE_LEVELS.index(lv))
+                _, level, extra = next(c for c in CURRICULUM_STAGES if c[0] == lv)
+                ov = {**dict(self.spec.get("overrides") or {}), **extra}
+                self.training_env.env_method("set_noise", {**self.spec, "level": level, "overrides": ov})
+                self.logger.record("curriculum/noise_level", [c[0] for c in CURRICULUM_STAGES].index(lv))
             return True
 
     class Ckpt(BaseCallback):
@@ -194,6 +204,7 @@ def build_callbacks(a, out: Path, venv):
                         fh.write(json.dumps({"steps": self.num_timesteps, "outcome": info["outcome"],
                                              "t_end_s": info.get("t_end_s"), "seed": info.get("seed"),
                                              "level": (info.get("noise") or {}).get("level", "off"),
+                                             "stale_frac": (info.get("noise") or {}).get("stale_fraction"),
                                              "abs_s": None if not info.get("switch") else abs(info["switch"]["unstable_mode_s"]),
                                              "act_rate_rms": info.get("action_rate_rms"),
                                              "act_abs": info.get("action_abs_mean"),
@@ -223,10 +234,14 @@ def main(argv=None) -> int:
     ap.add_argument("--lr", type=float, default=1e-4)
     ap.add_argument("--gamma", type=float, default=0.995)
     ap.add_argument("--kl-coef0", type=float, default=0.5)
+    ap.add_argument("--sample-ff", default="random", choices=["random", "off"])
+    ap.add_argument("--log-std-init", type=float, default=-2.3,
+                    help="initial policy log-std; the KL reference std is set to the same value")
+    ap.add_argument("--guard-penalty", type=float, default=50.0, help="RewardConfig.guard (trip penalty)")
     ap.add_argument("--vf-warmup-iters", type=int, default=3)
     ap.add_argument("--noise-spec", default=None, help="JSON real-arm noise spec; curriculum steps its level")
-    ap.add_argument("--curriculum", type=float, nargs=3, default=[0.0, 0.34, 0.67],
-                    help="progress fractions at which noise level becomes off/realistic/worst")
+    ap.add_argument("--curriculum", type=float, nargs=4, default=[0.0, 0.10, 0.45, 0.75],
+                    help="progress fractions at which noise level becomes off/realistic/mid/worst")
     ap.add_argument("--max-wall-s", type=float, default=0.0, help="stop (and save) after this wall time")
     ap.add_argument("--hold-s", type=float, default=10.0)
     ap.add_argument("--duration-s", type=float, default=30.0)
@@ -264,12 +279,12 @@ def main(argv=None) -> int:
         model.ref_ckpt = str(a.stage1)
     else:
         model = KLPPO(
-            "MlpPolicy", venv, ref_ckpt=a.stage1, kl_coef0=a.kl_coef0, vf_warmup_iters=a.vf_warmup_iters,
+            "MlpPolicy", venv, ref_ckpt=a.stage1, kl_coef0=a.kl_coef0, ref_log_std=a.log_std_init, vf_warmup_iters=a.vf_warmup_iters,
             n_steps=a.n_steps, batch_size=a.batch_size, learning_rate=a.lr, gamma=a.gamma, device="cpu",
             seed=a.seed, verbose=0, ent_coef=0.0,
             policy_kwargs=dict(net_arch=dict(pi=list(ck["hidden"]), vf=[128, 128]),
                                activation_fn=torch.nn.Tanh, ortho_init=False))
-        load_into_sb3(model, a.stage1)
+        load_into_sb3(model, a.stage1, log_std_init=a.log_std_init)
     model.set_logger(configure(str(out / "sb3"), ["stdout", "csv"]))
     t0 = time.time()
     model.learn(a.total_steps, callback=build_callbacks(a, out, venv), reset_num_timesteps=not a.resume,

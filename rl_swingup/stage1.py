@@ -34,7 +34,8 @@ def collection_env_kwargs(a) -> dict:
     return {"params": a.params, "decimation": a.decimation, "history_k": a.history_k,
             "hold_s": 0.0, "duration_s": a.collect_duration_s,
             "action_scale": a.action_scale if a.action_scale in (None, "kick_peak") else float(a.action_scale),
-            "online_rate_guard": True, "online_tip_guard": True, "cfg_dir": str(a.cfg_dir)}
+            "online_rate_guard": True, "online_tip_guard": True, "cfg_dir": str(a.cfg_dir),
+            "sample_ff": a.sample_ff}
 
 
 def _stats(recs: list[dict]) -> dict:
@@ -133,6 +134,8 @@ def main(argv=None) -> int:
     ap.add_argument("--out", required=True)
     ap.add_argument("--workers", type=int, default=1)
     ap.add_argument("--params", default=None)
+    ap.add_argument("--sample-ff", default="random", choices=["random", "off"],
+                    help="friction feedforward of the sampled training worlds (v3n real config: off)")
     ap.add_argument("--decimation", type=int, default=5)
     ap.add_argument("--history-k", type=int, default=8)
     ap.add_argument("--action-scale", default="kick_peak")
