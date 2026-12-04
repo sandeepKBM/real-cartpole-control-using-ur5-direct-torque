@@ -238,7 +238,7 @@ law is insufficient" from "this controller cannot hold this pose". **Check `CONT
 the config path against the pose at dispatch time, not after.** Verifying that a search is
 *running* is not the same as verifying it is running the *right thing*.
 
-### Swing-up method: energy shaping (Astrom-Furuta). NOT RL.
+### Swing-up method: energy shaping (Astrom-Furuta)
 
 ```
 u = clip( -k_e*thetadot*cos(phi)*(E_top - E)  -  k_pos*(x - x0)  -  k_vel*v_ref,  -a_max, +a_max )
@@ -302,10 +302,13 @@ Two consequences:
 This is the strongest available argument for the 2-axis controller: it is not merely a way to
 survive the wrist singularity, it is the machinery needed to command a 2-D curved pump at all.
 
-**Do not use RL for this.** `rl_gain_scheduling/` is a gain-scheduling env (action = gain
-multipliers, no pendulum in it) and is not reusable here. Its record on a strictly easier
-problem: 0/20, 0/20, 1/20 across three reward redesigns and ~4.4M steps, versus a fixed-gain
-baseline at 100%. Search with `differential_evolution`, per §7.
+**Goal 1 learned swing-up (user ruling 2026-12-04, `docs/status/decisions.md`):** an RL policy first
+learns the energy law above, then is trained further under the measured real-arm noise and
+disturbances. Its output is the same desired cart acceleration; the LQR catch, inner loop and
+guards are unchanged. `rl_gain_scheduling/` is a gain-scheduling env (action = gain multipliers,
+no pendulum in it) and is not reusable here: 0/20, 0/20, 1/20 across three reward redesigns and
+~4.4M steps, versus a fixed-gain baseline at 100%. Energy-law and gain parameters are still
+searched with `differential_evolution`, per §7.
 
 ### Floor clearance at `ARM_Q0` is only 6.3 cm — and floor penetration is SILENT
 

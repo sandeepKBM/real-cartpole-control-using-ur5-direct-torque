@@ -4,6 +4,7 @@ User rulings, newest first. Only the user's own words count as a ruling.
 
 | date | ruling (user's words / selected option) | replaces |
 |---|---|---|
+| 2026-12-04 | Swing-up learning: "I want the RL model ot learn the energy law and then we add in noise and other real world disturbances okay" — RL policy (output = desired cart acceleration) first learns the energy law, then trains under the measured real-arm noise; LQR catch, inner loop and guards unchanged | AGENTS.md "Do not use RL for this" (Goal 1 swing-up) |
 | 2026-12-04 | Guards with the delay predictor on: "keep them on" — guards read the MEASURED pendulum state, not the predicted one | — |
 | 2026-12-04 | UR friction compensation: "stay on built in version no need to do for our case for now" — `friction_comp=True` (v1); no v2 per-joint viscous/coulomb scales | — |
 | 2026-12-03 | Catch inner loop: "try both okay" — arm A (gain switch at the LQR handoff) and arm B (one gain set for swing-up and catch), both searched in sim | — |
