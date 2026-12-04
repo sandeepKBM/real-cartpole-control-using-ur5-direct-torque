@@ -52,7 +52,7 @@ from simulation.ur5e_pendulum_compose import (  # noqa: E402
     REALROD_PENDULUM_XML, compose_ur5e_pendulum_model, derive_pendulum_constants,
 )
 from simulation.ur5e_mujoco_torque import (  # noqa: E402
-    build_initial_state_and_adapter, build_mujoco_state,
+    build_initial_state_and_adapter, build_mujoco_state, orientation_error_vec_wxyz,
 )
 from tools.diagnostics.pendulum_swingup_energy_shaping import (  # noqa: E402
     CONTROL_DT, RATE_HZ, load_config, resolve_equilibria, write_output_json,
@@ -352,6 +352,289 @@ def perturbed_model(model, *, frictionloss_scale: float = 1.0, rod_scale: float 
                 model.body_inertia[b] = i
 
 
+# ------------------ stage gain schedule + stage rate guards (WP7 arm A, 2026-12-03) -------------
+#
+# ADDITIVE: every knob below defaults to None/False and then the rollout is bit-identical to the
+# pre-WP7 harness (tests/mujoco/test_goal1_catch_schedule.py).
+
+#: Inner-loop gains a catch schedule may move. The translational six are the primary set.
+#: CATCH_LOWER_ONLY_FIELDS (rotation / posture / joint damping / wrist-orientation PD) are also
+#: accepted because a hold with tuned_v2's values was measured to fail even with truth sensing and
+#: zero delay (outputs/goal1_catchsched_2026-12-03/fullcatch_probe.json). CAUTION: tuned_v2 raised
+#: those gains to kill a REAL ~40 Hz rotation/vz oscillation the sim cannot reproduce, so lowering
+#: them in the catch is a sim-to-real risk this harness cannot evaluate. ``kp_rot_wrist`` /
+#: ``kd_rot_wrist`` are not in ``set_gains``; they are plain cfg fields read on every compute()
+#: and are assigned directly (as lambda_diagonal_shaping is).
+CATCH_XYZ_FIELDS = ("kp_x", "kd_x", "kp_y", "kd_y", "kp_z", "kd_z")
+CATCH_LOWER_ONLY_FIELDS = ("kp_rot", "kd_rot", "kp_posture", "kd_posture", "kd_joint",
+                           "kp_rot_wrist", "kd_rot_wrist")
+_CATCH_CFG_ONLY_FIELDS = ("kp_rot_wrist", "kd_rot_wrist")
+CATCH_GAIN_FIELDS = CATCH_XYZ_FIELDS + CATCH_LOWER_ONLY_FIELDS
+CATCH_BLEND_SHAPES = ("linear", "smooth")
+
+
+def blend_weight(t_since_switch_s: float, blend_s: float, shape: str = "linear") -> float:
+    """Weight of the CATCH gains, 0 -> 1 over ``blend_s`` from the LQR switch.
+
+    ``blend_s <= 0`` = hard switch (weight 1 from the switch tick on). ``linear``: u; ``smooth``:
+    smoothstep 3u^2 - 2u^3 (zero slope at both ends)."""
+    if shape not in CATCH_BLEND_SHAPES:
+        raise ValueError(f"blend shape must be one of {CATCH_BLEND_SHAPES}; got {shape!r}")
+    if float(blend_s) <= 0.0:
+        return 1.0
+    u = min(max(float(t_since_switch_s) / float(blend_s), 0.0), 1.0)
+    return u if shape == "linear" else u * u * (3.0 - 2.0 * u)
+
+
+CATCH_BLEND_METHODS = ("torque_blend", "gain_interp")
+
+
+def validated_catch_schedule(sched: dict) -> dict:
+    """Normalise a catch schedule: ``{"gains": {subset of CATCH_GAIN_FIELDS: float},
+    "lambda_diagonal_shaping": bool | None, "blend_s": float >= 0, "blend_shape": str,
+    "method": "torque_blend" | "gain_interp"}``. Unknown keys / gain names raise (a silently
+    dropped key is the failure mode CLAUDE.md s7 warns about)."""
+    allowed = {"gains", "lambda_diagonal_shaping", "blend_s", "blend_shape", "method"}
+    unknown = set(sched) - allowed
+    if unknown:
+        raise ValueError(f"catch schedule: unknown keys {sorted(unknown)}")
+    gains = dict(sched.get("gains") or {})
+    bad = set(gains) - set(CATCH_GAIN_FIELDS)
+    if bad:
+        raise ValueError(f"catch schedule: gains not schedulable here {sorted(bad)}; "
+                         f"allowed {CATCH_GAIN_FIELDS}")
+    out_g = {}
+    for k, v in gains.items():
+        v = float(v)
+        if not (math.isfinite(v) and v >= 0.0):
+            raise ValueError(f"catch schedule: {k} must be finite and >= 0; got {v!r}")
+        out_g[k] = v
+    blend_s = float(sched.get("blend_s", 0.0))
+    if not (math.isfinite(blend_s) and blend_s >= 0.0):
+        raise ValueError(f"catch schedule: blend_s must be finite and >= 0; got {blend_s!r}")
+    shape = str(sched.get("blend_shape", "linear"))
+    if shape not in CATCH_BLEND_SHAPES:
+        raise ValueError(f"catch schedule: blend_shape must be one of {CATCH_BLEND_SHAPES}")
+    method = str(sched.get("method", "torque_blend"))
+    if method not in CATCH_BLEND_METHODS:
+        raise ValueError(f"catch schedule: method must be one of {CATCH_BLEND_METHODS}")
+    lds = sched.get("lambda_diagonal_shaping")
+    return {"gains": out_g, "lambda_diagonal_shaping": None if lds is None else bool(lds),
+            "blend_s": blend_s, "blend_shape": shape, "method": method}
+
+
+def _apply_catch_set(controller, sched: dict, gains: dict | None = None) -> None:
+    g = dict(sched["gains"] if gains is None else gains)
+    for k in _CATCH_CFG_ONLY_FIELDS:
+        if k in g:
+            setattr(controller.cfg, k, float(g.pop(k)))
+    if g:
+        controller.set_gains(g)
+    if sched["lambda_diagonal_shaping"] is not None:
+        controller.cfg.lambda_diagonal_shaping = bool(sched["lambda_diagonal_shaping"])
+
+
+class _TorqueBlendController:
+    """Stand-in for ``adapter.controller`` during a torque blend: both controllers compute on the
+    same robot state; the returned output is the CATCH controller's with
+    ``tau = (1 - w) tau_swingup + w tau_catch``."""
+
+    def __init__(self, base, catch, sched: "CatchGainScheduler"):
+        self.base, self.catch, self.sched = base, catch, sched
+        self.cfg = catch.cfg
+
+    def compute(self, robot_state):
+        w = self.sched.w
+        o_c = self.catch.compute(robot_state)
+        if w is None or w >= 1.0:
+            return o_c
+        o_b = self.base.compute(robot_state)
+        tau = (1.0 - w) * np.asarray(o_b.tau, float) + w * np.asarray(o_c.tau, float)
+        import dataclasses
+        return dataclasses.replace(o_c, tau=tau) if dataclasses.is_dataclass(o_c) else o_c
+
+
+class CatchGainScheduler:
+    """Moves the inner loop from the swing-up gain set to the catch set at the LQR switch, with
+    no controller_core change. Two methods (``schedule["method"]``):
+
+    * ``torque_blend`` (default): at the switch tick a SECOND controller instance is made
+      (``copy.deepcopy`` of the live one, so posture anchor / hold reference / filter state are
+      the same) and given the catch set (gains via its public ``set_gains()``,
+      ``lambda_diagonal_shaping`` by assigning ``cfg.lambda_diagonal_shaping``). During the blend
+      both compute on the same state and the commanded torque is ``(1-w) tau_A + w tau_B``; at
+      ``w = 1`` the adapter's controller IS the catch instance and the swing-up one is dropped.
+      Bumpless for the bool too.
+    * ``gain_interp``: ONE controller; the 6 gains interpolated with ``set_gains()`` each tick;
+      the bool cannot be interpolated and flips on the switch tick (start of the blend).
+    """
+
+    def __init__(self, adapter, schedule: dict):
+        controller = adapter.controller
+        if not hasattr(controller, "set_gains") or not hasattr(controller, "cfg"):
+            raise TypeError(f"{type(controller).__name__} has no set_gains()/cfg: catch schedule "
+                            "needs the impedance controller")
+        self.adapter = adapter
+        self.ctrl = controller
+        self.s = validated_catch_schedule(schedule)
+        self.base = {k: float(getattr(controller.cfg, k)) for k in self.s["gains"]}
+        self.base_lds = bool(getattr(controller.cfg, "lambda_diagonal_shaping", False))
+        self.t_switch: float | None = None
+        self.w: float | None = None
+        self.n_set = 0
+        self.catch_ctrl = None
+
+    def target(self, w: float) -> dict:
+        return {k: self.base[k] + w * (v - self.base[k]) for k, v in self.s["gains"].items()}
+
+    def start(self, t: float) -> None:
+        self.t_switch = float(t)
+        if self.s["method"] == "torque_blend":
+            self.catch_ctrl = copy.deepcopy(self.ctrl)
+            _apply_catch_set(self.catch_ctrl, self.s)
+            self.adapter.controller = _TorqueBlendController(self.ctrl, self.catch_ctrl, self)
+
+    def apply(self, t: float) -> float | None:
+        """Set the inner loop for tick ``t``; returns the catch weight (None before the switch)."""
+        if self.t_switch is None:
+            return None
+        w = blend_weight(t - self.t_switch, self.s["blend_s"], self.s["blend_shape"])
+        self.w = w
+        if self.s["method"] == "gain_interp":
+            _apply_catch_set(self.ctrl, self.s, self.target(w))
+        elif w >= 1.0 and isinstance(self.adapter.controller, _TorqueBlendController):
+            self.adapter.controller = self.catch_ctrl
+        self.n_set += 1
+        return w
+
+    def live_controller(self):
+        c = self.adapter.controller
+        return c.catch if isinstance(c, _TorqueBlendController) else c
+
+    def blend_steps(self) -> int:
+        return int(math.ceil(self.s["blend_s"] * RATE_HZ - 1e-9))
+
+
+def stage_rate_limits(config_path: str | Path, stage: str = "r3_flip_hold"):
+    """``CartesianMoveLimits`` of one ``envelopes:`` stage, built by the REAL hardware parser
+    (``hardware.pendulum_osc_transport.load_pendulum_osc_config(...).envelope_for(stage)``).
+    Pure parsing: nothing in that path opens a connection (RTDE classes load lazily)."""
+    from hardware.pendulum_osc_transport import load_pendulum_osc_config
+    return load_pendulum_osc_config(Path(config_path)).envelope_for(str(stage)).move_limits
+
+
+def _rotvec_from_quat_wxyz(q) -> np.ndarray:
+    w, x, y, z = (float(v) for v in q)
+    if w < 0.0:
+        w, x, y, z = -w, -x, -y, -z
+    s = math.sqrt(x * x + y * y + z * z)
+    if s < 1e-12:
+        return np.zeros(3)
+    ang = 2.0 * math.atan2(s, w)
+    return np.array([x, y, z]) / s * ang
+
+
+class SimRateGuard:
+    """The PRODUCTION ``hardware.safety.CartesianMoveMonitor`` run on the sim state each tick,
+    with its wall clock replaced by the sim clock (same technique as
+    ``tools/analyze_state_noise_capture.replay_monitor``; the patch is scoped to each call).
+    TCP point = the attachment site the Jacobian is taken at (the real loop uses the PolyScope
+    TCP ~31 mm further out: ASSUMED negligible for speed/accel). Only TRIPS (``reasons``) of the
+    rate / integrity guards stop the rollout; tube checks are advisories under the workspace
+    profile, exactly as on the real arm."""
+
+    def __init__(self, limits, *, state0, hard: bool = True):
+        import types
+        import hardware.safety as hs
+        self._hs = hs
+        self._clock = {"ns": 0}
+        self._fake = types.SimpleNamespace(monotonic_ns=lambda: self._clock["ns"])
+        self.hard = bool(hard)
+        self.limits = limits
+        self.n_checks = 0
+        self.first_trip = None
+        self.max = {"tcp_speed_mps": 0.0, "tcp_accel_mps2": 0.0, "qd_hf_rms_radps": 0.0,
+                    "model_measured_mismatch_m": 0.0, "abs_qd_radps": 0.0}
+        self.n_advisory = 0
+        with self._patched():
+            self.mon = hs.CartesianMoveMonitor(limits, jacobian_available=True)
+            pose0 = self._pose(state0)
+            self.mon.set_start(pose0, 0, model_reference_position=np.asarray(state0.ee_pos, float),
+                               start_qd=np.asarray(state0.qd, float),
+                               start_jacobian=np.asarray(state0.jacobian, float),
+                               nominal_dt_s=CONTROL_DT)
+        self.pose0 = pose0
+
+    @contextlib.contextmanager
+    def _patched(self):
+        saved = self._hs.time
+        self._hs.time = self._fake
+        try:
+            yield
+        finally:
+            self._hs.time = saved
+
+    @staticmethod
+    def _pose(state) -> np.ndarray:
+        return np.concatenate([np.asarray(state.ee_pos, float).reshape(3),
+                               _rotvec_from_quat_wxyz(state.ee_quat)])
+
+    def check(self, state, *, t: float, target_x: float, target_x_vel: float,
+              orientation_error_rad: float) -> str | None:
+        """Returns the trip reason (hard mode) or None."""
+        self._clock["ns"] += int(round(CONTROL_DT * 1e9))
+        target = self.pose0.copy()
+        target[0] = float(target_x)
+        with self._patched():
+            d = self.mon.check(q=np.asarray(state.q, float), qd=np.asarray(state.qd, float),
+                               tcp_pose=self._pose(state), target_tcp_pose=target,
+                               orientation_error_rad=float(orientation_error_rad),
+                               axis_target_moving=bool(abs(float(target_x_vel)) > 1e-9),
+                               dt_s=CONTROL_DT, jacobian=np.asarray(state.jacobian, float))
+        self.n_checks += 1
+        for k in ("tcp_speed_mps", "tcp_accel_mps2", "qd_hf_rms_radps", "model_measured_mismatch_m"):
+            v = d.details.get(k)
+            if v is not None and math.isfinite(float(v)):
+                self.max[k] = max(self.max[k], float(v))
+        self.max["abs_qd_radps"] = max(self.max["abs_qd_radps"],
+                                       float(np.max(np.abs(np.asarray(state.qd, float)))))
+        if getattr(d, "advisories", None):
+            self.n_advisory += 1
+        if d.reasons:
+            reason = "rate_guard: " + "; ".join(d.reasons)
+            if self.first_trip is None:
+                self.first_trip = {"t_s": float(t), "reason": reason}
+            return reason if self.hard else None
+        return None
+
+    def summary(self) -> dict:
+        lim = self.limits
+        return {"limits": {"qd_max_radps": float(lim.qd_max_radps),
+                           "max_tcp_speed_mps": float(lim.max_tcp_speed_mps),
+                           "max_tcp_accel_mps2": float(lim.max_tcp_accel_mps2),
+                           "accel_gap_cycles": int(lim.accel_gap_cycles),
+                           "max_qd_hf_rms_radps": (None if lim.max_qd_hf_rms_radps is None
+                                                   else float(lim.max_qd_hf_rms_radps)),
+                           "tcp_rate_source": str(lim.tcp_rate_source),
+                           "guard_profile": str(lim.guard_profile)},
+                "hard": self.hard, "n_checks": self.n_checks, "first_trip": self.first_trip,
+                "max": dict(self.max), "n_advisory_cycles": self.n_advisory}
+
+
+def _merge_controller_overrides(controller_cfg: dict, overrides: dict) -> dict:
+    """Deep-copy ``controller_cfg`` and apply ``overrides`` (top-level keys replace; a ``gains``
+    mapping is merged key by key)."""
+    out = copy.deepcopy(controller_cfg)
+    for k, v in overrides.items():
+        if k == "gains":
+            g = dict(out.get("gains") or {})
+            g.update({gk: float(gv) for gk, gv in dict(v).items()})
+            out["gains"] = g
+        else:
+            out[k] = copy.deepcopy(v)
+    return out
+
+
 def run_goal1_cascade_sim(model, *, frictionloss_scale: float = 1.0, rod_scale: float = 1.0,
                           **kwargs) -> dict:
     """Run one Goal 1 cascade rollout; see ``_run_goal1_cascade_sim`` for all kwargs.
@@ -384,8 +667,31 @@ def _run_goal1_cascade_sim(
     predictor: dict | None = None, actuation_delay_steps: int = 0,
     guard_profile: str | None = None, workspace_volume=None,
     cascade_constants: dict | None = None, conditions_extra: dict | None = None,
+    controller_overrides: dict | None = None, catch_schedule: dict | None = None,
+    rate_guard: dict | None = None, extra_metrics: bool = False,
+    switch_hook=None, fall_abort_rad: float | None = None,
 ) -> dict:
-    """``start``: optional {"phi_up_rad", "thetadot"} (catch_only: from inverted) or
+    """WP7 knobs (all default off = bit-identical):
+    ``controller_overrides`` (dict merged into the config's ``controller:`` section, ``gains``
+    merged key by key; e.g. ``{"friction_feedforward": True}``) applies to the WHOLE rollout.
+    ``catch_schedule`` (see ``validated_catch_schedule``): swing-up runs the config's gains; from
+    the LQR switch tick the inner-loop gains move to the catch set over ``blend_s``
+    (``CatchGainScheduler``). ``rate_guard``: ``{"limits": CartesianMoveLimits}`` or
+    ``{"config": path, "stage": "r3_flip_hold"}`` (+ ``"hard": bool``, default True) runs the
+    production ``CartesianMoveMonitor`` every tick (``SimRateGuard``); a trip ends the rollout
+    as a guard fire. ``extra_metrics``: torque-step / hold-tail / body-floor-clearance metrics
+    in ``result["wp7"]``.
+    ``switch_hook`` (search plumbing): called ONCE on the LQR switch tick, after the cascade
+    stepped, as ``switch_hook({"t_s", "step"})``. If it returns a dict, the switch tick is
+    RE-STEPPED from a copy of the cascade taken just before it, with any of ``K``,
+    ``lqr_a_max``, ``v_max``, ``catch_schedule`` replaced -- i.e. the rollout continues exactly as
+    if those had been the arguments from t=0 (none of them acts before the switch). Used with
+    ``os.fork`` by ``tools/diagnostics/goal1_catchsched_search.py`` to share one swing-up between
+    many catch candidates. ``fall_abort_rad``: end the rollout once |phi| from inverted exceeds
+    it in the LQR phase (the real r3 stage aborts at ``fall_phi_rad``); such a rollout cannot be
+    'held' anyway (held needs max|phi| <= max(hold_tol, entry)), so the outcome is unchanged.
+
+    ``start``: optional {"phi_up_rad", "thetadot"} (catch_only: from inverted) or
     {"phi_sw_rad", "thetadot"} (damp: from hanging) hand-placed pendulum state.
 
     ``predictor`` (additive; None/disabled = unchanged behaviour): {"enabled": bool,
@@ -447,6 +753,8 @@ def _run_goal1_cascade_sim(
         mujoco.mj_forward(model, data)
 
     controller_cfg = config["controller"]
+    if controller_overrides:
+        controller_cfg = _merge_controller_overrides(controller_cfg, controller_overrides)
     if guard_profile is not None or workspace_volume is not None:
         controller_cfg = copy.deepcopy(controller_cfg)
         safety_sec = dict(controller_cfg.get("safety") or {})
@@ -481,6 +789,27 @@ def _run_goal1_cascade_sim(
         adapter.workspace_points_fn = lambda st: ws_model.point_set(st.q, ws_seen["theta"])
     ws_min_clearance = float("inf"); advisory_steps = 0; first_advisory = None
 
+    # ---- WP7 (all None unless asked for) ----
+    sched = None if catch_schedule is None else CatchGainScheduler(adapter, catch_schedule)
+    rguard = None
+    if rate_guard is not None:
+        lim = rate_guard.get("limits")
+        if lim is None:
+            lim = stage_rate_limits(rate_guard["config"], rate_guard.get("stage", "r3_flip_hold"))
+        rguard = SimRateGuard(lim, state0=state0, hard=bool(rate_guard.get("hard", True)))
+    wp7 = bool(extra_metrics or sched is not None or rguard is not None)
+    tau_cmd_hist = [] if wp7 else None
+    phi_hold_hist = [] if wp7 else None
+    w_hist = [] if wp7 else None
+    switch_bump = None
+    floor_ws = None
+    min_body_clear = float("inf"); min_body_clear_moving = float("inf"); min_body_name = None
+    # per-phase maxima: [swingup, after switch] of orientation error, |y-y0|, |z-z0|
+    phase_env = {"orient": [0.0, 0.0], "y": [0.0, 0.0], "z": [0.0, 0.0]} if wp7 else None
+    if wp7 and extra_metrics:
+        floor_ws = WorkspacePointModel(
+            pendulum=PendulumGeometry.from_section(config.get("pendulum") or {}))
+
     pred = None
     pred_tau = 0.0
     if predictor is not None and bool(predictor.get("enabled", False)) and encoder is not None:
@@ -507,6 +836,7 @@ def _run_goal1_cascade_sim(
     min_abs_s_swingup = float("inf")
     max_speed = 0.0; max_accel = 0.0; max_orient = 0.0
     max_qd = np.zeros(6); max_tau = np.zeros(6)
+    fell_abort_t = None
     prev_v = None
     max_u = 0.0
     e_trace = []
@@ -539,8 +869,37 @@ def _run_goal1_cascade_sim(
             model, data, site_id=site_id, joint_ids=joint_ids, time_s=t, dt_s=CONTROL_DT,
             target_x=x0, target_x_vel=0.0, target_x_accel=0.0,
             reference_quat=state0.ee_quat, transport_axis_index=0, gravity_compensation=True)
+        cascade_pre = (copy.deepcopy(cascade)
+                       if switch_hook is not None and cascade.phase != "lqr" else None)
         out = cascade.step(t=t, theta=theta, thetadot=thetadot,
                            x_cart=float(state.ee_pos[0]), v_cart=float(state.ee_lin_vel[0]))
+        if out.switched and switch_hook is not None:
+            ov = switch_hook({"t_s": t, "step": step})
+            if ov:
+                unknown_ov = set(ov) - {"K", "lqr_a_max", "v_max", "catch_schedule"}
+                if unknown_ov:
+                    raise ValueError(f"switch_hook overrides: unknown keys {sorted(unknown_ov)}")
+                cascade = cascade_pre
+                if "K" in ov:
+                    K = [float(v) for v in ov["K"]]
+                    cascade.K = np.asarray(K, dtype=np.float64).reshape(1, 4)
+                if "lqr_a_max" in ov:
+                    lqr_a_max = float(ov["lqr_a_max"]); cascade.lqr_a_max = lqr_a_max
+                if "v_max" in ov:
+                    v_max = float(ov["v_max"]); cascade.v_max = v_max
+                if "catch_schedule" in ov:
+                    if sched is not None and sched.t_switch is not None:
+                        raise RuntimeError("catch schedule already started")
+                    sched = (None if ov["catch_schedule"] is None
+                             else CatchGainScheduler(adapter, ov["catch_schedule"]))
+                    wp7 = bool(wp7 or sched is not None)
+                    if tau_cmd_hist is None and wp7:
+                        raise RuntimeError("switch_hook catch_schedule needs extra_metrics or a "
+                                           "rate guard (wp7 buffers) enabled from t=0")
+                out = cascade.step(t=t, theta=theta, thetadot=thetadot,
+                                   x_cart=float(state.ee_pos[0]), v_cart=float(state.ee_lin_vel[0]))
+                if not out.switched:
+                    raise RuntimeError("switch_hook re-step did not switch: state diverged")
         state.target_x = out.target_x
         state.target_x_vel = out.target_x_vel
         state.target_x_accel = out.target_x_accel
@@ -564,6 +923,18 @@ def _run_goal1_cascade_sim(
                 "cart_x_dev_m": float(data.site_xpos[site_id][0]) - x0,
                 "target_x_vel_mps": out.target_x_vel,
             }
+            if sched is not None:
+                if extra_metrics:
+                    # What a HARD switch would cost at this exact state: controller torque with the
+                    # full catch set minus with the swing-up set (deep copies; live one untouched).
+                    rs_ = state.as_robot_state()
+                    c_base = copy.deepcopy(sched.ctrl)
+                    c_full = copy.deepcopy(sched.ctrl)
+                    _apply_catch_set(c_full, sched.s)
+                    tb = np.asarray(c_base.compute(rs_).tau, float).reshape(6)
+                    tf = np.asarray(c_full.compute(rs_).tau, float).reshape(6)
+                    switch_bump = [float(v) for v in np.abs(tf - tb)]
+                sched.start(t)
 
         v_vec = np.asarray(state.ee_lin_vel, dtype=np.float64)
         max_speed = max(max_speed, float(np.linalg.norm(v_vec)))
@@ -572,13 +943,34 @@ def _run_goal1_cascade_sim(
         prev_v = v_vec.copy()
         max_qd = np.maximum(max_qd, np.abs(np.asarray(state.qd, dtype=np.float64)))
 
+        if sched is not None:
+            w_now = sched.apply(t)
+            if w_hist is not None:
+                w_hist.append(w_now)
+        if rguard is not None:
+            rg_reason = rguard.check(state, t=t, target_x=out.target_x,
+                                     target_x_vel=out.target_x_vel,
+                                     orientation_error_rad=float(np.linalg.norm(
+                                         orientation_error_vec_wxyz(state0.ee_quat, state.ee_quat))))
+            if rg_reason is not None:
+                guard_fired = True
+                guard_reason = rg_reason
+                guard_t = t; guard_phase = phase
+                break
         tau, diag = adapter.step(state=state)
+        if tau_cmd_hist is not None:
+            tau_cmd_hist.append(np.asarray(diag.get("tau_controller_commanded",
+                                                    diag["tau_controller"]), float).reshape(6))
         if not bool(diag.get("safety_ok", True)):
             guard_fired = True
             guard_reason = str(diag.get("safety_reason", ""))
             guard_t = t; guard_phase = phase
             break
         max_orient = max(max_orient, float(diag.get("orientation_error_norm", 0.0)))
+        if phase_env is not None:
+            _pi = 0 if switch_step is None else 1
+            phase_env["orient"][_pi] = max(phase_env["orient"][_pi],
+                                           float(diag.get("orientation_error_norm", 0.0)))
         wc = diag.get("workspace_min_clearance_m")
         if wc is not None:
             ws_min_clearance = min(ws_min_clearance, float(wc))
@@ -602,15 +994,32 @@ def _run_goal1_cascade_sim(
         max_dx = max(max_dx, abs(float(ee[0]) - x0))
         max_dy = max(max_dy, abs(float(ee[1]) - y0))
         max_dz = max(max_dz, abs(float(ee[2]) - z0))
+        if phase_env is not None:
+            _pi = 0 if switch_step is None else 1
+            phase_env["y"][_pi] = max(phase_env["y"][_pi], abs(float(ee[1]) - y0))
+            phase_env["z"][_pi] = max(phase_env["z"][_pi], abs(float(ee[2]) - z0))
         if tip_site_id >= 0:
             min_tip_z = min(min_tip_z, float(data.site_xpos[tip_site_id][2]))
         if int(data.ncon) > 0:
             arm_contact_steps += 1
+        if floor_ws is not None:
+            ps_ = floor_ws.point_set(data.qpos[:6], float(data.qpos[pend_qpos_adr]))
+            cl_ = np.asarray(ps_.positions, float)[:, 2] - np.asarray(ps_.radii, float)
+            i_ = int(np.argmin(cl_))
+            if cl_[i_] < min_body_clear:
+                min_body_clear = float(cl_[i_]); min_body_name = ps_.names[i_]
+            mv_ = [c for n, c in zip(ps_.names, cl_) if n != "upper_arm_shoulder"]
+            min_body_clear_moving = min(min_body_clear_moving, float(min(mv_)))
 
         if phase == "lqr":
             hold_steps += 1
             phi_now = wrap_pi(float(data.qpos[pend_qpos_adr]) - inverted_angle)
             max_abs_phi_after_switch = max(max_abs_phi_after_switch, abs(phi_now))
+            if phi_hold_hist is not None:
+                phi_hold_hist.append(abs(phi_now))
+            if fall_abort_rad is not None and abs(phi_now) > float(fall_abort_rad):
+                fell_abort_t = t
+                break
             if hold_steps >= hold_target_steps:
                 break
         if track_history:
@@ -692,7 +1101,77 @@ def _run_goal1_cascade_sim(
             **(conditions_extra or {}),
         },
     }
+    if controller_overrides:
+        result["conditions"]["controller_overrides"] = copy.deepcopy(controller_overrides)
+    if fall_abort_rad is not None:
+        result["fall_abort"] = {"phi_rad": float(fall_abort_rad), "t_s": fell_abort_t}
+    if wp7:
+        result["wp7"] = _wp7_metrics(
+            sched=sched, rguard=rguard, tau_cmd_hist=tau_cmd_hist, phi_hold_hist=phi_hold_hist,
+            w_hist=w_hist, switch_step=switch_step, switch_bump=switch_bump,
+            min_body_clear=min_body_clear, min_body_clear_moving=min_body_clear_moving,
+            min_body_name=min_body_name, extra_metrics=extra_metrics,
+            controller=(adapter.controller if sched is None else sched.live_controller()))
+        result["wp7"]["phase_envelope"] = {
+            k: {"swingup": v[0], "after_switch": v[1]} for k, v in phase_env.items()}
     return result
+
+
+def _wp7_metrics(*, sched, rguard, tau_cmd_hist, phi_hold_hist, w_hist, switch_step, switch_bump,
+                 min_body_clear, min_body_clear_moving, min_body_name, extra_metrics,
+                 controller) -> dict:
+    out: dict = {}
+    if sched is not None:
+        out["catch_schedule"] = {**sched.s, "base_gains": dict(sched.base),
+                                 "base_lambda_diagonal_shaping": sched.base_lds,
+                                 "started_t_s": sched.t_switch, "n_ticks_applied": sched.n_set,
+                                 "final_gains": {k: float(getattr(controller.cfg, k))
+                                                 for k in CATCH_GAIN_FIELDS},
+                                 "final_lambda_diagonal_shaping": bool(
+                                     getattr(controller.cfg, "lambda_diagonal_shaping", False))}
+        ws_ = [w for w in (w_hist or []) if w is not None]
+        out["catch_schedule"]["weight_first_last"] = ([ws_[0], ws_[-1]] if ws_ else None)
+    if rguard is not None:
+        out["rate_guard"] = rguard.summary()
+    if extra_metrics:
+        tau = np.asarray(tau_cmd_hist, float) if tau_cmd_hist else np.zeros((0, 6))
+        dtau = np.abs(np.diff(tau, axis=0)) if len(tau) > 1 else np.zeros((0, 6))
+        ts = {"switch_hard_bump_nm": switch_bump}
+        if switch_step is not None and len(dtau):
+            # dtau[k] = |tau[k+1] - tau[k]|; tick switch_step is the first with the new law, so
+            # the window starts at dtau[switch_step - 1] (the step INTO the switch tick).
+            nb = 0 if sched is None else sched.blend_steps()
+            a = max(switch_step - 1, 0)
+            b = min(switch_step + nb + 10, len(dtau))
+            pre_a = max(switch_step - 1 - 250, 0)
+            win = dtau[a:b]
+            pre = dtau[pre_a:a]
+            ts["blend_window_ticks"] = [int(a), int(b)]
+            ts["max_step_dtau_blend_nm"] = ([float(v) for v in win.max(axis=0)] if len(win) else None)
+            ts["max_step_dtau_pre_switch_500ms_nm"] = (
+                [float(v) for v in pre.max(axis=0)] if len(pre) else None)
+            ts["max_step_dtau_all_nm"] = [float(v) for v in dtau.max(axis=0)]
+        out["torque_step"] = ts
+        ph = np.asarray(phi_hold_hist or [], float)
+        tail_n = int(RATE_HZ)
+        settle = None
+        if len(ph) and ph[-1] <= 0.05:
+            over = np.nonzero(ph > 0.05)[0]
+            settle = 0.0 if not len(over) else float((int(over[-1]) + 1) / RATE_HZ)
+        out["hold"] = {
+            "n_ticks": int(len(ph)),
+            "tail_1s_max_abs_phi_rad": (float(ph[-tail_n:].max()) if len(ph) else None),
+            "tail_1s_rms_phi_rad": (float(np.sqrt(np.mean(ph[-tail_n:] ** 2))) if len(ph) else None),
+            # time after the switch from which |phi| stays <= 0.05 rad to the end of the hold
+            "settle_0p05_s": settle,
+        }
+        out["floor"] = {
+            "min_body_point_clearance_m": (None if min_body_clear == float("inf") else min_body_clear),
+            "min_body_point_name": min_body_name,
+            "min_moving_point_clearance_m": (None if min_body_clear_moving == float("inf")
+                                             else min_body_clear_moving),
+        }
+    return out
 
 
 # ------------------------------ campaign -----------------------------------
