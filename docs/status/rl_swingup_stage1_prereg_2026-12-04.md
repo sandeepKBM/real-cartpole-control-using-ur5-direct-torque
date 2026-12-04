@@ -102,3 +102,64 @@ on transport; the phase-2 arm gains will replace it), so nothing here is an acce
 - Reported: success counts with Clopper-Pearson 95% CIs, paired discordant counts, |s| at switch (true) p50/p95/max,
   rate-guard trips, harness guards; failure modes by outcome. No threshold is set; a pilot that does not beat the
   stage-1 policy is a result about reward / KL / curriculum, reported as is.
+
+## 4. Stage-2 PILOT 2 (pre-registered 2026-12-04 BEFORE training; experiment-diagnostic, NOT a pass rule)
+
+Question: can PPO improve on the stage-1 policy AT ALL once the pilot-1 handicaps are removed? Pilot 1 (section 3,
+reported separately) left KL at ~0.003 and the policy std at 0.100 (no exploration), and 75% of worst-noise episodes ended on
+the online "TCP motion mismatch" guard so the -50 trip term gave no usable gradient. Code base = feature branch
+d3bba9d (noise-model fix: a repeated RTDE sample is always followed by a fresh one).
+
+Scoring rule (user ruling, via coordinator): guards read the MEASURED state, so the PRIMARY score is the online-guard score
+(`rl_swingup.evaluate --online-guard`: episodes end on the online SimRateGuard / tip guard fed the noisy state, success =
+harness flip-and-hold with no online trip). The post-hoc replay score on the true series (pilot-1's rule) is reported as a
+SECONDARY diagnostic.
+
+Changes vs pilot 1 (all in `rl_swingup/`, tested in `tests/mujoco/test_rl_swingup_pilot2.py`):
+- `kl_coef0` 0.5 -> 0.1 (still linear decay to 0). The KL reference std is set equal to the initial std (so the KL term
+  does not drag the std back to 0.1).
+- initial `log_std` -2.3 -> -1.5 (std 0.22 of the action range).
+- learning rate 1e-4 -> 3e-4.
+- trip penalty: REDUCED from 50 to 20 (a flat reduction, not graded). Justification: success is +10, and with a 75% trip
+  rate the old -50 made the return dominated by a near-constant term (zero-gradient regime). 20 keeps a trip clearly
+  worse than any success (-20 vs +10 plus shaping) and than a timeout (-5), but lets the shaping/hold/proximity terms
+  rank episodes. Chosen over a graded penalty because it adds no new hand-tuned time dependence. The w_guard proximity
+  term (0.5/step) is unchanged. Gamma, w_energy, w_switch, w_hold, w_rate unchanged.
+- curriculum (fractions of total steps): off 0-10%, realistic 10-45%, "mid" 45-75%, worst 75-100%. "mid" = worst
+  level with the per-episode stale-sample fraction drawn U(0, 0.10) (override `stale_p_range`, resolved per episode by the
+  env into the model's `stale_p`; worst itself draws U(0, worst fraction)) and actuation delay U{3,4} (`delay_range`
+  [3,4]; this is also worst's own range, written explicitly). Noise delay overrides the world delay (as pilot 1).
+- Unchanged: stage-1 init, cand_s2_g17 inner loop, decimation 5, training hold 3 s (eval 10 s), 22 envs, ~3 h wall cap,
+  batch/rollout sizes (n_steps 256 x 22 envs, batch 256), noise spec seed 1000.
+
+Eval (same as pilot 1): suite N50 = seeds 600000..600049, delay 0 (noise model supplies the delay), at `realistic` and
+`worst` (`{"model": null, "level": L, "seed": 1000}`), three actors on identical worlds/noise draws: law (interface,
+decimation 5), stage-1 policy, pilot-2 FINAL checkpoint only (no selection). Reported: counts with Clopper-Pearson 95% CIs,
+paired discordance (stage-2 vs stage-1 vs law), |s| at switch (true) p50/p95/max, trip reasons, both scores (online primary,
+post-hoc secondary), and learning curves per curriculum stage: success / trip rate, KL to stage 1, policy std, action-rate
+RMS, explained variance. No threshold: success is judged only as "stage-2 better than stage-1 beyond paired noise" (a
+discordant split, e.g. >= 5 vs <= 1 only-stage-2 vs only-stage-1 on the primary score at worst) and is otherwise reported as
+no improvement.
+
+## 5. Stage 1 on tuned_v3n (re-registered 2026-12-04 BEFORE training; same recipe as section 2)
+
+Why: the final stage-2 run must use the phase-2 inner loop (tuned_v3n: OSC gains + LQR K/lqr_a_max + energy-law constants
+searched jointly under measured real-arm noise; V1 48/50, V2 41/50, V3 2/50 in its own noisy validation). Parameter set =
+`rl_swingup/params/v3n.json`, a verbatim copy of `outputs/goal1_noisy_search_2026-12-04/selected.json` (key 28cd16c084145bc3).
+- Parity first (`tests/mujoco/test_rl_swingup_v3n_parity.py`): the env with `law_mode="harness"`, decimation 1, v3n params,
+  on the noisy search's V1 worlds seeds 70000..70004 (each carries `world["noise"]`, used verbatim by the env) must match
+  `run_world` on success / flip_and_hold / switch time / |s| at switch / final |phi| to 1e-9 (tolerance in the test).
+  The result is reported as bit-level or outcome-level.
+- Recipe: BC + DAgger exactly as section 2 (80 demos + 6 iterations x 80 episodes, beta = 0.5**i, final 150-epoch fit,
+  MLP 2x128 tanh, decimation 5, kick_peak action scale, training seeds >= 100000, holdout >= 300000), v3n law as the expert,
+  CLEAN sampled worlds (delay in {3,5}, encoder latency, friction scale, rod scale). One adaptation: friction feedforward OFF
+  in the sampled worlds (`--sample-ff off`), since the v3n real config keeps UR friction_comp and the noisy search ran with
+  ff False. No noise in stage 1 (stage 2 adds it).
+- Gate (as section 2): on V1 seeds 50000..50049 (the clean gain-search suite, delay 3), `count(policy official success) >=
+  count(law at the same decimation/interface) - 2`. Reported regardless: V2 (50000.., delay 5) and V3 (K=0 counterfactual),
+  the 500 Hz harness law, paired discordants, action RMSE, |s| at switch p50/p95/max, rate/guard trips; ALSO the noisy
+  validation suites the parameter set was selected on (NV1/NV2/NV3 = the noisy search's V1/V2/V3, seeds 70000/71000/72000, noise
+  verbatim from the worlds; pass rules >=45, >=40, <=5 as in that search) for policy, law-via-interface and harness law. The
+  clean-V1 gate is the gate; NV1-3 are reported, not gated. NOTE: seeds 70000..70004 are used for the parity check only (no
+  training or selection).
+- A failed gate is reported as failed; no retraining against gate seeds.

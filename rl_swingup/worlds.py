@@ -79,6 +79,20 @@ def validation_worlds(suite: str, n: int = 50) -> list[dict]:
     return gs_module().validation_suites(n)[suite]
 
 
+def noisy_validation_worlds(suite: str, n: int = 50) -> list[dict]:
+    """Worlds of the noisy gain search's validation suites (V1 realistic / V2 worst d5 / V3 K=0 realistic /
+    V4); each world carries its own real-arm noise episode in ``world["noise"]`` (seeds 70000.. / 71000.. /
+    72000.. / 73000..)."""
+    import importlib
+    mod = importlib.import_module("tools.diagnostics.goal1_noisy_search")
+    return mod.validation_suites(n)[suite]
+
+
+def noisy_pass_rules() -> dict:
+    import importlib
+    return dict(importlib.import_module("tools.diagnostics.goal1_noisy_search").PASS_RULES)
+
+
 def pass_rules() -> dict:
     return dict(gs_module().PASS_RULES)
 

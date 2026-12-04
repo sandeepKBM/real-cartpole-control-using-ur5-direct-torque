@@ -122,6 +122,7 @@ class Goal1SwingupEnv(gym.Env):
         reward: Optional[RewardConfig] = None, workspace_volume=None,
         predictor: Optional[dict] = None, abort_on_fall: bool = True,
         law_mode: str = "policy", noise_delay_rule: str = "harness",
+        sample_ff: str = "random",
     ) -> None:
         """``decimation``: control ticks per policy step (500 Hz / decimation).
         ``hold_s``: LQR hold window after the handoff (0 -> terminate at the handoff, used for
@@ -168,6 +169,9 @@ class Goal1SwingupEnv(gym.Env):
         if noise_delay_rule not in ("harness", "override"):
             raise ValueError("noise_delay_rule must be 'harness' or 'override'")
         self.noise_delay_rule = noise_delay_rule
+        if sample_ff not in ("random", "off"):
+            raise ValueError("sample_ff must be 'random' or 'off'")
+        self.sample_ff = sample_ff   # 'off': sampled (training) worlds get friction feedforward OFF (v3n real config)
         self.hold_tol_rad = 0.35
 
         su = self.params["swingup"]
@@ -225,7 +229,15 @@ class Goal1SwingupEnv(gym.Env):
         g1 = self._g1
         gs = self._gs
         rng = np.random.default_rng(seed)
-        spec = self._noise_spec
+        world = dict(options["world"]) if options.get("world") is not None else \
+            dict(self.world_sampler(seed))
+        if options.get("world") is None and self.sample_ff == "off":
+            world["ff"] = False
+        # A world that carries its own real-arm noise episode ("noise": spec, as the noisy gain search's worlds do)
+        # uses it VERBATIM (seed not re-derived, delay rule = harness: used when the world's delay is 0),
+        # overriding the env-level spec.
+        world_noise = world.get("noise")
+        spec = world_noise if isinstance(world_noise, dict) else self._noise_spec
         real_noise = isinstance(spec, dict) and "level" in spec
         noise = None if real_noise else resolve_noise(spec)
         noise_ep = None
@@ -234,13 +246,17 @@ class Goal1SwingupEnv(gym.Env):
             # the seed derived per episode so episodes differ but are reproducible from `seed`.
             from simulation.real_arm_noise import episode_from_spec
             ep_spec = dict(spec)
-            ep_spec["seed"] = int((int(spec.get("seed", 0)) * 1_000_003 + seed) % (2**31 - 1))
+            if not isinstance(world_noise, dict):
+                ov_spec = dict(ep_spec.get("overrides") or {})
+                if "stale_p_range" in ov_spec:   # env-resolved: per-episode U(lo, hi) stale fraction
+                    lo, hi = ov_spec.pop("stale_p_range")
+                    ov_spec["stale_p"] = float(np.random.default_rng(seed + 303).uniform(lo, hi))
+                    ep_spec["overrides"] = ov_spec
+                ep_spec["seed"] = int((int(spec.get("seed", 0)) * 1_000_003 + seed) % (2**31 - 1))
             noise_ep = episode_from_spec(ep_spec)
             if noise_ep is not None and noise_ep.level == "off":
                 noise_ep = None
 
-        world = dict(options["world"]) if options.get("world") is not None else \
-            dict(self.world_sampler(seed))
         ov = call_hook(noise, "world_overrides", {}, np.random.default_rng(seed + 101), dict(world))
         world.update(ov or {})
         call_hook(noise, "reset", None, np.random.default_rng(seed + 202))
@@ -249,7 +265,7 @@ class Goal1SwingupEnv(gym.Env):
             # same rules as the harness's run_goal1_cascade_sim: friction scale multiplies,
             # delay is used only when the world's own delay is 0
             world["fs"] = float(world["fs"]) * float(noise_ep.friction_scale)
-            if int(world.get("delay", 0)) == 0 or self.noise_delay_rule == "override":
+            if int(world.get("delay", 0)) == 0 or (self.noise_delay_rule == "override" and not isinstance(world_noise, dict)):
                 # harness rule: noise delay only when the world's is 0; "override": the noise
                 # model's delay always replaces the world's (curriculum: off -> sampled 3/5-step
                 # world delay, realistic/worst -> the measured delay)
