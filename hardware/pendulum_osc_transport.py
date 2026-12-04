@@ -322,11 +322,23 @@ def load_params_bundle(path: Path) -> dict:
 def cascade_factory_from_params(
     params: dict, calibration: PendulumCalibration, dt: float = 1.0 / 500.0
 ) -> Callable[[str], Any]:
-    """Return ``factory(mode) -> Goal1Cascade`` (imported lazily; WP-B module)."""
+    """Return ``factory(mode) -> Goal1Cascade`` (imported lazily; WP-B module).
+
+    An optional ``predictor`` block (encoder-latency predictor, see
+    ``controller_core.cartpole.goal1_cascade.delay_predictor_config_from_block``) is
+    validated HERE, eagerly, so a bundle that enables it with missing / non-finite
+    constants refuses before any connection (CLI ``--dry-run`` included)."""
     if abs(float(params["hanging_angle_sim"]) - float(calibration.hanging_angle_sim)) > 1e-6:
         raise ValueError("params bundle hanging_angle_sim != calibration.hanging_angle_sim")
     if abs(float(params["inverted_angle_sim"]) - float(calibration.inverted_angle_sim)) > 1e-6:
         raise ValueError("params bundle inverted_angle_sim != calibration.inverted_angle_sim")
+    predictor_block = params.get("predictor")
+    if predictor_block is not None:
+        from controller_core.cartpole.goal1_cascade import delay_predictor_config_from_block
+
+        pcfg = delay_predictor_config_from_block(predictor_block)
+        if pcfg is not None and abs(pcfg.hanging_angle - float(calibration.hanging_angle_sim)) > 1e-6:
+            raise ValueError("params bundle predictor.hanging_angle != calibration.hanging_angle_sim")
 
     def factory(mode: str):
         from controller_core.cartpole.goal1_cascade import Goal1Cascade
@@ -348,9 +360,18 @@ def cascade_factory_from_params(
             dt=dt,
             mode=mode,
             damp=None if params.get("damp") is None else _numeric(params["damp"]),
+            **({} if predictor_block is None else {"predictor": predictor_block}),
         )
 
     return factory
+
+
+def predictor_block_enabled(params_bundle: Optional[dict]) -> bool:
+    """True when the bundle carries ``predictor: {"enabled": true, ...}``."""
+    if not params_bundle:
+        return False
+    block = params_bundle.get("predictor")
+    return isinstance(block, dict) and block.get("enabled") is True
 
 
 def estimator_from_params(params: dict):
@@ -838,6 +859,18 @@ def run_pendulum_osc(
         if local_dynamics is None:
             local_dynamics = build_dynamics(config.dynamics_source)
         cascade = cascade_factory(STAGE_CASCADE_MODE[stage])
+        if predictor_block_enabled(params_bundle):
+            # Refuse (before connecting) a bundle that enables the latency predictor with missing /
+            # non-finite constants, or a cascade that silently dropped it.
+            from controller_core.cartpole.goal1_cascade import delay_predictor_config_from_block
+
+            delay_predictor_config_from_block(params_bundle["predictor"])
+            if not getattr(cascade, "predictor_enabled", False):
+                raise ValueError("params bundle enables the encoder-latency predictor but the cascade "
+                                 "built by cascade_factory has none")
+    # None (no predictor / FakeCascade) -> the cascade call, the guards and the trace are unchanged.
+    pred_mode = None if cascade is None else getattr(cascade, "predictor_latency_mode", None)
+    pred_latencies_s: list[float] = []
 
     residual_dynamics = residual_est = None
     if is_motion and enable_residual_observer:
@@ -1039,16 +1072,29 @@ def run_pendulum_osc(
                     if theta is None or thetadot is None:
                         trips.append(("estimator_not_ready", "estimator_not_ready: no theta/thetadot yet"))
                     else:
-                        out = cascade.step(t=t_s, theta=theta, thetadot=thetadot, x_cart=x_cart, v_cart=v_cart)
+                        if pred_mode == "measured_age":
+                            out = cascade.step(t=t_s, theta=theta, thetadot=thetadot, x_cart=x_cart, v_cart=v_cart,
+                                               encoder_age_s=None if enc_age_ms is None else enc_age_ms * 1e-3)
+                        else:
+                            out = cascade.step(t=t_s, theta=theta, thetadot=thetadot, x_cart=x_cart, v_cart=v_cart)
                         target_x, target_x_vel, target_x_accel = out.target_x, out.target_x_vel, out.target_x_accel
                         row.update(
                             phase=out.phase, phi_up=out.phi_up, phi_sw=out.phi_sw, s=out.s,
                             energy_j=out.energy_j, switched=out.switched,
                         )
+                        # Guards keep acting on the MEASURED state (unchanged by the predictor); the law's
+                        # (predicted) view is what phi_up/phi_sw/s/energy_j above log.
+                        phi_up_guard, energy_guard = out.phi_up, out.energy_j
+                        if pred_mode is not None:
+                            _, _, th_pred, thd_pred, lat_s, phi_up_guard, energy_guard = cascade.last_prediction
+                            pred_latencies_s.append(lat_s)
+                            row.update(theta_pred=th_pred, thetadot_pred=thd_pred, predictor_latency_s=lat_s,
+                                       predictor_latency_mode=pred_mode, phi_up_measured=phi_up_guard,
+                                       energy_measured_j=energy_guard)
                         if out.switched and t_switch_s is None:
                             t_switch_s = t_s
                         if out.phase == "lqr":
-                            max_phi_up_after_switch = max(max_phi_up_after_switch, abs(out.phi_up))
+                            max_phi_up_after_switch = max(max_phi_up_after_switch, abs(phi_up_guard))
 
                     robot_state = link.compose_robot_state(
                         link_state, jacobian=jacobian, mass_matrix=mass_matrix, time_s=t_s,
@@ -1108,9 +1154,9 @@ def run_pendulum_osc(
                         if tip_trace is not None:
                             row["pendulum_tip_m"] = [float(v) for v in tip_trace]
                     if out is not None:
-                        if out.phase == "lqr" and abs(out.phi_up) > envelope.fall_phi_rad:
+                        if out.phase == "lqr" and abs(phi_up_guard) > envelope.fall_phi_rad:
                             trips.append(
-                                ("pendulum_fell", f"pendulum_fell: |phi_up|={abs(out.phi_up):.3f} rad > {envelope.fall_phi_rad}")
+                                ("pendulum_fell", f"pendulum_fell: |phi_up|={abs(phi_up_guard):.3f} rad > {envelope.fall_phi_rad}")
                             )
                         tip_fk = None if ws_points is None else ws_points.get("pendulum_tip")
                         if envelope.min_tip_z_m is not None and tip_fk is not None:
@@ -1122,8 +1168,8 @@ def run_pendulum_osc(
                                 )
                         if stage == "r2_damp":
                             if energy_ref is None:
-                                energy_ref = out.energy_j
-                            energy_hist.append(out.energy_j)
+                                energy_ref = energy_guard
+                            energy_hist.append(energy_guard)
                             limit = envelope.damp_energy_ratio * max(energy_ref, envelope.damp_energy_floor_j)
                             roll_max = max(energy_hist)
                             row["energy_roll_max_j"] = roll_max
@@ -1314,6 +1360,10 @@ def run_pendulum_osc(
         "encoder_stats": sensor_stats,
         "encoder_samples_logged": len(enc_rows),
         "encoder_age_ms": _percentiles(enc_ages_ms),
+        **({} if pred_mode is None else {"predictor": {
+            "latency_mode": pred_mode, "latency_s": _percentiles(pred_latencies_s),
+            "config": dict(vars(cascade.predictor_config)),
+        }}),
         "encoder_rx_period_ms": _percentiles(
             [(b["t_rx_ns"] - a["t_rx_ns"]) * 1e-6 for a, b in zip(enc_rows, enc_rows[1:])]
         ),

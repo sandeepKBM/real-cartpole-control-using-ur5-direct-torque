@@ -1170,3 +1170,142 @@ def test_cli_dry_run_refuses_motion_with_the_shipped_empty_volume(forbid_connect
     assert cli.main(["--stage", "r1_shadow", "--calibration", str(cal), "--params-json", str(pj), "--dry-run"]) == 0
     out = capsys.readouterr().out
     assert "guard profile: workspace" in out and "workspace volume: NOT CONFIGURED" in out
+
+
+# ================================================================== encoder-latency predictor
+PRED_BUNDLE = REPO / "config" / "real_pendulum_goal1_params_predictor.json"
+
+
+def _pred_params(**predictor_updates):
+    params = pot.load_params_bundle(PRED_BUNDLE)
+    params["predictor"] = dict(params["predictor"], **predictor_updates)
+    params["flip_hold_validated_robust"] = True
+    return params
+
+
+def _pred_cal(params):
+    return PendulumCalibration(
+        zero_counts=0, sign=1, hanging_angle_sim=params["hanging_angle_sim"],
+        inverted_angle_sim=params["inverted_angle_sim"], asset="realrod", arm_q=list(ARM_Q), source="test",
+        omega_measured_radps=float(params["constants"]["omega"]),
+    )
+
+
+def _run_real(stage, params, link, sensor, tmp_path, dyn, fk, duration=0.5, monitor=None):
+    cal = _pred_cal(params)
+    if monitor is None:
+        monitor = PendulumSensorMonitor(PendulumSensorLimits(), armed=stage in MOTION_STAGES)
+    return pot.run_pendulum_osc(
+        link, sensor, stage=stage, config_path=CONFIG, calibration=cal,
+        cascade_factory=pot.cascade_factory_from_params(params, cal),
+        estimator=pot.estimator_from_params(params), duration_s=duration, output_dir=tmp_path / stage,
+        motion_opt_in=stage in MOTION_STAGES, dynamics=dyn, fk_fn=fk, encoder_window_s=0.2,
+        params_bundle=params, expected_payload_kg=0.5, sensor_monitor=monitor,
+        enable_residual_observer=False,
+    )
+
+
+@pytest.mark.skipif(not PRED_BUNDLE.exists(), reason="predictor bundle absent")
+def test_predictor_bundle_reaches_cascade_through_real_loader():
+    params = pot.load_params_bundle(PRED_BUNDLE)
+    assert params["predictor"]["enabled"] is True and params["predictor"]["latency_mode"] == "measured_age"
+    factory = pot.cascade_factory_from_params(params, _pred_cal(params))
+    for mode in ("flip_hold", "catch_only", "damp"):
+        c = factory(mode)
+        assert c.predictor_enabled and c.predictor_latency_mode == "measured_age"
+        assert c.predictor_config.c_cart == params["predictor"]["c_cart"]
+
+
+@pytest.mark.skipif(not PRED_BUNDLE.exists(), reason="predictor bundle absent")
+def test_predicted_state_reaches_cascade_and_is_traced(tmp_path, fk, dyn):
+    from controller_core.cartpole.flip_hold_supervisor import wrap_pi
+
+    params = _pred_params()
+    swing = lambda t: int(round(2000 * np.sin(2 * np.pi * 0.8 * t)))  # ~44 deg, up to ~4.4 rad/s
+    res = _run_real("r1_shadow", params, make_link(fk), FakeSensor(counts_fn=swing), tmp_path, dyn, fk)
+    assert res.ok, res.summary["termination_reason"]
+    rows = [json.loads(l) for l in res.trace_path.read_text().splitlines()]
+    law = [r for r in rows if r.get("theta_pred") is not None]
+    assert len(law) > 50
+    inv = params["inverted_angle_sim"]
+    max_lat = params["predictor"]["max_latency_s"]
+    moved = 0
+    for r in law:
+        assert r["predictor_latency_mode"] == "measured_age"
+        # the latency is the clamped per-sample encoder age of THIS cycle
+        assert r["predictor_latency_s"] == pytest.approx(
+            min(max(r["encoder_age_ms"] * 1e-3, 0.0), max_lat), abs=1e-15)
+        # the law ran on the PREDICTED state ...
+        assert r["phi_up"] == pytest.approx(wrap_pi(r["theta_pred"] - inv), abs=1e-12)
+        # ... while the measured views (guards) are on the raw encoder state
+        assert r["phi_up_measured"] == pytest.approx(wrap_pi(r["theta"] - inv), abs=1e-12)
+        moved += abs(r["theta_pred"] - r["theta"]) > 1e-6
+    assert moved > len(law) // 2
+    s = res.summary["predictor"]
+    assert s["latency_mode"] == "measured_age" and s["latency_s"]["n"] == len(law)
+    assert s["config"]["c_cart"] == params["predictor"]["c_cart"]
+
+
+@pytest.mark.skipif(not PRED_BUNDLE.exists(), reason="predictor bundle absent")
+def test_predictor_motion_stage_runs_and_disabled_bundle_trace_is_unchanged(tmp_path, fk, dyn):
+    params = _pred_params()
+    link = make_link(fk)
+    # NeverTripMonitor: the scripted sensor's age trip (> 5 ms) is load-flaky on a shared host and is
+    # covered elsewhere; this test is about the predictor wiring in a torque-sending stage.
+    res = _run_real("r2_damp", params, link, FakeSensor(counts_fn=lambda t: 40), tmp_path, dyn, fk, duration=0.4,
+                    monitor=NeverTripMonitor())
+    assert res.ok, res.summary["termination_reason"]
+    assert link.log["torque"]
+    rows = [json.loads(l) for l in res.trace_path.read_text().splitlines()]
+    damp_rows = [r for r in rows if r.get("phase") == "damp"]
+    assert damp_rows and all("predictor_latency_s" in r for r in damp_rows)
+    # predictor disabled -> no predictor fields anywhere, no summary key
+    off = dict(params, predictor=dict(params["predictor"], enabled=False))
+    res2 = _run_real("r1_shadow", off, make_link(fk), FakeSensor(), tmp_path / "off", dyn, fk, duration=0.3)
+    assert res2.ok
+    rows2 = [json.loads(l) for l in res2.trace_path.read_text().splitlines()]
+    assert rows2 and not any(k in r for r in rows2 for k in ("theta_pred", "predictor_latency_s"))
+    assert "predictor" not in res2.summary
+
+
+@pytest.mark.skipif(not PRED_BUNDLE.exists(), reason="predictor bundle absent")
+@pytest.mark.parametrize("bad", [{"c_cart": float("nan")}, {"i_pivot": None}, {"mgr": float("inf")},
+                                 {"max_latency_s": None}, {"latency_mode": "guess"}])
+def test_predictor_enabled_with_bad_constants_refuses_before_connect(tmp_path, fk, dyn, bad):
+    params = _pred_params(**bad)
+    cal = _pred_cal(params)
+    with pytest.raises(ValueError):
+        pot.cascade_factory_from_params(params, cal)
+    # Even a cascade_factory that ignores the bundle cannot start with it.
+    link = make_link(fk)
+    with pytest.raises(ValueError):
+        run("r1_shadow", link, FakeSensor(), CONFIG, tmp_path, dyn=dyn, fk=fk, opt_in=False,
+            cal=cal, params_bundle=params)
+    assert link.log["connect"] == [] and link.log["torque"] == []
+
+
+@pytest.mark.skipif(not PRED_BUNDLE.exists(), reason="predictor bundle absent")
+def test_predictor_enabled_but_cascade_without_it_refuses(tmp_path, fk, dyn):
+    params = _pred_params()
+    link = make_link(fk)
+    with pytest.raises(ValueError, match="predictor"):
+        run("r1_shadow", link, FakeSensor(), CONFIG, tmp_path, dyn=dyn, fk=fk, opt_in=False,
+            cal=_pred_cal(params), params_bundle=params)  # FakeCascade has no predictor
+    assert link.log["connect"] == []
+
+
+@pytest.mark.skipif(not PRED_BUNDLE.exists(), reason="predictor bundle absent")
+def test_cli_dry_run_refuses_bad_predictor_bundle(forbid_connect, capsys, tmp_path):
+    import ur5e_pendulum_osc as cli
+
+    params = _pred_params(c_cart=float("nan"))
+    pj = tmp_path / "bad_pred.json"
+    pj.write_text(json.dumps(params))
+    cal = tmp_path / "cal.json"
+    _pred_cal(params).to_json(cal)
+    rc = cli.main(["--stage", "r1_shadow", "--calibration", str(cal), "--params-json", str(pj), "--dry-run"])
+    assert rc == 2 and "c_cart" in capsys.readouterr().err
+    good = tmp_path / "good_pred.json"
+    good.write_text(json.dumps(_pred_params()))
+    assert cli.main(["--stage", "r1_shadow", "--calibration", str(cal), "--params-json", str(good),
+                     "--dry-run"]) == 0

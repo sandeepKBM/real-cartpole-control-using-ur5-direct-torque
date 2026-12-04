@@ -1,0 +1,182 @@
+{
+  "source": "tools/diagnostics/pendulum_flip_catch_hold.py::run_flip_catch_hold; values pinned in tests/mujoco/test_pendulum_flip_catch_hold.py; campaign outputs/goal1_cascade_sim_2026-11-30 (WP-B, 2026-11-30)",
+  "asset": "assets/ur5e_pendulum/pendulum_attachment_realrod.xml",
+  "arm_q": [
+    -2.3688,
+    -2.1801,
+    -1.8838,
+    -0.7962,
+    -1.5707963,
+    0.0206
+  ],
+  "config": "config/ur5e_mujoco_torque_osc_tuned_friction_ff.yaml (controller_kind impedance)",
+  "hanging_angle_sim": 2.993912520992083,
+  "inverted_angle_sim": -0.14768013259771007,
+  "constants": {
+    "omega": 10.833413288051156,
+    "i_pivot": 0.00023746980581744643,
+    "mgr": 0.027870131648938572,
+    "e_top": 0.055740263297877145,
+    "provenance": "simulation.ur5e_pendulum_compose.derive_pendulum_constants(model, ARM_Q_W2NEG90); SIM values, real rod must be re-identified"
+  },
+  "swingup": {
+    "k_e": 277.74847428550635,
+    "a_max": 7.143658540857182,
+    "k_pos": 15.796749462795152,
+    "k_vel": 8.179516700671257,
+    "kick_amplitude_m": 0.1456982428474961,
+    "kick_duration_s": 0.5951500761596191,
+    "provenance": "guard-clean flip 2026-08-14 (AGENTS.md Goal 1); copied from test_pendulum_flip_catch_hold.SWINGUP"
+  },
+  "lqr": {
+    "K": [
+      -28.16284809807168,
+      -100.16678005882562,
+      937.3280395379477,
+      53.96090342281156
+    ],
+    "a_max": 9.992347443544016,
+    "v_max": 1.0,
+    "provenance": "drift-0.06 cascade search, zero-frictionloss linearization (AGENTS.md LQR CATCH FIXED); v_max=pendulum_lqr_cascade.V_MAX_MPS"
+  },
+  "switch": {
+    "s_switch": 1.2,
+    "phi_switch_max_rad": 0.25,
+    "provenance": "|s|<=1.2 measured on 117-cell envelope (AGENTS.md); phi max 0.25 as in test_pendulum_flip_catch_hold._run (reference default is 0.45)"
+  },
+  "damp": {
+    "k_damp": 1.0,
+    "a_max": 0.15,
+    "k_pos": 30.0,
+    "k_vel": 12.0,
+    "provenance": "WP-B sweep k_damp in {0,0.1,0.3,1,3,10}, k_pos 30, k_vel 12, 0.5 rad hanging swing, truth sensing: k_damp=1.0 gives max|x-x0|=12.1 mm (<=15 mm), |u|<=0.15 by clip; k_damp=3 gives 15.8 mm (too big). Decay gain over free swing is small: sim hinge friction already decays 90% in 1.08 s; damp gives 1.006 s (E(1s)/E0 0.104 vs 0.146)."
+  },
+  "estimator": {
+    "n": 8,
+    "order": 2,
+    "provenance": "WP-B 5c: ONLY zero-latency configs with order 2 (n=4,8,16) pass 5/5; order 1 fails at n>=8 (lag). NO (n,order) passes at latency >=2 ms (0/120). n=8 order 2 chosen provisionally as noise/lag compromise; invalid unless end-to-end latency is ~0 or the law is made latency-robust."
+  },
+  "sim_envelope": {
+    "flip_hold_truth": {
+      "max_tcp_speed_mps": 0.9925393969593836,
+      "max_tcp_accel_mps2": 11.112143203141894,
+      "max_abs_x_dev_m": 0.18707910696560975,
+      "max_abs_y_dev_m": 0.023901577435538668,
+      "max_abs_z_dev_m": 0.009461170984504885,
+      "max_orientation_error_rad": 0.24695274379996363,
+      "max_abs_qd_radps": [
+        1.6731735177166551,
+        1.079907685674371,
+        2.1527187448750853,
+        0.5369687548969966,
+        0.007336098971075003,
+        0.6349941401820961
+      ],
+      "max_abs_tau_nm": [
+        23.843286284245576,
+        45.66459648933958,
+        27.915813741629883,
+        3.698630765215867,
+        0.4428845393688652,
+        2.0729755219745227
+      ],
+      "min_tip_z_m": 0.1950106014986847,
+      "n_runs": 1
+    },
+    "flip_hold_zero_latency_n8_o2_quantised": {
+      "max_tcp_speed_mps": 0.9977095354002781,
+      "max_tcp_accel_mps2": 10.688457151311304,
+      "max_abs_x_dev_m": 0.18878569117719246,
+      "max_abs_y_dev_m": 0.024096840010568832,
+      "max_abs_z_dev_m": 0.010933748380749175,
+      "max_orientation_error_rad": 0.24954132350137648,
+      "max_abs_qd_radps": [
+        1.6841411149892707,
+        1.0854421617772465,
+        2.162808246431688,
+        0.5388874809930733,
+        0.007368352068136411,
+        0.6374817202509971
+      ],
+      "max_abs_tau_nm": [
+        23.26364556343247,
+        45.44038175560835,
+        27.898874501436698,
+        3.7872864812621376,
+        0.44644478420894446,
+        2.0729020922945622
+      ],
+      "min_tip_z_m": 0.19485864895616686,
+      "n_runs": 5
+    },
+    "catch_only_realistic_passing": {
+      "max_tcp_speed_mps": 0.5344531897018595,
+      "max_tcp_accel_mps2": 10.941032398374457,
+      "max_abs_x_dev_m": 0.053418214053899904,
+      "max_abs_y_dev_m": 0.01579359046188633,
+      "max_abs_z_dev_m": 0.004346225424350425,
+      "max_orientation_error_rad": 0.06403433859434135,
+      "max_abs_qd_radps": [
+        0.7234677545452023,
+        0.6262840465801092,
+        1.3029214041873665,
+        0.4171244912764092,
+        0.0020547333381601865,
+        0.30965552367064786
+      ],
+      "max_abs_tau_nm": [
+        24.36513413857827,
+        51.02809689152241,
+        28.97903215151073,
+        3.999718072706014,
+        0.43444792222777345,
+        1.9828934382167436
+      ],
+      "min_tip_z_m": 0.4450146833757694,
+      "n_runs": 10
+    },
+    "damp_realistic": {
+      "max_tcp_speed_mps": 0.08346760629904496,
+      "max_tcp_accel_mps2": 1.370937938558486,
+      "max_abs_x_dev_m": 0.012280607540419819,
+      "max_abs_y_dev_m": 0.009414312385091828,
+      "max_abs_z_dev_m": 0.009853117987112414,
+      "max_orientation_error_rad": 0.03239694505412418,
+      "max_abs_qd_radps": [
+        0.11422567300228799,
+        0.005112714913235657,
+        0.1400664980067461,
+        0.006117010744674448,
+        0.0008094191639069756,
+        0.004727973181613012
+      ],
+      "max_abs_tau_nm": [
+        7.692441423228162,
+        34.65894789350913,
+        17.993121950189146,
+        2.103616363028348,
+        0.17479957518903577,
+        0.47350692069170314
+      ],
+      "min_tip_z_m": 0.20514386347089006,
+      "n_runs": 5
+    },
+    "provenance": "max over runs of run_goal1_cascade_sim envelope metrics; NOTE no flip_hold run passes with realistic (2 ms) latency, so there is no 'realistic flip_hold' envelope. TCP accel = |diff(ee_lin_vel)|/2ms (noisy upper bound)."
+  },
+  "predictor": {
+    "enabled": true,
+    "latency_mode": "measured_age",
+    "max_latency_s": 0.005,
+    "age_offset_s": 0.0,
+    "i_pivot": 0.00023746980581744643,
+    "mgr": 0.027870131648938572,
+    "c_cart": -0.0019932239018574604,
+    "b_visc": 0.0001,
+    "coulomb": 0.001,
+    "hanging_angle": 2.993912520992083,
+    "coulomb_deadband": 0.05,
+    "max_substep_s": 0.0005,
+    "history_s": 0.1,
+    "provenance": "tools/diagnostics/make_goal1_predictor_bundle.py: constants from the compiled model (assets/ur5e_pendulum/pendulum_attachment_realrod.xml, bundle arm_q) exactly as pendulum_goal1_cascade_sim.make_predictor (c_cart MEASURED world-X coupling, b_visc/coulomb = hinge dof damping/frictionloss). SIM values. measured_age: tau = clamp(encoder_age + age_offset_s, 0, max_latency_s), where the real loop's encoder age is host-rx -> now (it EXCLUDES Arduino->host transit and estimator lag; age_offset_s=0 is ASSUMED). max_latency_s = PendulumSensorLimits.max_age_ms."
+  }
+}
