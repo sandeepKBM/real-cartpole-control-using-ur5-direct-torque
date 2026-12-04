@@ -16,6 +16,7 @@ User rulings, newest first. Only the user's own words count as a ruling.
 
 ## Open
 
+- ASSUMED (agent-proposed, not a ruling): model/measured TCP motion mismatch trip 3 mm over 20 cycles (real captures max 0.29 mm); vibration guard `max_qd_hf_rms_radps` in tuned_v2_modelrate: r2_damp 0.01, r3_catch 0.032, r3_flip_hold / r1_shadow 0.03 rad/s (real tuned_v1 oscillation 0.052; real moves <= 0.002; sim flip_hold max 0.019). Re-derive after the robust-search winner.
 - ASSUMED (agent-proposed, not a ruling): per-stage rate limits in `config/ur5e_real_pendulum_goal1_osc_tuned_v2_modelrate.yaml` (r2_damp TCP 0.125 m/s / 2.1 m/s^2; r3_catch 2.0 rad/s / 0.8 m/s / 16.5 m/s^2; r3_flip_hold 3.0 rad/s / 1.5 m/s / 17.1 m/s^2), from 1.5x the 2026-11-30 bundle's sim stage peaks and >= 3x measured model-estimate noise. Re-derive from the new robust-search winner before r3.
 - PolyScope TCP offset (must be flange) and payload (pendulum assembly): user "Not sure" (2026-11-30); r0_receive logs what the robot reports, decide then.
 - Real pendulum mass / COM (free swing identifies only mgr/I).
