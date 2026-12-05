@@ -79,6 +79,23 @@ from rl_swingup import worlds as W
 from rl_swingup.noise_hook import call_hook, resolve_noise
 
 BASE_DIM = 9
+
+# Privileged (true-state) features for an ASYMMETRIC critic, ``info["priv_obs"]`` when
+# ``privileged_obs=True``. Never part of the policy observation. Layout (PRIV_DIM = 13, float32):
+#   0 sin(phi_sw_true)   1 cos(phi_sw_true)       true hinge angle from hanging
+#   2 thetadot_true / 10
+#   3 (x_true - x0) / 0.25   4 v_true              true cart (TCP) x relative to start, true x velocity
+#   5 (E_top - E_true) / E_top                     true energy error (>= 0 below the top)
+#   6 s_true / 2                                   true unstable mode thetadot + omega*phi_up
+#   7 actuation_delay_steps / 5                    world delay actually applied (after the noise rule)
+#   8 stale_fraction                               noise-episode stale-read fraction (0 if no noise model)
+#   9 wrist_gain                                   mean noise-episode torque gain of wrist_1..3 (1 if none)
+#   10 friction_scale                              world friction scale actually applied (incl. noise scale)
+#   11 (rod_scale - 1) / 0.05                      the world's rod-mass scale
+#   12 min(t / 5 s, 1)                             normalized time
+PRIV_DIM = 13
+PRIV_LAYOUT = ("sin_phi", "cos_phi", "thetadot/10", "x_dev/0.25", "v", "E_err_norm", "s/2",
+               "delay/5", "stale_frac", "wrist_gain", "friction_scale", "rod_scale_norm", "t/5")
 _FK_EVERY = 5   # ticks between tip-floor FK checks (same stride as gain-search floor_clearance)
 
 
@@ -123,6 +140,7 @@ class Goal1SwingupEnv(gym.Env):
         predictor: Optional[dict] = None, abort_on_fall: bool = True,
         law_mode: str = "policy", noise_delay_rule: str = "harness",
         sample_ff: str = "random",
+        privileged_obs: bool = False,
     ) -> None:
         """``decimation``: control ticks per policy step (500 Hz / decimation).
         ``hold_s``: LQR hold window after the handoff (0 -> terminate at the handoff, used for
@@ -173,6 +191,7 @@ class Goal1SwingupEnv(gym.Env):
             raise ValueError("sample_ff must be 'random' or 'off'")
         self.sample_ff = sample_ff   # 'off': sampled (training) worlds get friction feedforward OFF (v3n real config)
         self.hold_tol_rad = 0.35
+        self.privileged_obs = bool(privileged_obs)   # info["priv_obs"] only; touches no RNG, obs or reward
 
         su = self.params["swingup"]
         self.a_max = float(su["a_max"])
@@ -384,6 +403,8 @@ class Goal1SwingupEnv(gym.Env):
         ns.cc, ns.cfg_path = cc, cfg_path
         ns.omega, ns.mgr, ns.i_pivot = (float(constants.omega_natural_radps),
                                          float(constants.mgr_nm), float(constants.i_pivot_kgm2))
+        ns.noise_ep = noise_ep
+        ns.true_cart = (x0, 0.0)
         ns.step_i = 0
         ns.n_steps = int(self.duration_s * g1.RATE_HZ)
         ns.hold_target = int(self.hold_s * g1.RATE_HZ)
@@ -448,6 +469,7 @@ class Goal1SwingupEnv(gym.Env):
                 np.array(ep.data.site_xmat[ep.site_id]).reshape(3, 3)))
             s["jac"].append(np.array(state.jacobian, dtype=float))
             s["theta"].append(theta_true)
+        ep.true_cart = (float(state.ee_pos[0]), float(state.ee_lin_vel[0]))   # pre-noise (privileged_obs)
         if ep.nrt is not None:
             state = ep.nrt.observe(state)   # what the cascade, the adapter and the guards read
         x_cart, v_cart = float(state.ee_pos[0]), float(state.ee_lin_vel[0])
@@ -762,7 +784,35 @@ class Goal1SwingupEnv(gym.Env):
                 "peaks": rep["peaks"], "min_fk_tip_z_m": fc["min_fk_tip_z_m"],
                 "min_body_floor_clearance_m": fc["min_body_floor_clearance_m"]}
 
+    def _priv_obs(self) -> np.ndarray:
+        """True-state features for the asymmetric critic (layout above). Pure read: no RNG."""
+        ep = self._ep
+        k = ep.tick
+        c = ep.cascade
+        g1 = self._g1
+        phi_sw = g1.wrap_pi(k.theta_true - ep.hanging)
+        phi_up = g1.wrap_pi(k.theta_true - ep.inverted)
+        e = 0.5 * c.i_pivot * k.thd_true ** 2 + c.mgr * (1.0 - math.cos(phi_sw))
+        ne = ep.noise_ep
+        wg = 1.0 if ne is None else float(np.mean(np.asarray(ne.wrist_gain, dtype=np.float64).reshape(-1)[3:6]))
+        return np.array([
+            math.sin(phi_sw), math.cos(phi_sw), k.thd_true / 10.0,
+            (ep.true_cart[0] - ep.x0) / 0.25, ep.true_cart[1],
+            (c.e_top - e) / c.e_top, (k.thd_true + ep.omega * phi_up) / 2.0,
+            float(ep.world.get("delay", 0)) / 5.0,
+            0.0 if ne is None else float(ne.stale_fraction), wg,
+            float(ep.world["fs"]), (float(ep.world["rod_scale"]) - 1.0) / 0.05,
+            min(k.t / 5.0, 1.0)], dtype=np.float32)
+
     def _info(self, label) -> dict:
+        ep = self._ep
+        k = ep.tick
+        d = self._info_core(label)
+        if self.privileged_obs:
+            d["priv_obs"] = self._priv_obs()
+        return d
+
+    def _info_core(self, label) -> dict:
         ep = self._ep
         k = ep.tick
         return {
