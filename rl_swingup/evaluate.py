@@ -4,6 +4,8 @@ Actors (``--actors``, any number, scored on IDENTICAL worlds):
   law_harness        the energy law at 500 Hz through the gain search's own ``run_world``
   law_iface          the energy law through the env interface (decimation d, zero-order hold)
   stage1:<ckpt.pt>   a stage-1 policy        ppo:<model.zip>   a stage-2 policy
+  off:<ckpt.pt>      an off-policy actor from ``rl_swingup.offpolicy`` (residual / rlpd / ibrl composition
+                     included), deterministic; IBRL's selector runs on the env's privileged obs if asymmetric
 Suites: V1 / V2 / V3 (gain search ``validation_suites``: 50 worlds, delay 3 / delay 5 / K=0
 counterfactual, hold 4 s) and CAL30 (decimation-calibration set, pre-registered seeds 400000..).
 Scoring = ``Goal1SwingupEnv.official_score`` = the gain search ``run_world`` success (harness
@@ -33,6 +35,7 @@ SUITES = {"V1": "V1_delay3_latU2_8", "V2": "V2_delay5_latU2_8", "V3": "V3_K0_del
 NOISY_SUITES = {"NV1": "V1", "NV2": "V2", "NV3": "V3"}   # noisy search: realistic / worst d5 / K=0 realistic
 CAL_BASE, CAL_N = 400_000, 30
 PILOT_BASE = 600_000
+FRESH_BASE = 610_000   # N50B: the method comparison's one-look validation set (never used before the look)
 
 
 def suite_worlds(name: str, n: int) -> list[dict]:
@@ -40,6 +43,8 @@ def suite_worlds(name: str, n: int) -> list[dict]:
         return W.gs_module().random_worlds(CAL_N, CAL_BASE, delay=3, prefix="d")
     if name == "N50":   # noise-pilot set: delay 0 so the noise model supplies the actuation delay
         return W.gs_module().random_worlds(n, PILOT_BASE, delay=0, prefix="n")
+    if name == "N50B":   # same construction as N50 on fresh seeds
+        return W.gs_module().random_worlds(n, FRESH_BASE, delay=0, prefix="m")
     if name in NOISY_SUITES:   # the noisy gain search's own validation worlds (world["noise"] carried verbatim)
         return W.noisy_validation_worlds(NOISY_SUITES[name], n)
     return W.validation_worlds(SUITES[name], n)
@@ -48,7 +53,7 @@ def suite_worlds(name: str, n: int) -> list[dict]:
 def suite_settings(name: str) -> dict:
     if name in NOISY_SUITES:
         return W.suite_run_settings("V3" if NOISY_SUITES[name] == "V3" else "V1")
-    if name in ("CAL30", "N50"):
+    if name in ("CAL30", "N50", "N50B"):
         return W.suite_run_settings("V1")
     return W.suite_run_settings(SUITES[name])
 
@@ -61,6 +66,8 @@ def env_kwargs_for(a, st: dict) -> dict:
           "cfg_dir": str(a.cfg_dir)}
     if a.noise_spec:
         kw["noise"] = json.loads(a.noise_spec)
+    if any(str(lb).startswith("off:") for lb in a.actors):
+        kw["privileged_obs"] = True   # only fills info["priv_obs"] (IBRL + asym critic selector); obs / dynamics unchanged
     return kw
 
 
@@ -71,6 +78,8 @@ def actor_spec(label: str) -> dict:
         return {"kind": "stage1", "path": label.split(":", 1)[1]}
     if label.startswith("ppo:"):
         return {"kind": "ppo", "path": label.split(":", 1)[1]}
+    if label.startswith("off:"):
+        return {"kind": "off", "path": label.split(":", 1)[1]}
     raise ValueError(f"unknown actor {label!r}")
 
 
@@ -141,7 +150,7 @@ def paired(a_succ: list[bool], b_succ: list[bool]) -> dict:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--actors", nargs="+", required=True)
-    ap.add_argument("--suites", nargs="+", default=["V1"], choices=list(SUITES) + list(NOISY_SUITES) + ["CAL30", "N50"])
+    ap.add_argument("--suites", nargs="+", default=["V1"], choices=list(SUITES) + list(NOISY_SUITES) + ["CAL30", "N50", "N50B"])
     ap.add_argument("--n", type=int, default=50)
     ap.add_argument("--workers", type=int, default=1)
     ap.add_argument("--params", default=None, help="parameter set (default cand_s2_g17)")

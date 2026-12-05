@@ -30,8 +30,11 @@ def make_actor(spec: dict) -> Callable:
     """actor(obs, info) -> action in [-1, 1].
 
     kinds: ``expert`` (the law's own label), ``stage1`` (checkpoint ``.pt``, numpy forward),
-    ``ppo`` (SB3 zip, deterministic), ``zero``."""
+    ``ppo`` (SB3 zip, deterministic), ``off`` (``rl_swingup.offpolicy`` checkpoint, deterministic), ``zero``."""
     kind = spec["kind"]
+    if kind == "off":
+        from rl_swingup.offpolicy import load_actor
+        return load_actor(spec["path"])
     if kind == "expert":
         return lambda obs, info: float(info["expert_action"])
     if kind == "zero":
