@@ -163,3 +163,106 @@ searched jointly under measured real-arm noise; V1 48/50, V2 41/50, V3 2/50 in i
   clean-V1 gate is the gate; NV1-3 are reported, not gated. NOTE: seeds 70000..70004 are used for the parity check only (no
   training or selection).
 - A failed gate is reported as failed; no retraining against gate seeds.
+
+## 6. KL-mechanism A/B (pre-registered 2026-12-04 BEFORE training; experiment-diagnostic)
+
+Context. Pilots 1 and 2 left the policy within action RMS 0.007-0.017 of stage 1 and KL ~0.003 at every checkpoint, and pilot 2's
+final.zip blew up (action RMS 1.23 vs stage 1; critic value loss 63 -> 651 -> 6.6k -> 57k -> 168k -> 238k from 1,177,088 steps on,
+while `train/kl_coef` was still positive, +3.2e-05 on the last row). The cause of the blow-up is OPEN (critic instability is the
+leading candidate; not tested here).
+
+H1 (hypothesis, not an established cause): the aux KL step that runs through PPO's OWN Adam optimizer (`--aux-kl shared`, the
+historical behaviour) pins the policy to the stage-1 mean. Note Adam is not exactly scale-invariant here (moments are shared with PPO's
+gradients, so the aux step size depends on coef*g_KL relative to PPO's gradient second moment), and with coef = 0 the shared Adam still
+takes momentum steps.
+
+Arms (one variable: how/whether the aux KL acts):
+- `shared`: kl_coef0 0.1, aux step through `policy.optimizer` (the historical path; the coefficient is now clamped at >= 0).
+- `off`: no aux step at all (KL to stage 1 only measured, no_grad).
+- `separate`: kl_coef0 0.1, aux step through its OWN plain-SGD optimizer over the actor parameters + log_std, `--aux-lr 1e-3`,
+  never touching `policy.optimizer`. Reason for the value: with a gradient step on coef*KL, the contraction toward the reference per
+  minibatch step is ~ aux_lr*coef/sigma^2 = 1e-3*0.1/0.05 = 0.002; one update runs 2 epochs x 22 minibatches = 44 steps, i.e. a ~8%
+  contraction of the mean offset per PPO update at coef 0.1 (decaying with progress): a soft penalty that PPO's own steps can
+  overcome, rather than a hard anchor (aux_lr ~0.1 would close the offset in one update, ~= the pinned case) or no pull (aux_lr
+  ~1e-5). Not tuned further; a single value.
+
+Shared settings (identical in all arms): start `outputs/rl_swingup/stage1_v3n/policy.pt`, params v3n, `--sample-ff off`, log_std
+init -1.5 (KL reference std = same), PPO lr 3e-4, guard penalty 20, gamma 0.995, n_steps 256, batch 256, 20 envs, training hold
+3 s, critic warm-up 3 updates, seed 0 (same env seeds), FIXED noise level `realistic` from the start (no curriculum;
+`--curriculum 0 0 2 2`), 400,000 steps per arm, checkpoint every 50k. No reward or value-normalisation change (one variable at a
+time); the critic blow-up is the NEXT item.
+
+Probe: a fixed set of 2000 observations from stage-1_v3n rollouts under realistic noise (training-range seeds 900000..900005, not
+eval seeds), saved once and shared by all arms (`outputs/rl_swingup/ab_kl/probe_obs.npz`). `train/act_rms_vs_ref` = RMS(policy mean
+action - stage-1 mean action) on the probe, logged every PPO update; per-checkpoint values are read off at the checkpoint steps.
+
+Refutation rule (fixed now): H1 is REFUTED if the `off` arm also stays within action RMS <= 0.02 of stage 1 at 400k steps
+(then the pinning is not due to the aux step: PPO itself is not moving the policy). H1 is SUPPORTED if `off` ends with RMS > 0.02
+while `shared` stays <= 0.02. `separate` tells whether an isolated penalty restores learning without the pin (reported: RMS, success
+trend). Not a pass rule on policy quality.
+
+Reported per arm: per-checkpoint action RMS, KL (`train/kl_ref`), policy std, value loss (progress.csv), training success/trip rate;
+and the N50 eval of each arm's FINAL checkpoint (400k) at realistic and at worst, ONLINE guard primary (post-hoc secondary), against
+law_iface and stage1_v3n on the same seeds (N50 = seeds 600000..600049, v3n params, noise delay from the model; same noise draws).
+
+## 7. Method comparison: repaired PPO, residual SAC, RLPD, IBRL (pre-registered 2026-12-04 BEFORE any training)
+
+Question: does any of five RL fine-tuning methods beat the energy law through the policy interface (law_iface) under the
+measured real-arm noise, including the delay-5 stress set NV2?
+
+What section 6 showed, which sets this design. Training at fixed realistic noise (delay 3) made the policies swing up faster
+(median switch about 2.1 s against about 4 s for the law on NV1 / NV2 in two arms) and worse on NV2 (16, 26 and 35 of 50 against the
+law's 41). Hypothesis, not tested: the discounted reward pays more for an early success, and the training never saw a 5-step delay.
+This comparison changes the training distribution. It does not change the reward.
+
+Common to every arm:
+- Params v3n. Start from `outputs/rl_swingup/stage1_v3n/policy.pt`: the PPO initial actor, the residual base and the IBRL proposer.
+  RLPD trains a new actor from the demos. `--sample-ff off`, guard penalty 20, gamma 0.995, training hold 3 s, duration 30 s,
+  seed 0.
+- Noise schedule by training progress: off 0-10 %, realistic 10-45 %, mid 45-75 %, worst 75-100 %, with `--delay-max 5`: the mid
+  and worst stages draw the actuation delay U{3,5}; realistic stays at the measured 3. Change in the training distribution against
+  section 6: worst-level noise and delays of 4 and 5 steps enter training. A delay of 5 is beyond the measured 3-4 steps; it is a
+  stress margin, chosen so that NV2 is inside the training range.
+- Budget: 500,000 env steps or 4 h wall clock per arm, whichever comes first; the steps reached are reported. Checkpoints every
+  50k steps. Only the FINAL checkpoint is evaluated. No checkpoint selection.
+
+Arms:
+- P, repaired PPO (`rl_swingup.stage2`): `--aux-kl off`, `--critic-warmup-steps 50000`, `--norm-reward`, lr 3e-4, log_std init
+  -1.5, 22 envs. `--aux-kl off` because in section 6 that arm lost least on NV2 (35 against 26 and 16) and scored best on NV1.
+- RS, residual SAC (`rl_swingup.offpolicy --mode residual --algo sac`): r_max 0.3, 2 critics, UTD 1, critic warm-up 20,000 steps,
+  symmetric critic, 8 envs.
+- RA, residual SAC with the asymmetric critic: as RS plus `--asym-critic` (the 13 true-state features of `env.PRIV_LAYOUT`).
+- L, RLPD (`--mode rlpd --algo sac`): 10 critics with LayerNorm, target = min over a random pair, UTD 4 (RLPD uses 20; 4 for
+  compute), demos 50/50, symmetric critic, 8 envs.
+- I, IBRL (`--mode ibrl --algo td3`): proposer stage1_v3n, symmetric critic (so the selector can run on the real arm), demos
+  50/50, 8 envs.
+
+Demos for L and I: law_iface rollouts from `rl_swingup.demos`, 240 episodes cycling off / realistic / mid / worst with
+`--delay-max 5`, seeds 200000.. (disjoint from training seeds 100000.., the probe set 900000.. and every evaluation seed). All
+transitions are kept, not only successful episodes.
+
+Untuned values, stated and not searched: r_max 0.3, initial alpha 0.1, target entropy -1, q_clip 100, q_abort 500, the UTD values,
+the critic warm-up lengths.
+
+Evaluation, the same for every arm, law_iface and stage1_v3n (v3n params, deterministic actors, same worlds and noise draws):
+- N50 realistic and N50 worst (seeds 600000..600049, noise seed 1000). The online guard on the measured state is the PRIMARY score.
+- NV1 (seeds 70000..) and NV2 (71000..; worst noise, delay 5), with the noise taken verbatim from the worlds.
+
+Decision rule for each arm (fixed now):
+- "Better than the law" needs both:
+  (a) on the 100 paired worlds N50-worst + NV2, an exact one-sided binomial (McNemar) test of only-arm against only-law
+  discordants gives p < 0.01 (Bonferroni for 5 arms);
+  (b) on the 100 paired worlds N50-realistic + NV1, only-law minus only-arm is at most 2.
+- "Worse than the law": the same test the other way gives p < 0.01 on either pair of sets. Otherwise "no difference shown".
+- If one or more arms are better, the arm with the largest (only-arm minus only-law) on N50-worst + NV2 gets ONE look on fresh
+  worlds: suite N50B (seeds 610000..610049), realistic and worst, online guard, against law_iface. The result is reported as it is,
+  with no retraining before or after the look.
+- No arm is re-run with changed settings inside this comparison. Any follow-up is a new pre-registered section.
+
+Reported for every arm: counts with Clopper-Pearson 95 % CIs; paired discordants against the law and against stage1_v3n; |s| at
+the switch p50 / p95; median time to the switch; trip reasons; steps reached and wall clock; training curves (success and trip
+rate per noise stage, critic loss and Q mean, action RMS against stage 1 on the probe set).
+
+Compute: all five arms and the demos run in the Slurm hold 1582384 (ilab3), 1 thread per process. The off-policy arms are
+limited by their single learner process, not by simulation, so 8 envs each is enough. The 4 h wall-clock cap can stop the
+slower arms (RLPD with UTD 4 and 10 critics) before 500,000 steps; the steps reached are reported.
