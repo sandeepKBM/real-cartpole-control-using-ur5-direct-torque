@@ -40,3 +40,31 @@ def test_stale_p_range_drawn_per_episode_within_bounds():
         assert all(d in (3, 4) for d in dl)
     finally:
         e.close()
+
+
+def test_stage_noise_delay_max_widens_only_mid_and_worst():
+    pytest.importorskip("stable_baselines3")
+    from rl_swingup.stage2 import CURRICULUM_STAGES, stage_noise
+    for name, level, extra in CURRICULUM_STAGES:          # default: the table unchanged
+        assert stage_noise(name) == (level, dict(extra))
+    assert stage_noise("off", 5) == ("off", {})
+    assert stage_noise("realistic", 5) == ("realistic", {})
+    lv, mid = stage_noise("mid", 5)
+    assert lv == "worst" and mid == {"stale_p_range": [0.0, 0.10], "delay_range": [3, 5]}
+    assert stage_noise("worst", 5) == ("worst", {"delay_range": [3, 5]})
+    assert CURRICULUM_STAGES[2][2]["delay_range"] == [3, 4]   # the shared table is not mutated
+
+
+def test_worst_with_delay_max_5_draws_delay_5():
+    spec = {"model": None, "level": "worst", "seed": 5, "overrides": {"delay_range": [3, 5]}}
+    e = Goal1SwingupEnv(decimation=5, history_k=2, hold_s=0.0, duration_s=0.5, noise=spec,
+                        world_sampler=lambda s: W.sample_world(s, delay_choices=(0,)),
+                        noise_delay_rule="override")
+    try:
+        dl = set()
+        for sd in range(20, 44):
+            e.reset(seed=sd)
+            dl.add(e._ep.nrt.summary()["actuation_delay_steps"])
+        assert dl <= {3, 4, 5} and 5 in dl
+    finally:
+        e.close()

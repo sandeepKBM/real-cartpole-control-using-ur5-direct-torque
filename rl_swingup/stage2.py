@@ -47,6 +47,16 @@ CURRICULUM_STAGES = (("off", "off", {}), ("realistic", "realistic", {}),
                      ("worst", "worst", {}))
 
 
+def stage_noise(name: str, delay_max=None) -> tuple[str, dict]:
+    """(real-arm noise level, extra overrides) of curriculum stage ``name``. ``delay_max`` widens the mid / worst
+    actuation-delay draw to U{3, delay_max} -- a stress range beyond the measured 3-4 steps (None: unchanged)."""
+    _, level, extra = next(c for c in CURRICULUM_STAGES if c[0] == name)
+    extra = dict(extra)
+    if delay_max is not None and name in ("mid", "worst"):
+        extra["delay_range"] = [3, int(delay_max)]
+    return level, extra
+
+
 def env_kwargs(a) -> dict:
     return {"params": a.params, "decimation": a.decimation, "history_k": a.history_k, "hold_s": a.hold_s,
             "duration_s": a.duration_s, "online_rate_guard": True, "online_tip_guard": True,
@@ -73,6 +83,16 @@ def _make_env_fn(kw: dict, rank: int, seed: int, noise_spec):
     return _f
 
 
+def wrap_norm_reward(venv, gamma: float, enabled: bool):
+    """SB3 ``VecNormalize(norm_obs=False, norm_reward=True)``: rewards are divided by the running std of the
+    discounted return (observations are NOT touched, so the saved policy needs no normalisation stats at
+    evaluation). Disabled -> the venv is returned unchanged."""
+    if not enabled:
+        return venv
+    from stable_baselines3.common.vec_env import VecNormalize
+    return VecNormalize(venv, norm_obs=False, norm_reward=True, gamma=float(gamma), clip_reward=10.0)
+
+
 def make_vec_env(a, n_envs: int, noise_spec=None, dummy: bool = False):
     from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv
     kw = env_kwargs(a)
@@ -82,6 +102,37 @@ def make_vec_env(a, n_envs: int, noise_spec=None, dummy: bool = False):
     return SubprocVecEnv(fns, start_method="spawn")
 
 
+def load_or_build_probe(a, out: Path, n_worlds: int = 6, max_obs: int = 2000):
+    """Fixed probe observations: stage-1 policy rollouts (realistic noise, training-range seeds) -- the same set for
+    every arm that is given the same ``--probe-obs`` file; built once and saved when absent."""
+    path = Path(a.probe_obs) if a.probe_obs else out / "probe_obs.npz"
+    if path.exists():
+        return np.load(path)["obs"].astype(np.float32)
+    from rl_swingup.env import Goal1SwingupEnv
+    from rl_swingup.policy import NumpyPolicy
+    s1 = NumpyPolicy.from_checkpoint(a.stage1)
+    kw = env_kwargs(a)
+    kw["reward"] = __import__("rl_swingup.env", fromlist=["RewardConfig"]).RewardConfig(**kw["reward"])
+    kw["noise"] = {"model": None, "level": "realistic", "seed": 777, "overrides": {}}
+    kw["hold_s"] = 0.0
+    env = Goal1SwingupEnv(**kw)
+    O = []
+    try:
+        for k in range(n_worlds):
+            obs, info = env.reset(seed=900000 + k)
+            for _ in range(600):
+                O.append(obs)
+                obs, _, term, trunc, info = env.step(np.array([s1.act(obs)], np.float32))
+                if term or trunc:
+                    break
+    finally:
+        env.close()
+    O = np.asarray(O, np.float32)[:max_obs]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(path, obs=O)
+    return O
+
+
 def build_kl_ppo():
     """Defined lazily so importing this module does not import torch / sb3."""
     import torch as th
@@ -89,7 +140,14 @@ def build_kl_ppo():
 
     class KLPPO(PPO):
         def __init__(self, *args, ref_ckpt=None, kl_coef0=0.5, aux_epochs=2, vf_warmup_iters=3,
-                     ref_log_std=-2.3, **kw):
+                     ref_log_std=-2.3, critic_warmup_steps=0, aux_kl="shared", aux_lr=1e-3, probe_obs=None, **kw):
+            if aux_kl not in ("shared", "separate", "off"):
+                raise ValueError("aux_kl must be shared|separate|off")
+            self.critic_warmup_steps = int(critic_warmup_steps)   # >0 replaces the iteration-count warm-up
+            self.aux_kl = aux_kl
+            self.aux_lr = float(aux_lr)
+            self._aux_opt = None
+            self.probe_obs = None if probe_obs is None else th.as_tensor(np.asarray(probe_obs), dtype=th.float32)
             self.ref_ckpt = None if ref_ckpt is None else str(ref_ckpt)
             self.kl_coef0 = float(kl_coef0)
             self.aux_epochs = int(aux_epochs)
@@ -113,38 +171,70 @@ def build_kl_ppo():
                 p.requires_grad_(flag)
             pol.log_std.requires_grad_(flag)
 
+        def _actor_params(self):
+            pol = self.policy
+            return (list(pol.mlp_extractor.policy_net.parameters()) + list(pol.action_net.parameters())
+                    + [pol.log_std])
+
+        def _kl_to_ref(self, obs, mu_ref):
+            dist = self.policy.get_distribution(obs)
+            mu, sig = dist.distribution.mean, dist.distribution.stddev
+            sig_ref = float(np.exp(self.ref_log_std))
+            return (th.log(sig / sig_ref) + (sig_ref ** 2 + (mu_ref - mu) ** 2) / (2 * sig ** 2) - 0.5).mean()
+
+        def probe_act_rms(self):
+            """RMS of (policy mean action - stage-1 mean action) on the fixed probe observations."""
+            po = getattr(self, "probe_obs", None)
+            if po is None:
+                return None
+            with th.no_grad():
+                mu = self.policy.get_distribution(po).distribution.mean
+                return float(th.sqrt(((mu - self._ref()(po)) ** 2).mean()))
+
         def train(self) -> None:
-            warm = self._iters < self.vf_warmup_iters
+            if self.critic_warmup_steps > 0:   # actor + log_std frozen (critic only) until N env steps
+                warm = self.num_timesteps < self.critic_warmup_steps
+            else:
+                warm = self._iters < self.vf_warmup_iters
             if warm:
                 self._set_actor_grad(False)
             super().train()
             if warm:
                 self._set_actor_grad(True)
             self._iters += 1
+            rms = self.probe_act_rms()
+            if rms is not None:
+                self.logger.record("train/act_rms_vs_ref", rms)
             if self.ref_ckpt is None or warm:
                 return
-            coef = self.kl_coef0 * float(self._current_progress_remaining)
+            # coefficient clamped at >= 0 in every mode (progress_remaining goes negative past total_timesteps)
+            coef = max(self.kl_coef0 * float(self._current_progress_remaining), 0.0)
             obs_all = th.as_tensor(self.rollout_buffer.observations.reshape(-1, self.rollout_buffer.obs_shape[0]),
                                    dtype=th.float32)
             ref = self._ref()
             with th.no_grad():
                 mu_ref = ref(obs_all)
-            sig_ref = float(np.exp(self.ref_log_std))
             kls = []
-            for _ in range(self.aux_epochs):
-                perm = th.randperm(len(obs_all))
-                for i in range(0, len(obs_all), self.batch_size):
-                    idx = perm[i:i + self.batch_size]
-                    dist = self.policy.get_distribution(obs_all[idx])
-                    mu = dist.distribution.mean
-                    sig = dist.distribution.stddev
-                    kl = (th.log(sig / sig_ref) + (sig_ref ** 2 + (mu_ref[idx] - mu) ** 2) / (2 * sig ** 2)
-                          - 0.5).mean()
-                    self.policy.optimizer.zero_grad()
-                    (coef * kl).backward()
-                    th.nn.utils.clip_grad_norm_(self.policy.parameters(), self.max_grad_norm)
-                    self.policy.optimizer.step()
-                    kls.append(float(kl))
+            if self.aux_kl == "off":
+                with th.no_grad():     # diagnostic only: no parameter, optimizer or grad change
+                    kls.append(float(self._kl_to_ref(obs_all, mu_ref)))
+            else:
+                if self.aux_kl == "separate":
+                    if self._aux_opt is None:   # own optimizer: policy.optimizer (PPO's Adam) is never touched
+                        self._aux_opt = th.optim.SGD(self._actor_params(), lr=self.aux_lr)
+                    opt = self._aux_opt
+                else:   # "shared": the historical path, steps PPO's own Adam
+                    opt = self.policy.optimizer
+                for _ in range(self.aux_epochs):
+                    perm = th.randperm(len(obs_all))
+                    for i in range(0, len(obs_all), self.batch_size):
+                        idx = perm[i:i + self.batch_size]
+                        kl = self._kl_to_ref(obs_all[idx], mu_ref[idx])
+                        opt.zero_grad()
+                        (coef * kl).backward()
+                        th.nn.utils.clip_grad_norm_(self.policy.parameters(), self.max_grad_norm)
+                        opt.step()
+                        kls.append(float(kl))
             self.logger.record("train/kl_ref", float(np.mean(kls)))
             self.logger.record("train/kl_coef", coef)
 
@@ -157,9 +247,10 @@ def build_callbacks(a, out: Path, venv):
     class NoiseCurriculum(BaseCallback):
         """off -> realistic -> worst at the fractions of ``total_timesteps`` in ``stages``."""
 
-        def __init__(self, noise_spec, total, stages=(0.0, 0.10, 0.45, 0.75)):
+        def __init__(self, noise_spec, total, stages=(0.0, 0.10, 0.45, 0.75), delay_max=None):
             super().__init__()
             self.spec, self.stages, self.level, self.total = noise_spec, stages, None, float(total)
+            self.delay_max = delay_max
 
         def _level_for(self, frac):
             lv = CURRICULUM_STAGES[0][0]
@@ -174,7 +265,7 @@ def build_callbacks(a, out: Path, venv):
             lv = self._level_for(self.num_timesteps / self.total)
             if lv != self.level:
                 self.level = lv
-                _, level, extra = next(c for c in CURRICULUM_STAGES if c[0] == lv)
+                level, extra = stage_noise(lv, self.delay_max)
                 ov = {**dict(self.spec.get("overrides") or {}), **extra}
                 self.training_env.env_method("set_noise", {**self.spec, "level": level, "overrides": ov})
                 self.logger.record("curriculum/noise_level", [c[0] for c in CURRICULUM_STAGES].index(lv))
@@ -220,7 +311,7 @@ def build_callbacks(a, out: Path, venv):
             return not (self.max and time.time() - self.t0 > self.max)
 
     noise_spec = json.loads(a.noise_spec) if a.noise_spec else None
-    return [NoiseCurriculum(noise_spec, a.total_steps, tuple(a.curriculum)), WallStop(a.max_wall_s), Ckpt(a.ckpt_every, out), EpLog(out / "episodes.jsonl")]
+    return [NoiseCurriculum(noise_spec, a.total_steps, tuple(a.curriculum), getattr(a, "delay_max", None)), WallStop(a.max_wall_s), Ckpt(a.ckpt_every, out), EpLog(out / "episodes.jsonl")]
 
 
 def main(argv=None) -> int:
@@ -234,14 +325,25 @@ def main(argv=None) -> int:
     ap.add_argument("--lr", type=float, default=1e-4)
     ap.add_argument("--gamma", type=float, default=0.995)
     ap.add_argument("--kl-coef0", type=float, default=0.5)
+    ap.add_argument("--aux-kl", default="shared", choices=["shared", "separate", "off"],
+                    help="stage-1 KL aux step: shared = PPO's own Adam (historical), separate = own SGD optimizer, off = none")
+    ap.add_argument("--aux-lr", type=float, default=1e-3, help="SGD lr of the separate aux optimizer")
+    ap.add_argument("--probe-obs", default=None, help="npz with 'obs' (fixed probe set); built from stage-1 rollouts if absent")
     ap.add_argument("--sample-ff", default="random", choices=["random", "off"])
     ap.add_argument("--log-std-init", type=float, default=-2.3,
                     help="initial policy log-std; the KL reference std is set to the same value")
     ap.add_argument("--guard-penalty", type=float, default=50.0, help="RewardConfig.guard (trip penalty)")
-    ap.add_argument("--vf-warmup-iters", type=int, default=3)
+    ap.add_argument("--vf-warmup-iters", type=int, default=3,
+                    help="legacy: critic-only for the first N PPO updates (ignored when --critic-warmup-steps > 0)")
+    ap.add_argument("--critic-warmup-steps", type=int, default=0,
+                    help="actor and log_std frozen (critic only) until this many env steps; replaces --vf-warmup-iters")
+    ap.add_argument("--norm-reward", action="store_true",
+                    help="SB3 VecNormalize(norm_obs=False, norm_reward=True) return normalisation (default off)")
     ap.add_argument("--noise-spec", default=None, help="JSON real-arm noise spec; curriculum steps its level")
     ap.add_argument("--curriculum", type=float, nargs=4, default=[0.0, 0.10, 0.45, 0.75],
                     help="progress fractions at which noise level becomes off/realistic/mid/worst")
+    ap.add_argument("--delay-max", type=int, default=None,
+                    help="mid / worst stages draw the actuation delay U{3, delay_max} (default: the stage's own range)")
     ap.add_argument("--max-wall-s", type=float, default=0.0, help="stop (and save) after this wall time")
     ap.add_argument("--hold-s", type=float, default=10.0)
     ap.add_argument("--duration-s", type=float, default=30.0)
@@ -270,16 +372,18 @@ def main(argv=None) -> int:
     out.mkdir(parents=True, exist_ok=True)
     (out / "stage2_config.json").write_text(json.dumps(vars(a), indent=1, default=str))
     KLPPO = build_kl_ppo()
+    probe = load_or_build_probe(a, out)
     noise_spec = json.loads(a.noise_spec) if a.noise_spec else None
     start_spec = None if noise_spec is None else {**noise_spec, "level": "off"}
-    venv = make_vec_env(a, a.n_envs, start_spec)
+    venv = wrap_norm_reward(make_vec_env(a, a.n_envs, start_spec), a.gamma, a.norm_reward)
     from stable_baselines3.common.logger import configure
     if a.resume:
         model = KLPPO.load(a.resume, env=venv, device="cpu", ref_ckpt=a.stage1)
         model.ref_ckpt = str(a.stage1)
     else:
         model = KLPPO(
-            "MlpPolicy", venv, ref_ckpt=a.stage1, kl_coef0=a.kl_coef0, ref_log_std=a.log_std_init, vf_warmup_iters=a.vf_warmup_iters,
+            "MlpPolicy", venv, ref_ckpt=a.stage1, kl_coef0=a.kl_coef0, ref_log_std=a.log_std_init,
+            aux_kl=a.aux_kl, aux_lr=a.aux_lr, probe_obs=probe, vf_warmup_iters=a.vf_warmup_iters, critic_warmup_steps=a.critic_warmup_steps,
             n_steps=a.n_steps, batch_size=a.batch_size, learning_rate=a.lr, gamma=a.gamma, device="cpu",
             seed=a.seed, verbose=0, ent_coef=0.0,
             policy_kwargs=dict(net_arch=dict(pi=list(ck["hidden"]), vf=[128, 128]),
@@ -290,6 +394,8 @@ def main(argv=None) -> int:
     model.learn(a.total_steps, callback=build_callbacks(a, out, venv), reset_num_timesteps=not a.resume,
                 progress_bar=False)
     model.save(out / "final.zip")
+    if a.norm_reward:
+        venv.save(str(out / "vecnormalize.pkl"))
     steps_s = a.total_steps / (time.time() - t0)
     (out / "result.json").write_text(json.dumps({"total_steps": a.total_steps, "wall_s": time.time() - t0,
                                                  "env_steps_per_s": steps_s}))
