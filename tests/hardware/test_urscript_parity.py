@@ -222,6 +222,7 @@ def _urscript_reference_tau(
     kp_rot_wrist: float = 0.0,
     kd_rot_wrist: float = 0.0,
     quat0: np.ndarray | None = None,
+    rot_pd_legacy: bool = False,
 ) -> dict[str, np.ndarray]:
     """Faithful Python transcription of ``x_axis_osc_inner.script.template``.
 
@@ -279,12 +280,18 @@ def _urscript_reference_tau(
     # Wrist-orientation task (2026-08-01) -- template: computed after tau_post,
     # deliberately outside the Lambda-weighted wrench pipeline above. Mirrors
     # controller_core.x_axis_cartesian_impedance.compute()'s tau_orient_wrist
-    # exactly: J_rot.T @ (kp_rot_wrist*e_rot - kd_rot_wrist*omega) * mask.
+    # exactly: J_rot.T @ (kp_rot_wrist*e_w - kd_rot_wrist*omega) * mask, e_w = -R0 @ e_rot.
     tau_orient_wrist = np.zeros(6, dtype=np.float64)
     if use_wrist_orient:
         assert quat0 is not None, "quat0 required when use_wrist_orient=True"
         quat_cur = _urscript_rotvec_to_quat(tcp[3:6])
         e_rot_w = _urscript_orientation_error_vec(quat0, quat_cur)
+        if not rot_pd_legacy:
+            # Template: e_w = -vec(quat0 * [0, e_b] * conj(quat0)) = -R0 @ e_b (2026-12-07).
+            e_q = _urscript_quat_mul(
+                _urscript_quat_mul(quat0, np.array([0.0, *e_rot_w])), _urscript_quat_conj(quat0)
+            )
+            e_rot_w = -np.asarray(e_q[1:4], dtype=np.float64)
         m_wrist = np.array(
             [
                 kp_rot_wrist * e_rot_w[0] - kd_rot_wrist * wx,

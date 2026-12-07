@@ -293,6 +293,8 @@ def osc_x_axis_transport():
   use_lambda = {{USE_LAMBDA}}
   use_nullspace = {{USE_NULLSPACE}}
   use_wrist_orient = {{USE_WRIST_ORIENT}}
+  # 0: restoring world-frame orientation error -R0 @ e_b (2026-12-07); 1: old +e_b.
+  rot_pd_legacy = {{ROT_PD_LEGACY}}
   kp_rot_wrist = {{KP_ROT_WRIST}}
   kd_rot_wrist = {{KD_ROT_WRIST}}
   # Fixed wrist-orientation task mask (not user-configurable -- literal port of
@@ -457,12 +459,17 @@ def osc_x_axis_transport():
     # see the header comment and
     # docs/status/urscript_wrist_orientation_parity_2026-08-01.md. Mirrors
     # controller_core.x_axis_cartesian_impedance.compute()'s tau_orient_wrist
-    # exactly: J_rot.T @ (kp_rot_wrist*e_rot - kd_rot_wrist*omega), masked to
+    # exactly: J_rot.T @ (kp_rot_wrist*e_w - kd_rot_wrist*omega), e_w = -R0 @ e_rot, masked to
     # the wrist joints via wrist_mask.
     tau_orient_wrist = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     if use_wrist_orient == 1:
       quat_cur = rotvec_to_quat([tcp[3], tcp[4], tcp[5]])
       e_rot_w = orientation_error_vec(quat0, quat_cur)
+      if rot_pd_legacy == 0:
+        # e_w = -R0 @ e_b, computed as -vec(quat0 * [0, e_b] * conj(quat0)).
+        e_rot_q = quat_mul(quat_mul(quat0, [0.0, e_rot_w[0], e_rot_w[1], e_rot_w[2]]), quat_conj(quat0))
+        e_rot_w = [-e_rot_q[1], -e_rot_q[2], -e_rot_q[3]]
+      end
       mx_w = kp_rot_wrist * e_rot_w[0] - kd_rot_wrist * wx
       my_w = kp_rot_wrist * e_rot_w[1] - kd_rot_wrist * wy
       mz_w = kp_rot_wrist * e_rot_w[2] - kd_rot_wrist * wz

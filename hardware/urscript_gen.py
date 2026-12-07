@@ -123,6 +123,9 @@ class UrscriptOscParams:
     use_wrist_orientation_task: bool = False
     kp_rot_wrist: float = 0.0
     kd_rot_wrist: float = 0.0
+    # Orientation PD sign (2026-12-07): the wrist term uses the restoring world-frame error
+    # -R0 @ e_b, as the Python controller does; True reproduces the old +e_b (pushed away).
+    rotation_pd_legacy_sign: bool = False
 
 
 def load_params_from_yaml(
@@ -169,6 +172,7 @@ def load_params_from_yaml(
         use_wrist_orientation_task=bool(ctrl.get("wrist_orientation_task", False)),
         kp_rot_wrist=float(gains.get("kp_rot_wrist", 0.0)),
         kd_rot_wrist=float(gains.get("kd_rot_wrist", 0.0)),
+        rotation_pd_legacy_sign=bool(ctrl.get("rotation_pd_legacy_sign", False)),
     )
 
 
@@ -212,6 +216,7 @@ def render_urscript(
         "{{USE_WRIST_ORIENT}}": "1" if params.use_wrist_orientation_task else "0",
         "{{KP_ROT_WRIST}}": f"{params.kp_rot_wrist:.12g}",
         "{{KD_ROT_WRIST}}": f"{params.kd_rot_wrist:.12g}",
+        "{{ROT_PD_LEGACY}}": "1" if params.rotation_pd_legacy_sign else "0",
         "{{TASK_RESAMPLE_FACTOR}}": f"{params.task_resample_factor:.12g}",
         "{{TASK_RESAMPLE_MIN_SCALE}}": f"{params.task_resample_min_scale:.12g}",
         "{{TASK_RESAMPLE_MAX_ITERS}}": str(int(params.task_resample_max_iters)),

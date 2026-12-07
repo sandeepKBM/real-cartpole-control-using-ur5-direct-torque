@@ -8,7 +8,7 @@ from typing import Any
 import numpy as np
 
 from .box_qp import solve_box_qp
-from .kinematics_utils import orientation_error_vec_wxyz
+from .kinematics_utils import orientation_error_vec_wxyz, orientation_error_world_restoring
 from .state_types import as_impedance_robot_state
 from .x_axis_cartesian_impedance import CartesianImpedanceConfig, CartesianImpedanceOutput
 
@@ -40,6 +40,7 @@ class TorqueTaskQPConfig(CartesianImpedanceConfig):
             kd_z=base.kd_z,
             kp_rot=base.kp_rot,
             kd_rot=base.kd_rot,
+            rotation_pd_legacy_sign=base.rotation_pd_legacy_sign,
             kp_posture=base.kp_posture,
             kd_posture=base.kd_posture,
             kd_joint=base.kd_joint,
@@ -194,7 +195,10 @@ class TorqueTaskQPController:
         fx, fy, fz = float(forces[0]), float(forces[1]), float(forces[2])
         e_rot = orientation_error_vec_wxyz(quat_ref, quat)
         ori_norm = float(np.linalg.norm(e_rot))
-        m = self.cfg.kp_rot * e_rot - self.cfg.kd_rot * omega
+        e_rot_pd = (
+            e_rot if self.cfg.rotation_pd_legacy_sign else orientation_error_world_restoring(quat_ref, quat)
+        )
+        m = self.cfg.kp_rot * e_rot_pd - self.cfg.kd_rot * omega
         wrench = np.array([fx, fy, fz, m[0], m[1], m[2]], dtype=np.float64)
 
         cond = float(np.linalg.cond(jacobian))

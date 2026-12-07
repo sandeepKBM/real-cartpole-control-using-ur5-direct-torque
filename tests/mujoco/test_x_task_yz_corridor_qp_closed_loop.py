@@ -323,15 +323,16 @@ def test_corridor_alone_walks_into_a_near_singularity_that_the_cbf_prevents():
     intact and is still large: measured mu 1.59e-5 (corridor alone) vs
     4.33e-4 (both) -- a 27x difference, held exactly at the start pose's own
     mu. What did NOT survive is the old "...and the move completes" half: see
-    the separate test below. The ratio bound is loosened from 50x to 20x
-    against the measured 27x, and the absolute floor -- which is the claim
+    the separate test below. The ratio bound is 8x against the measured 10.6x
+    (27x before the orientation PD sign fix), and the absolute floor -- which is the claim
     that actually means something, mu held at/above the barrier -- is kept
     unchanged.
     """
     corr = rollout("corridor", UNVALIDATED_DX)
     both = rollout("both", UNVALIDATED_DX)
     assert corr.min_manipulability < 1.0e-4
-    assert both.min_manipulability > 20.0 * corr.min_manipulability
+    # Restoring orientation PD (2026-12-07): measured 4.08e-5 (corridor) vs 4.33e-4 (both), 10.6x.
+    assert both.min_manipulability > 8.0 * corr.min_manipulability
     assert both.min_manipulability > 3.0e-4
     assert both.infeasible_steps == 0
 

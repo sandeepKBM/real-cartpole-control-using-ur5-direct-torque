@@ -18,7 +18,7 @@ from typing import Any
 
 import numpy as np
 
-from ..kinematics_utils import orientation_error_vec_wxyz
+from ..kinematics_utils import orientation_error_vec_wxyz, orientation_error_world_restoring
 from ..manipulability_cbf import JacobianFn, manipulability_cbf_filter
 from ..state_types import as_impedance_robot_state
 from .config import CartesianImpedanceConfig
@@ -643,7 +643,10 @@ class XAxisCartesianImpedanceController:
 
         e_rot = orientation_error_vec_wxyz(quat_ref, quat)
         ori_norm = float(np.linalg.norm(e_rot))
-        M = self.cfg.kp_rot * e_rot - self.cfg.kd_rot * omega
+        e_rot_pd = (
+            e_rot if self.cfg.rotation_pd_legacy_sign else orientation_error_world_restoring(quat_ref, quat)
+        )
+        M = self.cfg.kp_rot * e_rot_pd - self.cfg.kd_rot * omega
 
         # Each scalar force goes into ITS OWN world-axis row of the wrench --
         # this is the second half of the axis fix (computing the error against
@@ -1197,7 +1200,7 @@ class XAxisCartesianImpedanceController:
             # (currently zero-gain) rotational block, masked to act mostly
             # through the wrist chain -- see WRIST_ORIENTATION_MASK.
             J_rot = J[3:6, :]
-            m_wrist = self.cfg.kp_rot_wrist * e_rot - self.cfg.kd_rot_wrist * omega
+            m_wrist = self.cfg.kp_rot_wrist * e_rot_pd - self.cfg.kd_rot_wrist * omega
             tau_orient_wrist = (J_rot.T @ m_wrist) * WRIST_ORIENTATION_MASK
 
         # Gravity is computed here, BEFORE the friction-feedforward block below,

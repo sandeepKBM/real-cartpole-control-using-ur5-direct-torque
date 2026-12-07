@@ -524,7 +524,8 @@ def test_wrist_orientation_task_matches_masked_jacobian_transpose_formula():
     state.update(ee_quat=quat_cur, ee_ang_vel=omega, target_x=0.4)
     out = ctl.compute(state)
 
-    e_rot_expected = orientation_error_vec_wxyz(quat_ref, quat_cur)
+    # Restoring world-frame error (2026-12-07): -R_ref @ e_b; R_ref = I here, so -e_b.
+    e_rot_expected = -orientation_error_vec_wxyz(quat_ref, quat_cur)
     m_wrist_expected = kp_rot_wrist * e_rot_expected - kd_rot_wrist * omega
     j_rot = np.eye(6)[3:6, :]
     tau_orient_wrist_expected = (j_rot.T @ m_wrist_expected) * WRIST_ORIENTATION_MASK

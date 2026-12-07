@@ -213,6 +213,22 @@ def orientation_error_vec_wxyz(quat_des: np.ndarray, quat_cur: np.ndarray) -> np
     return 2.0 * q_err[1:4]
 
 
+def orientation_error_world_restoring(quat_des: np.ndarray, quat_cur: np.ndarray) -> np.ndarray:
+    """World-frame RESTORING orientation error ``e_w = -R_des @ e_b`` (2026-12-07).
+
+    ``orientation_error_vec_wxyz`` returns ``e_b = 2*vec(conj(q_des)*q_cur)``: the
+    rotation from desired to current expressed in the DESIRED BODY frame. For
+    ``q_cur = exp(delta) * q_des`` (world-frame delta) it equals ``R_des^T @ delta``.
+    ``M = kp*e_b - kd*omega`` (omega in the world frame, as ``ee_ang_vel`` is)
+    therefore pushed AWAY from the target (positive feedback) and in the wrong
+    frame. This returns ``-delta`` instead: the world-frame vector that, scaled
+    by a positive gain, rotates the current pose back toward the desired one.
+    ``||e_w|| == ||e_b||``. Use ``M = kp*e_w - kd*omega``.
+    """
+    e_b = orientation_error_vec_wxyz(quat_des, quat_cur)
+    return -(quat_to_rotmat(quat_normalize_wxyz(quat_des)) @ e_b)
+
+
 def null_space_basis(jacobian: np.ndarray, *, rank_tol: float = 1.0e-9) -> np.ndarray:
     """Orthonormal basis (columns) for the null space of ``jacobian`` ((m, n),
     m <= n expected), via SVD. Shape (n, n-rank); shape (n, 0) if jacobian

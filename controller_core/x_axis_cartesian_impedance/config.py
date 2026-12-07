@@ -559,6 +559,13 @@ class CartesianImpedanceConfig:
     # and hard-clip logic identically -- no bypass, no special-cased safety
     # path.
     wrist_orientation_task: bool = False
+    #: Opt-in legacy switch (2026-12-07). False (default) = the rotation PD
+    #: stiffness uses the world-frame RESTORING error
+    #: ``kinematics_utils.orientation_error_world_restoring``. True reproduces
+    #: the old ``+kp_rot * orientation_error_vec_wxyz`` (desired-body-frame,
+    #: positive-feedback) behaviour bit-for-bit, for evaluating policies trained
+    #: on the old inner loop. YAML key: ``controller.rotation_pd_legacy_sign``.
+    rotation_pd_legacy_sign: bool = False
     kp_rot_wrist: float = 0.0
     kd_rot_wrist: float = 0.0
     # Model-based joint-friction feedforward (default off = historical
@@ -1380,6 +1387,7 @@ class CartesianImpedanceConfig:
             reanchor_x_tol_m=float(ctrl.get("reanchor_x_tol_m", 2.0e-3)),
             reanchor_qd_tol_radps=float(ctrl.get("reanchor_qd_tol_radps", 0.05)),
             wrist_orientation_task=bool(ctrl.get("wrist_orientation_task", False)),
+            rotation_pd_legacy_sign=bool(ctrl.get("rotation_pd_legacy_sign", False)),
             kp_rot_wrist=float(gains.get("kp_rot_wrist", 0.0)),
             kd_rot_wrist=float(gains.get("kd_rot_wrist", 0.0)),
             friction_feedforward=bool(ctrl.get("friction_feedforward", False)),

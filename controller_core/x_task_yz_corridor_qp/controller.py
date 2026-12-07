@@ -154,7 +154,11 @@ from typing import Any
 import numpy as np
 
 from ..constrained_box_qp import solve_constrained_box_qp
-from ..kinematics_utils import orientation_error_vec_wxyz, quat_to_rotmat
+from ..kinematics_utils import (
+    orientation_error_vec_wxyz,
+    orientation_error_world_restoring,
+    quat_to_rotmat,
+)
 from ..manipulability_cbf import (
     JacobianFn,
     manipulability,
@@ -566,7 +570,12 @@ class XTaskYZCorridorQPController:
         x_err = float(pos_des[task_axes.index(0)] - p_task[0])
         e_rot = orientation_error_vec_wxyz(self._quat0, quat)
         ori_norm = float(np.linalg.norm(e_rot))
-        m_rot = self.cfg.kp_rot * e_rot - self.cfg.kd_rot * omega
+        e_rot_pd = (
+            e_rot
+            if self.cfg.rotation_pd_legacy_sign
+            else orientation_error_world_restoring(self._quat0, quat)
+        )
+        m_rot = self.cfg.kp_rot * e_rot_pd - self.cfg.kd_rot * omega
         wrench_reduced = np.concatenate([f_task, m_rot.astype(np.float64)])
 
         # --- OPTIONAL task-space inertia shaping (2026-08-15, default OFF) ----

@@ -66,7 +66,9 @@ def trace(env, n, delay=None, spec=None, events=None, capture=None, a_fn=lambda 
 
 
 # ----------------------------------------------------------------------------- defaults unchanged
-GOLDEN = {"n": 60, "R": 0.5512169369470317, "O": 240.99802321195602, "t_s": 0.6, "theta": 2.9697627109181486}
+# Re-measured on the restoring orientation PD (2026-12-07; v3n kp_rot = 5.89 now restores). The old-sign values
+# (R 0.5512169369470317, O 240.99802321195602, theta 2.9697627109181486) came from commit d0d2739.
+GOLDEN = {"n": 60, "R": 0.5516751569508842, "O": 241.22505620121956, "t_s": 0.6, "theta": 2.9707249600272725}
 
 
 def _run_golden(env):
