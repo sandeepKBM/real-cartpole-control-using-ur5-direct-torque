@@ -269,3 +269,23 @@ def _parse_friction_model(raw: Any) -> Literal["static", "lugre", "karnopp"]:
     if value == "karnopp":
         return "karnopp"
     return "static"
+
+
+def _parse_lambda_regularization_mode(raw: Any) -> Literal["scalar", "per_block"]:
+    """Strict parse of ``lambda_regularization_mode``.
+
+    Unlike ``_parse_friction_model`` this RAISES on an unknown value: a typo
+    here would silently run the scalar eps while the config claims per-block.
+    """
+    value = str(raw).strip().lower()
+    if value in ("scalar", "per_block"):
+        return value  # type: ignore[return-value]
+    raise ValueError(f"lambda_regularization_mode must be 'scalar' or 'per_block'; got {raw!r}")
+
+
+def _parse_lambda_block_scope(raw: Any) -> Literal["both", "wrench", "projector"]:
+    """Strict parse of ``lambda_block_scope`` (raises on an unknown value, like the mode parser)."""
+    value = str(raw).strip().lower()
+    if value in ("both", "wrench", "projector"):
+        return value  # type: ignore[return-value]
+    raise ValueError(f"lambda_block_scope must be 'both', 'wrench' or 'projector'; got {raw!r}")

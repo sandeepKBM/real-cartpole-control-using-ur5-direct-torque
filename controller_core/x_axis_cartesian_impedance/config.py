@@ -17,6 +17,8 @@ import numpy as np
 from .constants import JOINT_NAME_ORDER
 from .parsing import (
     _parse_friction_model,
+    _parse_lambda_block_scope,
+    _parse_lambda_regularization_mode,
     _parse_manipulability_cbf_alpha,
     _parse_manipulability_cbf_epsilon,
     _parse_split_base_wrist_active_joints,
@@ -113,6 +115,32 @@ class CartesianImpedanceConfig:
     # it is a separate, unaffected term (measured healthy across the same dx
     # sweep that exposed the wrench-shaping coupling).
     lambda_diagonal_shaping: bool = False
+    # Per-block Lambda regularization (added 2026-12-07; default "scalar" = the
+    # historical single eps == lambda_regularization on every row, byte-for-byte).
+    # With "per_block" the translational rows (0:3) and rotational rows (3:6) of
+    # A = J M^-1 J^T get their OWN eps:
+    #     eps_b = clip(lambda_block_eps_ratio * lambda_max(A_bb), lambda_block_eps_floor,
+    #                  lambda_regularization)   # the scalar eps is the CEILING
+    #     Lambda = (A + blockdiag(eps_t I, eps_r I))^-1
+    # Why: A's translational block is in 1/kg and its rotational block in
+    # 1/(kg m^2), so one eps cannot suit both. At Goal 1's pose
+    # (wrist_2=-90 deg) eig(A_trans) ~ 0.1-0.2, so the scalar 0.1 shrinks
+    # Lambda_xx from 6.40 to 3.83 and leaks 32-49% of a posture torque into
+    # translation, while the rotational block (~8-10) barely feels it. A
+    # relative eps keeps each block regularized by the same fraction of its own
+    # scale; the floor keeps Lambda bounded when a block loses rank (wrist
+    # singularity). Applies to BOTH the wrench Lambda and the nullspace
+    # projector Lambda. Requires a full 6-row task; mutually exclusive with the
+    # other eps schedulers and SCI filtering. Realized task acceleration per
+    # unit commanded is ~1 here instead of ~0.6, so kp/kd keep today's closed
+    # loop only after a rescale: see the *_lambdablock configs.
+    lambda_regularization_mode: str = "scalar"
+    lambda_block_eps_ratio: float = 0.01
+    lambda_block_eps_floor: float = 1.0e-4
+    # Which Lambda gets the per-block eps: "both" (default), "wrench" (task force law only; the nullspace
+    # projector keeps the scalar eps) or "projector" (nullspace projector only; the wrench law, hence every
+    # gain's meaning, is bit-identical to scalar mode).
+    lambda_block_scope: str = "both"
     # Adaptive lambda_regularization (default off = historical behavior: a
     # single static eps == lambda_regularization everywhere). Root cause found
     # 2026-07-25: a static eps cannot be correct both at the singularity and
@@ -1356,6 +1384,10 @@ class CartesianImpedanceConfig:
             nullspace_posture=bool(ctrl.get("nullspace_posture", False)),
             lambda_regularization=float(ctrl.get("lambda_regularization", 1.0e-6)),
             lambda_diagonal_shaping=bool(ctrl.get("lambda_diagonal_shaping", False)),
+            lambda_regularization_mode=_parse_lambda_regularization_mode(ctrl.get("lambda_regularization_mode", "scalar")),
+            lambda_block_eps_ratio=float(ctrl.get("lambda_block_eps_ratio", 0.01)),
+            lambda_block_eps_floor=float(ctrl.get("lambda_block_eps_floor", 1.0e-4)),
+            lambda_block_scope=_parse_lambda_block_scope(ctrl.get("lambda_block_scope", "both")),
             lambda_adaptive_regularization=bool(ctrl.get("lambda_adaptive_regularization", False)),
             lambda_regularization_far=float(ctrl.get("lambda_regularization_far", 1.0e-4)),
             lambda_cond_low=float(ctrl.get("lambda_cond_low", 1.0e4)),

@@ -270,6 +270,31 @@ class XAxisCartesianImpedanceController:
         lmin = max(lmin, 0.0)
         return float(min(max(ratio * lmin, eps_static - lmin), eps_static))
 
+    def _per_block_lambda_eps(self, a_mat: np.ndarray) -> np.ndarray:
+        """Length-6 diagonal of the per-block eps (translation rows 0:3, rotation 3:6).
+
+        eps_b = clip(ratio * lambda_max(A_bb), floor, lambda_regularization). A_bb is symmetric PSD, so
+        eigvalsh is exact; the ratio makes each block regularized by the same
+        fraction of its OWN scale (1/kg vs 1/(kg m^2)), the floor bounds Lambda
+        (<= 1/floor) when a block loses rank, and lambda_regularization (the
+        scalar eps this mode replaces) is the CEILING so a block is never more
+        regularized than under the scalar mode (the rotation block at the wrist
+        singularity stays exactly as today).
+        """
+        ratio = float(self.cfg.lambda_block_eps_ratio)
+        floor = float(self.cfg.lambda_block_eps_floor)
+        ceiling = max(float(self.cfg.lambda_regularization), floor)
+        if not (np.isfinite(ratio) and ratio >= 0.0 and np.isfinite(floor) and floor > 0.0):
+            raise ValueError(
+                "per_block Lambda needs lambda_block_eps_ratio >= 0 and lambda_block_eps_floor > 0; "
+                f"got ratio={ratio!r}, floor={floor!r}"
+            )
+        eps = np.empty(6, dtype=np.float64)
+        for sl in (slice(0, 3), slice(3, 6)):
+            lmax = max(float(np.max(np.linalg.eigvalsh(a_mat[sl, sl]))), 0.0)
+            eps[sl] = min(max(ratio * lmax, floor), ceiling)
+        return eps
+
     def _sci_direction_damping(
         self, sigma: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -974,6 +999,30 @@ class XAxisCartesianImpedanceController:
                     "constraint to enforce. Substituting identity would silently enforce a "
                     "barrier for a robot this is not."
                 )
+        use_per_block_eps = self.cfg.lambda_regularization_mode == "per_block"
+        if use_per_block_eps:
+            incompatible = [
+                name
+                for name, on in (
+                    ("lambda_adaptive_regularization", use_adaptive_eps),
+                    ("wrench_lambda_adaptive_regularization", bool(self.cfg.wrench_lambda_adaptive_regularization)),
+                    ("nullspace_inertia_adaptive_regularization", use_inertia_eps),
+                    ("svd_singularity_filtering", use_svd_filtering),
+                )
+                if on
+            ]
+            if incompatible:
+                raise ValueError(
+                    "lambda_regularization_mode='per_block' is mutually exclusive with "
+                    f"{incompatible}: each of them also chooses eps, so which one wins would be "
+                    "decided by branch order rather than by the config."
+                )
+            if J_task.shape[0] != 6:
+                raise ValueError(
+                    "lambda_regularization_mode='per_block' needs the full 6-row task "
+                    f"(translation rows 0:3, rotation rows 3:6); got {J_task.shape[0]} rows."
+                )
+        lambda_mat_block: np.ndarray | None = None
         lambda_mat: np.ndarray | None = None
         lambda_mat_nullspace: np.ndarray | None = None
         m_inv: np.ndarray | None = None
@@ -1045,6 +1094,12 @@ class XAxisCartesianImpedanceController:
                 lambda_mat = (eigvecs * inv_diag) @ eigvecs.T
             else:
                 lambda_mat = np.linalg.inv(a_mat + eps_wrench * eye_task)
+                if use_per_block_eps:
+                    eps_block_vec = self._per_block_lambda_eps(a_mat)
+                    eps_effective = float(np.max(eps_block_vec))
+                    lambda_mat_block = np.linalg.inv(a_mat + np.diag(eps_block_vec))
+                    if self.cfg.lambda_block_scope in ("both", "wrench"):
+                        lambda_mat = lambda_mat_block
             if use_inertia_eps:
                 # Guarded above to be mutually exclusive with use_adaptive_eps,
                 # so branch order here cannot decide "which eps" -- the config
@@ -1063,6 +1118,10 @@ class XAxisCartesianImpedanceController:
                 # and the projector's correctness argument is about dynamic
                 # consistency, not about singularity back-off. SCI is scoped to
                 # the wrench only.
+                lambda_mat_nullspace = np.linalg.inv(a_mat + eps_wrench * eye_task)
+            elif use_per_block_eps and self.cfg.lambda_block_scope in ("both", "projector"):
+                lambda_mat_nullspace = lambda_mat_block
+            elif use_per_block_eps:   # scope == "wrench": the projector keeps the scalar eps
                 lambda_mat_nullspace = np.linalg.inv(a_mat + eps_wrench * eye_task)
             else:
                 lambda_mat_nullspace = lambda_mat

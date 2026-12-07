@@ -126,6 +126,9 @@ class UrscriptOscParams:
     # Orientation PD sign (2026-12-07): the wrist term uses the restoring world-frame error
     # -R0 @ e_b, as the Python controller does; True reproduces the old +e_b (pushed away).
     rotation_pd_legacy_sign: bool = False
+    # Per-block Lambda eps (2026-12-07). The on-robot template only has the
+    # scalar-eps Lambda; render_urscript REFUSES anything but "scalar".
+    lambda_regularization_mode: str = "scalar"
 
 
 def load_params_from_yaml(
@@ -173,6 +176,7 @@ def load_params_from_yaml(
         kp_rot_wrist=float(gains.get("kp_rot_wrist", 0.0)),
         kd_rot_wrist=float(gains.get("kd_rot_wrist", 0.0)),
         rotation_pd_legacy_sign=bool(ctrl.get("rotation_pd_legacy_sign", False)),
+        lambda_regularization_mode=str(ctrl.get("lambda_regularization_mode", "scalar")).strip().lower(),
     )
 
 
@@ -188,6 +192,13 @@ def render_urscript(
     # real arm (the validated tuned config uses kp_rot=0). Honoring kp_rot would
     # require adding quaternion orientation-error math to the on-robot script --
     # a control-law change that has to be validated on hardware first.
+    if str(params.lambda_regularization_mode).strip().lower() != "scalar":
+        raise ValueError(
+            "URScript OSC template implements only the scalar-eps Lambda; cannot honor "
+            f"lambda_regularization_mode={params.lambda_regularization_mode!r}. Use the "
+            "direct_torque lane (Python controller), or port per-block Lambda into "
+            "assets/urscript/x_axis_osc_inner.script.template with a parity test first."
+        )
     if float(params.kp_rot) != 0.0:
         raise ValueError(
             "URScript OSC template implements damping-only rotation (no "
