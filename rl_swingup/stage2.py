@@ -36,6 +36,7 @@ from pathlib import Path
 import numpy as np
 
 from rl_swingup import worlds as W
+from rl_swingup.disturbances import disturbance_for_stage, resolve_spec as resolve_disturbance
 from rl_swingup.noise_hook import NOISE_LEVELS
 
 
@@ -57,8 +58,42 @@ def stage_noise(name: str, delay_max=None) -> tuple[str, dict]:
     return level, extra
 
 
+FF_CHOICES = {"world": None, "off": False, "on": True}   # --ff: the env's force_ff
+DEFAULT_DISTURB_STAGES = ("mid", "worst")
+
+
+def add_ff_disturb_args(ap) -> None:
+    """``--ff`` / ``--disturb`` / ``--disturb-stages`` (shared by stage2, demos.add_env_args, evaluate)."""
+    ap.add_argument("--ff", default="world", choices=list(FF_CHOICES),
+                    help="friction-feedforward inner config: world = the world's own draw (default), off / on = force it "
+                         "(the real arm runs only the UR firmware friction_comp, i.e. off)")
+    ap.add_argument("--disturb", default="off",
+                    help="unmeasured disturbances (rl_swingup/disturbances.py, ASSUMED parameters): off (default) | default | "
+                         "a JSON spec / path to one")
+    ap.add_argument("--disturb-stages", nargs="+", default=list(DEFAULT_DISTURB_STAGES),
+                    choices=[c[0] for c in CURRICULUM_STAGES],
+                    help="curriculum stages in which --disturb is active (trainers; default: mid worst)")
+
+
+def force_ff_from(a):
+    return FF_CHOICES[getattr(a, "ff", "world")]
+
+
+def disturbance_from(a):
+    """The resolved ``--disturb`` spec (None = off), independent of any stage."""
+    return resolve_disturbance(getattr(a, "disturb", "off"))
+
+
+def disturb_stages_from(a) -> tuple:
+    return tuple(getattr(a, "disturb_stages", None) or DEFAULT_DISTURB_STAGES)
+
+
 def env_kwargs(a) -> dict:
-    return {"params": a.params, "decimation": a.decimation, "history_k": a.history_k, "hold_s": a.hold_s,
+    # trainers: the env starts in the first curriculum stage ("off"); the NoiseCurriculum then switches
+    # disturbances on / off per stage (``--disturb-stages``)
+    return {"force_ff": force_ff_from(a),
+            "disturbance": disturbance_for_stage(disturbance_from(a), CURRICULUM_STAGES[0][0], disturb_stages_from(a)),
+            "params": a.params, "decimation": a.decimation, "history_k": a.history_k, "hold_s": a.hold_s,
             "duration_s": a.duration_s, "online_rate_guard": True, "online_tip_guard": True,
             "action_scale": a.action_scale if a.action_scale in (None, "kick_peak") else float(a.action_scale),
             "cfg_dir": str(a.cfg_dir), "noise_delay_rule": "override", "sample_ff": a.sample_ff, "reward": {"gamma": a.gamma, "guard": a.guard_penalty},
@@ -247,10 +282,12 @@ def build_callbacks(a, out: Path, venv):
     class NoiseCurriculum(BaseCallback):
         """off -> realistic -> worst at the fractions of ``total_timesteps`` in ``stages``."""
 
-        def __init__(self, noise_spec, total, stages=(0.0, 0.10, 0.45, 0.75), delay_max=None):
+        def __init__(self, noise_spec, total, stages=(0.0, 0.10, 0.45, 0.75), delay_max=None,
+                     disturbance=None, disturb_stages=DEFAULT_DISTURB_STAGES):
             super().__init__()
             self.spec, self.stages, self.level, self.total = noise_spec, stages, None, float(total)
             self.delay_max = delay_max
+            self.dist, self.dist_stages = disturbance, tuple(disturb_stages)
 
         def _level_for(self, frac):
             lv = CURRICULUM_STAGES[0][0]
@@ -260,15 +297,19 @@ def build_callbacks(a, out: Path, venv):
             return lv
 
         def _on_step(self) -> bool:
-            if self.spec is None:
+            if self.spec is None and self.dist is None:
                 return True
             lv = self._level_for(self.num_timesteps / self.total)
             if lv != self.level:
                 self.level = lv
-                level, extra = stage_noise(lv, self.delay_max)
-                ov = {**dict(self.spec.get("overrides") or {}), **extra}
-                self.training_env.env_method("set_noise", {**self.spec, "level": level, "overrides": ov})
-                self.logger.record("curriculum/noise_level", [c[0] for c in CURRICULUM_STAGES].index(lv))
+                if self.spec is not None:
+                    level, extra = stage_noise(lv, self.delay_max)
+                    ov = {**dict(self.spec.get("overrides") or {}), **extra}
+                    self.training_env.env_method("set_noise", {**self.spec, "level": level, "overrides": ov})
+                    self.logger.record("curriculum/noise_level", [c[0] for c in CURRICULUM_STAGES].index(lv))
+                if self.dist is not None:
+                    self.training_env.env_method("set_disturbance", disturbance_for_stage(self.dist, lv, self.dist_stages))
+                    self.logger.record("curriculum/disturbance_on", int(lv in self.dist_stages))
             return True
 
     class Ckpt(BaseCallback):
@@ -311,7 +352,8 @@ def build_callbacks(a, out: Path, venv):
             return not (self.max and time.time() - self.t0 > self.max)
 
     noise_spec = json.loads(a.noise_spec) if a.noise_spec else None
-    return [NoiseCurriculum(noise_spec, a.total_steps, tuple(a.curriculum), getattr(a, "delay_max", None)), WallStop(a.max_wall_s), Ckpt(a.ckpt_every, out), EpLog(out / "episodes.jsonl")]
+    return [NoiseCurriculum(noise_spec, a.total_steps, tuple(a.curriculum), getattr(a, "delay_max", None),
+                            disturbance_from(a), disturb_stages_from(a)), WallStop(a.max_wall_s), Ckpt(a.ckpt_every, out), EpLog(out / "episodes.jsonl")]
 
 
 def main(argv=None) -> int:
@@ -330,6 +372,7 @@ def main(argv=None) -> int:
     ap.add_argument("--aux-lr", type=float, default=1e-3, help="SGD lr of the separate aux optimizer")
     ap.add_argument("--probe-obs", default=None, help="npz with 'obs' (fixed probe set); built from stage-1 rollouts if absent")
     ap.add_argument("--sample-ff", default="random", choices=["random", "off"])
+    add_ff_disturb_args(ap)
     ap.add_argument("--log-std-init", type=float, default=-2.3,
                     help="initial policy log-std; the KL reference std is set to the same value")
     ap.add_argument("--guard-penalty", type=float, default=50.0, help="RewardConfig.guard (trip penalty)")

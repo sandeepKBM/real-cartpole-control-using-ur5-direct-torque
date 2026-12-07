@@ -44,6 +44,8 @@ def add_env_args(ap: argparse.ArgumentParser, *, hold_s: float = 3.0, duration_s
     ap.add_argument("--init-noise", default=None)
     ap.add_argument("--noise-spec", default=None, help="JSON real-arm noise spec")
     ap.add_argument("--cfg-dir", default=str(W.default_cfg_dir()))
+    from rl_swingup.stage2 import add_ff_disturb_args
+    add_ff_disturb_args(ap)
 
 
 def resolve_from_base(a, base_ckpt: dict) -> None:
@@ -64,11 +66,17 @@ def env_kwargs_priv(a) -> dict:
     return kw
 
 
-def make_env(a, noise_spec=None):
+def make_env(a, noise_spec=None, level=None):
+    """``level``: curriculum stage the episode belongs to (gates ``--disturb`` by ``--disturb-stages``);
+    None = no stage gating (disturbances on whenever ``--disturb`` is set)."""
+    from rl_swingup import stage2
     from rl_swingup.env import Goal1SwingupEnv, RewardConfig
     kw = env_kwargs_priv(a)
     kw["reward"] = RewardConfig(**kw["reward"])
     kw["noise"] = noise_spec
+    spec = stage2.disturbance_from(a)
+    kw["disturbance"] = spec if level is None else stage2.disturbance_for_stage(
+        spec, level, stage2.disturb_stages_from(a))
     return Goal1SwingupEnv(**kw)
 
 
@@ -114,18 +122,18 @@ def _worker(task: dict) -> dict:
         os.environ.setdefault(k, "1")
     from rl_swingup import rollout
     a = argparse.Namespace(**task["args"])
-    env = _cached_env(a, task["spec"])
+    env = _cached_env(a, task["spec"], task.get("level"))
     return run_demo_episode(env, rollout.make_actor({"kind": "expert"}), task["seed"])
 
 
 _ENV = {}
 
 
-def _cached_env(a, spec):
-    key = json.dumps([vars(a), spec], sort_keys=True, default=str)
+def _cached_env(a, spec, level=None):
+    key = json.dumps([vars(a), spec, level], sort_keys=True, default=str)
     if key not in _ENV:
         _ENV.clear()
-        _ENV[key] = make_env(a, spec)
+        _ENV[key] = make_env(a, spec, level)
     return _ENV[key]
 
 
@@ -135,7 +143,8 @@ def collect(a, *, episodes: int, levels, workers: int = 1, seed_base: int = DEMO
     spec = json.loads(a.noise_spec) if isinstance(a.noise_spec, str) and a.noise_spec else (a.noise_spec or None)
     base_args = {k: v for k, v in vars(a).items()}
     tasks = [{"args": base_args, "seed": int(seed_base + i),
-              "spec": level_spec(spec, levels[i % len(levels)], getattr(a, "delay_max", None))} for i in range(int(episodes))]
+              "spec": level_spec(spec, levels[i % len(levels)], getattr(a, "delay_max", None)),
+              "level": levels[i % len(levels)]} for i in range(int(episodes))]
     if workers <= 1:
         eps = [_worker(t) for t in tasks]
     else:

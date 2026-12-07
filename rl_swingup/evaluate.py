@@ -66,6 +66,13 @@ def env_kwargs_for(a, st: dict) -> dict:
           "cfg_dir": str(a.cfg_dir)}
     if a.noise_spec:
         kw["noise"] = json.loads(a.noise_spec)
+    from rl_swingup import stage2
+    ff = stage2.force_ff_from(a)
+    if ff is not None:
+        kw["force_ff"] = ff
+    dist = stage2.disturbance_from(a)   # evaluation: no curriculum, active in every episode
+    if dist is not None:
+        kw["disturbance"] = dist
     if any(str(lb).startswith("off:") for lb in a.actors):
         kw["privileged_obs"] = True   # only fills info["priv_obs"] (IBRL + asym critic selector); obs / dynamics unchanged
     return kw
@@ -162,10 +169,15 @@ def main(argv=None) -> int:
     ap.add_argument("--probe", default=None, help="actor evaluated on law_iface's states (RMSE)")
     ap.add_argument("--noise-spec", default=None, help="JSON real-arm noise spec (stage 2); default clean")
     ap.add_argument("--cfg-dir", default=str(W.default_cfg_dir()))
+    from rl_swingup.stage2 import add_ff_disturb_args
+    add_ff_disturb_args(ap)
     ap.add_argument("--out", required=True)
     a = ap.parse_args(argv)
     if a.action_scale in ("None", "none"):
         a.action_scale = None
+    if "law_harness" in a.actors and (a.ff != "world" or a.disturb not in ("off", "none", "")):
+        print("WARNING: --ff / --disturb act on env-interface actors only; law_harness (gain search run_world) ignores them, "
+              "so it is NOT paired with the others under these flags", flush=True)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     tasks, index = build_tasks(a, a.suites)

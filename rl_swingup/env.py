@@ -76,6 +76,7 @@ import numpy as np
 from gymnasium import spaces
 
 from rl_swingup import worlds as W
+from rl_swingup.disturbances import DisturbanceSchedule, resolve_spec as resolve_disturbance
 from rl_swingup.noise_hook import call_hook, resolve_noise
 
 BASE_DIM = 9
@@ -141,6 +142,7 @@ class Goal1SwingupEnv(gym.Env):
         law_mode: str = "policy", noise_delay_rule: str = "harness",
         sample_ff: str = "random",
         privileged_obs: bool = False,
+        force_ff: Optional[bool] = None, disturbance=None,
     ) -> None:
         """``decimation``: control ticks per policy step (500 Hz / decimation).
         ``hold_s``: LQR hold window after the handoff (0 -> terminate at the handoff, used for
@@ -158,6 +160,12 @@ class Goal1SwingupEnv(gym.Env):
         Calibrated 2026-12-04 (prereg): a_max alone clips the 7.8 m/s^2 kick and loses 6/30. ``abort_on_fall``: stop the hold window
         once |phi_up| exceeds ``hold_tol`` (outcome identical: ``bounded`` can no longer hold).
         ``noise_delay_rule``: "harness" | "override" (see reset).
+        ``force_ff``: None (default: the world's own ``ff``) | True | False -- overrides ``world["ff"]`` (the
+        inner-config choice, ``..._ff{0,1}.yaml``) after the world and any noise-hook overrides are
+        fixed; the world in ``info`` shows the forced value. Ignored when an explicit ``inner_config`` is given.
+        ``disturbance``: None (default, off) | spec accepted by ``disturbances.resolve_spec`` (dict,
+        "default", JSON). Unmeasured events (hinge pushes, encoder spikes, delay spikes, stale bursts),
+        independent of ``noise``; see ``rl_swingup/disturbances.py`` (all parameters ASSUMED).
         ``law_mode``: "policy" (default, the interface) or "harness" (ignore the action and
         actuate the cascade's own output at every tick: the parity mode)."""
         super().__init__()
@@ -190,6 +198,10 @@ class Goal1SwingupEnv(gym.Env):
         if sample_ff not in ("random", "off"):
             raise ValueError("sample_ff must be 'random' or 'off'")
         self.sample_ff = sample_ff   # 'off': sampled (training) worlds get friction feedforward OFF (v3n real config)
+        if force_ff is not None and not isinstance(force_ff, (bool, np.bool_)):
+            raise ValueError("force_ff must be None, True or False")
+        self.force_ff = None if force_ff is None else bool(force_ff)
+        self._disturbance_spec = resolve_disturbance(disturbance)
         self.hold_tol_rad = 0.35
         self.privileged_obs = bool(privileged_obs)   # info["priv_obs"] only; touches no RNG, obs or reward
 
@@ -228,6 +240,10 @@ class Goal1SwingupEnv(gym.Env):
     def set_noise(self, spec) -> None:
         """Replace the noise spec (curriculum hook); takes effect at the next ``reset``."""
         self._noise_spec = spec
+
+    def set_disturbance(self, spec) -> None:
+        """Replace the disturbance spec (curriculum hook; None = off); takes effect at the next ``reset``."""
+        self._disturbance_spec = resolve_disturbance(spec)
 
     def close(self) -> None:
         self._release_model()
@@ -278,6 +294,8 @@ class Goal1SwingupEnv(gym.Env):
 
         ov = call_hook(noise, "world_overrides", {}, np.random.default_rng(seed + 101), dict(world))
         world.update(ov or {})
+        if self.force_ff is not None:
+            world["ff"] = self.force_ff
         call_hook(noise, "reset", None, np.random.default_rng(seed + 202))
 
         if noise_ep is not None:
@@ -404,6 +422,15 @@ class Goal1SwingupEnv(gym.Env):
         ns.omega, ns.mgr, ns.i_pivot = (float(constants.omega_natural_radps),
                                          float(constants.mgr_nm), float(constants.i_pivot_kgm2))
         ns.noise_ep = noise_ep
+        ns.dist = None if self._disturbance_spec is None else DisturbanceSchedule(
+            self._disturbance_spec, seed, int(self.duration_s * g1.RATE_HZ), g1.CONTROL_DT)
+        ns.dist_stale_left = 0       # remaining frozen-arm-state cycles
+        ns.dist_last_arm = None      # last fresh arm-state fields (frozen copy source)
+        ns.dist_delay_extra = 0      # extra actuation-delay steps currently requested ...
+        ns.dist_delay_end = 0        # ... until this control tick (exclusive)
+        ns.dist_delay_applied = 0    # extra steps currently applied to the adapter FIFO
+        ns.base_delay = max(int(world["delay"]), 0)
+        ns.last_tau_ctrl = None      # last controller torque applied (hold value for a delay spike)
         ns.true_cart = (x0, 0.0)
         ns.step_i = 0
         ns.n_steps = int(self.duration_s * g1.RATE_HZ)
@@ -449,12 +476,17 @@ class Goal1SwingupEnv(gym.Env):
         if ep.done:
             return
         t = ep.step_i * g1.CONTROL_DT
+        enc_off = 0.0
+        if ep.dist is not None:
+            enc_off = self._disturb_pre_sense()
         theta_true = float(ep.data.qpos[ep.pq])
         thd_true = float(ep.data.qvel[ep.pd])
         theta, thetadot = ep.emu.tick(t, theta_true, thd_true)
         if ep.pred is not None:
             theta, thetadot = ep.pred.predict(t, theta, thetadot, ep.pred_tau)
         theta, thetadot = call_hook(ep.noise, "observe", (theta, thetadot), t, theta, thetadot)
+        if enc_off != 0.0:
+            theta = theta + enc_off   # disturbance: one-sample offset of the OBSERVED angle (truth untouched)
         ep.ws_seen["theta"] = float(theta)
         state = g1.build_mujoco_state(
             ep.model, ep.data, site_id=ep.site_id, joint_ids=ep.joint_ids, time_s=t,
@@ -472,9 +504,64 @@ class Goal1SwingupEnv(gym.Env):
         ep.true_cart = (float(state.ee_pos[0]), float(state.ee_lin_vel[0]))   # pre-noise (privileged_obs)
         if ep.nrt is not None:
             state = ep.nrt.observe(state)   # what the cascade, the adapter and the guards read
+        if ep.dist is not None:
+            state = self._disturb_arm_state(state)
         x_cart, v_cart = float(state.ee_pos[0]), float(state.ee_lin_vel[0])
         x_cart, v_cart = call_hook(ep.noise, "observe_cart", (x_cart, v_cart), t, x_cart, v_cart)
         ep.tick = _Tick(t, theta_true, thd_true, float(theta), float(thetadot), state, x_cart, v_cart)
+
+    # ------------------------------------------------------------------ disturbances (opt-in)
+    def _disturb_pre_sense(self) -> float:
+        """Fire every event due at this tick (catching up over late ticks). Returns the encoder offset."""
+        ep = self._ep
+        d = ep.dist
+        step = ep.step_i
+        for e in d.pop_due("push", step):
+            ep.data.qvel[ep.pd] += e["dthetadot"]
+        enc = sum(e["offset"] for e in d.pop_due("enc", step))
+        for e in d.pop_due("stale", step):
+            ep.dist_stale_left = max(ep.dist_stale_left, int(e["cycles"]))
+        for e in d.pop_due("delay", step):
+            if ep.dist_delay_extra > 0 and step < ep.dist_delay_end:
+                ep.dist_delay_extra = max(ep.dist_delay_extra, int(e["extra_steps"]))
+                ep.dist_delay_end = max(ep.dist_delay_end, step + int(e["duration_steps"]))
+            else:
+                ep.dist_delay_extra = int(e["extra_steps"])
+                ep.dist_delay_end = step + int(e["duration_steps"])
+        return float(enc)
+
+    def _disturb_arm_state(self, state):
+        """Stale burst: replace the arm-state fields by their last fresh value (same fields as
+        ``RealArmNoise.observe``); otherwise remember this fresh state."""
+        ep = self._ep
+        fields = ("q", "qd", "ee_pos", "ee_quat", "ee_lin_vel", "ee_ang_vel", "jacobian")
+        if ep.dist_stale_left > 0 and ep.dist_last_arm is not None:
+            ep.dist_stale_left -= 1
+            return dataclasses.replace(state, **{f: np.array(v, copy=True) for f, v in ep.dist_last_arm.items()})
+        ep.dist_stale_left = 0
+        if ep.dist.events["stale"]:   # only pay the copy when a burst can occur
+            ep.dist_last_arm = {f: np.array(getattr(state, f), copy=True) for f in fields}
+        return state
+
+    def _disturb_sync_delay(self) -> None:
+        """Delay spike: make the adapter FIFO length base + (extra while the window is open)."""
+        ep = self._ep
+        want = ep.dist_delay_extra if ep.step_i < ep.dist_delay_end else 0
+        if want == ep.dist_delay_applied:
+            return
+        ad = ep.adapter
+        n_old, n_new = ep.base_delay + ep.dist_delay_applied, ep.base_delay + want
+        fifo = ad._delay_fifo
+        if n_new == 0:
+            fifo.clear()
+        elif fifo or ep.last_tau_ctrl is not None:
+            if n_new > len(fifo):   # longer delay: hold the torque that is about to be applied / was last applied
+                hold = fifo[0] if fifo else ep.last_tau_ctrl
+                fifo[:0] = [np.array(hold, dtype=np.float64, copy=True) for _ in range(n_new - len(fifo))]
+            elif n_new < len(fifo):  # delay ends: the controller catches up, surplus commands are dropped
+                del fifo[:len(fifo) - n_new]
+        ad.actuation_delay_steps = n_new
+        ep.dist_delay_applied = want
 
     def _late_tick(self) -> None:
         """Late control cycle (real: host loop overran): previous torque stays applied, no state
@@ -598,7 +685,11 @@ class Goal1SwingupEnv(gym.Env):
                 ep.guard = {"reason": rg, "t_s": k.t, "phase": phase}
                 ep.done, ep.reason = True, "guard"
                 return
+        if ep.dist is not None:
+            self._disturb_sync_delay()
         tau, diag = ep.adapter.step(state=state)
+        if ep.dist is not None and "tau_controller" in diag:
+            ep.last_tau_ctrl = np.asarray(diag["tau_controller"], dtype=np.float64).reshape(6).copy()
         if not bool(diag.get("safety_ok", True)):
             ep.guard = {"reason": str(diag.get("safety_reason", "")), "t_s": k.t, "phase": phase}
             ep.done, ep.reason = True, "guard"
@@ -757,6 +848,8 @@ class Goal1SwingupEnv(gym.Env):
         }
         if ep.nrt is not None:
             info["noise"] = ep.nrt.summary()
+        if ep.dist is not None:
+            info["disturbance"] = ep.dist.summary()
         if ep.series is not None:
             info["official"] = self.official_score()
         return info
@@ -808,6 +901,8 @@ class Goal1SwingupEnv(gym.Env):
         ep = self._ep
         k = ep.tick
         d = self._info_core(label)
+        if ep.dist is not None:
+            d["disturbance"] = ep.dist.summary()
         if self.privileged_obs:
             d["priv_obs"] = self._priv_obs()
         return d
