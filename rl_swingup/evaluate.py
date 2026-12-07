@@ -70,6 +70,8 @@ def env_kwargs_for(a, st: dict) -> dict:
     ff = stage2.force_ff_from(a)
     if ff is not None:
         kw["force_ff"] = ff
+    if getattr(a, "gravity_ff_model", None) is not None:
+        kw["gravity_feedforward_model"] = a.gravity_ff_model
     dist = stage2.disturbance_from(a)   # evaluation: no curriculum, active in every episode
     if dist is not None:
         kw["disturbance"] = dist
@@ -167,6 +169,9 @@ def main(argv=None) -> int:
     ap.add_argument("--online-guard", action="store_true", help="also END episodes on the online SimRateGuard / tip guard "
                     "(sees the NOISY state, as training does); default: gain-search post-hoc replay on the true series")
     ap.add_argument("--probe", default=None, help="actor evaluated on law_iface's states (RMSE)")
+    ap.add_argument("--gravity-ff-model", default=None, choices=["live", "nominal"],
+                    help="arm gravity feedforward: live (default) = true plant payload; nominal = unperturbed rod "
+                         "(rod_scale worlds become a real mass mismatch)")
     ap.add_argument("--noise-spec", default=None, help="JSON real-arm noise spec (stage 2); default clean")
     ap.add_argument("--cfg-dir", default=str(W.default_cfg_dir()))
     from rl_swingup.stage2 import add_ff_disturb_args

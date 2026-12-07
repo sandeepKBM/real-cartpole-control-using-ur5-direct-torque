@@ -310,7 +310,8 @@ def _pendulum_body_ids(model) -> list[int]:
 
 @contextlib.contextmanager
 def perturbed_model(model, *, frictionloss_scale: float = 1.0, rod_scale: float = 1.0,
-                    frictionloss_scale_joints=None, damping_scale_joints=None):
+                    frictionloss_scale_joints=None, damping_scale_joints=None,
+                    nominal_out: dict | None = None):
     """Temporarily perturb ``model`` IN PLACE (the rig's model is shared across rollouts in a
     process, so restoration is part of the contract; done in ``finally``).
 
@@ -322,8 +323,16 @@ def perturbed_model(model, *, frictionloss_scale: float = 1.0, rod_scale: float 
       cleanest single knob: it moves ``mgr`` and ``I_pivot`` by exactly ``rod_scale`` while
       leaving ``omega = sqrt(mgr/I)`` and the geometry (tip z, hinge) unchanged, so it stresses
       the energy law / E_top calibration and the pivot reaction load on the arm, NOT the LQR's
-      omega. Pinocchio (the config's gravity source) is NOT perturbed: the arm's gravity
-      feedforward keeps the NOMINAL rod mass, i.e. a real mass-identification error."""
+      omega.
+
+    What the arm's gravity feedforward sees under a rod perturbation: by default (``gravity_feedforward_model: live``) the adapter adds MuJoCo ``qfrc_bias``
+    of the PERTURBED plant, so the feedforward tracks the true rod mass and a ``rod_scale`` world
+    tests NO mass-identification error (``gravity_source: pinocchio`` is not consulted: the state
+    already carries ``gravity_torque``). To get a real mismatch pass ``nominal_out={}``: it is filled
+    with ``nominal_out["model"]`` = a deep copy of ``model`` taken on entry, BEFORE any perturbation,
+    and the rollout builds its states with ``gravity_model=nominal_out["model"]``
+    (``gravity_feedforward_model: nominal``). Nominal = the model as it was on entry (arm + tool +
+    unperturbed rod, evaluated at the measured joint and hinge angles)."""
     fs = float(frictionloss_scale)
     rs = float(rod_scale)
     if fs <= 0.0 or rs <= 0.0:
@@ -338,6 +347,8 @@ def perturbed_model(model, *, frictionloss_scale: float = 1.0, rod_scale: float 
     fj = None if fj is not None and np.all(fj == 1.0) else fj
     dj = None if dj is not None and np.all(dj == 1.0) else dj
     try:
+        if nominal_out is not None:
+            nominal_out["model"] = copy.deepcopy(model)
         if fs != 1.0 or fj is not None or dj is not None:
             arm_dofs = [int(model.jnt_dofadr[mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, n)])
                         for n in _JOINTS]
@@ -672,6 +683,13 @@ def run_goal1_cascade_sim(model, *, frictionloss_scale: float = 1.0, rod_scale: 
         the diagnostics keep ``constants`` (truth). Used for bundle-vs-plant mismatch.
       * ``conditions_extra`` (dict): merged into ``result["conditions"]``.
     """
+    gff = kwargs.pop("gravity_feedforward_model", None)
+    if gff is None:   # the config's own key (mujoco.gravity_feedforward_model), default live
+        gff = load_config(kwargs.get("config_path", STOCK_CONFIG))["mujoco"].get(
+            "gravity_feedforward_model", "live")
+    if gff not in ("live", "nominal"):
+        raise ValueError(f"gravity_feedforward_model must be 'live' or 'nominal'; got {gff!r}")
+    nom_out = {} if gff == "nominal" else None
     nspec = kwargs.pop("noise", None)
     if nspec is not None:
         # Real-arm noise model (simulation/real_arm_noise.py), opt-in: ``noise`` is a spec dict
@@ -691,8 +709,13 @@ def run_goal1_cascade_sim(model, *, frictionloss_scale: float = 1.0, rod_scale: 
     if nspec is not None and noise_ep is not None:
         pj = dict(frictionloss_scale_joints=noise_ep.friction_scale_joints,
                   damping_scale_joints=noise_ep.damping_scale_joints)
-    with perturbed_model(model, frictionloss_scale=frictionloss_scale, rod_scale=rod_scale, **pj):
+    with perturbed_model(model, frictionloss_scale=frictionloss_scale, rod_scale=rod_scale,
+                         nominal_out=nom_out, **pj):
+        if nom_out is not None:
+            kwargs["gravity_model"] = nom_out["model"]
         out = _run_goal1_cascade_sim(model, **kwargs)
+    if gff != "live":   # default path keeps the historical conditions dict byte-for-byte
+        out["conditions"]["gravity_feedforward_model"] = gff
     out["conditions"]["frictionloss_scale"] = float(frictionloss_scale)
     out["conditions"]["rod_scale"] = float(rod_scale)
     return out
@@ -712,7 +735,7 @@ def _run_goal1_cascade_sim(
     controller_overrides: dict | None = None, catch_schedule: dict | None = None,
     rate_guard: dict | None = None, extra_metrics: bool = False,
     switch_hook=None, fall_abort_rad: float | None = None,
-    noise_episode=None, observed_state_hook=None,
+    noise_episode=None, observed_state_hook=None, gravity_model=None,
 ) -> dict:
     """``noise_episode`` (EpisodeParams from simulation/real_arm_noise.py, None = off = bit-identical):
     the cascade, the adapter's safety monitor and the production rate-guard replay read the CORRUPTED
@@ -824,9 +847,13 @@ def _run_goal1_cascade_sim(
         gravity_mode=config["mujoco"].get("gravity_mode", "gravity_comp"),
         gravity_source=config["mujoco"].get("gravity_source", "pinocchio"),
         coriolis_feedforward=bool(config["mujoco"].get("coriolis_feedforward", True)),
-        torque_limit_scale=1.0)
+        torque_limit_scale=1.0,
+        gravity_feedforward_model="live" if gravity_model is None else "nominal",
+        gravity_model=gravity_model,
+        gravity_scratch_data=None if gravity_model is None else mujoco.MjData(gravity_model))
     x0 = float(state0.ee_pos[0]); y0 = float(state0.ee_pos[1]); z0 = float(state0.ee_pos[2])
-    grav_scratch = mujoco.MjData(model)   # reused by every build_mujoco_state() tick
+    # reused by every build_mujoco_state() tick; an MjData OF the gravity model when one is given
+    grav_scratch = mujoco.MjData(model if gravity_model is None else gravity_model)
     cascade.reset(x0)
     if start_cart_vel is not None and float(start_cart_vel) != 0.0:
         cascade.target_x_vel = float(start_cart_vel)
@@ -939,7 +966,7 @@ def _run_goal1_cascade_sim(
             model, data, site_id=site_id, joint_ids=joint_ids, time_s=t, dt_s=CONTROL_DT,
             target_x=x0, target_x_vel=0.0, target_x_accel=0.0,
             reference_quat=state0.ee_quat, transport_axis_index=0, gravity_compensation=True,
-            gravity_scratch_data=grav_scratch)
+            gravity_scratch_data=grav_scratch, gravity_model=gravity_model)
         state_true = state
         if nrt is not None:
             state = nrt.observe(state)   # what the cascade, the adapter and the guards read
@@ -1395,6 +1422,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="multiply the 6 arm joints' dof_frictionloss (restored after the rollout)")
     p.add_argument("--rod-scale", type=float, default=1.0,
                    help="scale pendulum hub+rod mass AND inertia (see perturbed_model)")
+    p.add_argument("--gravity-ff-model", choices=["live", "nominal"], default=None,
+                   help="gravity feedforward the adapter adds: live (default; true plant payload) or "
+                        "nominal (unperturbed rod; makes --rod-scale a real mass mismatch). Default: "
+                        "the config's mujoco.gravity_feedforward_model, else live.")
     p.add_argument("--workers", type=int, default=1)
     p.add_argument("--campaign", type=Path, default=None,
                    help="Run the pre-registered campaign (sections a-f) into this directory.")
@@ -1424,6 +1455,8 @@ def main(argv=None) -> int:
     run_kw["actuation_delay_steps"] = int(a.actuation_delay_steps)
     run_kw["frictionloss_scale"] = float(a.frictionloss_scale)
     run_kw["rod_scale"] = float(a.rod_scale)
+    if a.gravity_ff_model is not None:
+        run_kw["gravity_feedforward_model"] = a.gravity_ff_model
     if a.guard_profile is not None:
         run_kw["guard_profile"] = a.guard_profile
     start = None

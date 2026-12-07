@@ -249,6 +249,11 @@ class MujocoUR5eState:
     reference_quat: np.ndarray | None = None
     hold_current_pose: bool = False
     transport_axis_index: int = 0
+    # Provenance of ``gravity_torque``: "live" = MuJoCo inverse dynamics on the plant being
+    # stepped (the historical behaviour); "nominal" = inverse dynamics on a separate NOMINAL
+    # model (see ``build_mujoco_state(gravity_model=...)``). Never reaches the controller
+    # (``as_robot_state`` does not copy it); the adapter reads it to refuse a silent no-op.
+    gravity_model_kind: str = "live"
 
     def as_robot_state(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -298,6 +303,17 @@ class MujocoUR5eTorqueAdapterConfig:
     # bias; "pinocchio" uses controller_core.model_dynamics.PinocchioUR5eDynamics
     # (verified <1e-8 Nm parity against the MuJoCo source on this MJCF).
     gravity_source: Literal["mujoco_qfrc", "pinocchio"] = "mujoco_qfrc"
+    # What the gravity torque the adapter ADDS is evaluated on. NOTE: whenever the state carries
+    # ``gravity_torque`` (build_mujoco_state fills it from the live plant whenever gravity
+    # compensation is on) the adapter uses it and ``gravity_source`` is NOT consulted, so
+    # ``gravity_source: pinocchio`` does not change the added gravity in the sim loops.
+    #   "live"    (default, historical): MuJoCo qfrc_bias of the plant being simulated, i.e. the TRUE
+    #             payload (tool + rod at its current hinge angle, with any perturbation applied).
+    #   "nominal": inverse dynamics of the NOMINAL (unperturbed) model = arm + tool + nominal rod,
+    #             evaluated at the current measured joint AND hinge angles. Requires the state to be
+    #             built with ``build_mujoco_state(gravity_model=<nominal model>)``; the adapter
+    #             raises if it was not, so a misrouted run cannot silently stay on "live".
+    gravity_feedforward_model: Literal["live", "nominal"] = "live"
     # Adds C(q, qd) @ qd feedforward on top of gravity compensation. Historical
     # behavior never compensated velocity-product dynamics, so this defaults off.
     # Computed from the configured gravity_source's engine (MuJoCo: live bias minus
@@ -337,6 +353,10 @@ class MujocoUR5eTorqueAdapterConfig:
         if self.gravity_source not in ("mujoco_qfrc", "pinocchio"):
             raise ValueError(
                 f"gravity_source must be 'mujoco_qfrc' or 'pinocchio'; got {self.gravity_source!r}"
+            )
+        if self.gravity_feedforward_model not in ("live", "nominal"):
+            raise ValueError(
+                f"gravity_feedforward_model must be 'live' or 'nominal'; got {self.gravity_feedforward_model!r}"
             )
 
 
@@ -476,7 +496,12 @@ def build_mujoco_state(
     transport_axis_index: int = 0,
     gravity_compensation: bool = True,
     gravity_scratch_data: mujoco.MjData | None = None,
+    gravity_model: mujoco.MjModel | None = None,
 ) -> MujocoUR5eState:
+    # ``gravity_model`` (default None = historical): evaluate the gravity feedforward on THIS model
+    # (the nominal one) instead of ``model`` (the plant). Same joint/hinge positions, so a payload
+    # perturbation applied to the plant only is NOT seen by the feedforward. ``gravity_scratch_data``
+    # must then be an MjData of ``gravity_model``.
     q = np.zeros(6, dtype=np.float64)
     qd = np.zeros(6, dtype=np.float64)
     for idx, jid in enumerate(joint_ids):
@@ -505,7 +530,8 @@ def build_mujoco_state(
     # exact previous behavior (a fresh scratch allocated inside
     # compute_gravity_torque every call) for any caller that doesn't opt in.
     gravity_torque = (
-        compute_gravity_torque(model, data, joint_ids, scratch_data=gravity_scratch_data)
+        compute_gravity_torque(model if gravity_model is None else gravity_model, data, joint_ids,
+                               scratch_data=gravity_scratch_data)
         if gravity_compensation
         else None
     )
@@ -522,6 +548,7 @@ def build_mujoco_state(
         ee_ang_vel=ee_ang_vel,
         jacobian=jacobian,
         gravity_torque=gravity_torque,
+        gravity_model_kind="live" if gravity_model is None else "nominal",
         mass_matrix=mass_matrix,
         target_x=float(target_x),
         target_x_vel=float(target_x_vel),
@@ -703,6 +730,11 @@ class MujocoUR5eTorqueAdapter:
     def _gravity_torque(self, state: MujocoUR5eState) -> np.ndarray:
         if self.cfg.gravity_mode != "gravity_comp":
             return np.zeros(6, dtype=np.float64)
+        if (self.cfg.gravity_feedforward_model == "nominal"
+                and getattr(state, "gravity_model_kind", "live") != "nominal"):
+            raise ValueError(
+                "gravity_feedforward_model='nominal' but the state's gravity_torque was not built from a "
+                "nominal model (pass gravity_model= to build_mujoco_state); refusing to fall back to live")
         if state.gravity_torque is not None:
             return np.asarray(state.gravity_torque, dtype=np.float64).reshape(6)
         q = np.asarray(state.q, dtype=np.float64).reshape(6)
@@ -1170,6 +1202,8 @@ def build_initial_state_and_adapter(
     coriolis_feedforward: bool = False,
     torque_limit_scale: float,
     gravity_scratch_data: mujoco.MjData | None = None,
+    gravity_feedforward_model: str = "live",
+    gravity_model: mujoco.MjModel | None = None,
 ) -> tuple["MujocoUR5eState", "MujocoUR5eTorqueAdapter"]:
     mujoco.mj_forward(model, data)
     ee_pos = np.asarray(data.site_xpos[site_id], dtype=np.float64).copy()
@@ -1202,6 +1236,7 @@ def build_initial_state_and_adapter(
         transport_axis_index=transport_axis_index,
         gravity_compensation=bool(gravity_mode == "gravity_comp"),
         gravity_scratch_data=gravity_scratch_data,
+        gravity_model=gravity_model,
     )
     # jacobian_fn is built unconditionally (one scratch MjData; nothing is
     # evaluated unless manipulability_cbf is actually on) so that enabling the
@@ -1227,6 +1262,7 @@ def build_initial_state_and_adapter(
             lowpass_alpha=1.0,
             gravity_mode=str(gravity_mode),
             gravity_source=str(gravity_source),
+            gravity_feedforward_model=str(gravity_feedforward_model),
             coriolis_feedforward=bool(coriolis_feedforward),
             transport_axis_index=transport_axis_index,
         ),

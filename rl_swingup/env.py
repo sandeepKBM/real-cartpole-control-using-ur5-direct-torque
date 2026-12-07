@@ -149,6 +149,7 @@ class Goal1SwingupEnv(gym.Env):
         sample_ff: str = "random",
         privileged_obs: bool = False,
         force_ff: Optional[bool] = None, disturbance=None,
+        gravity_feedforward_model: Optional[str] = None,
     ) -> None:
         """``decimation``: control ticks per policy step (500 Hz / decimation).
         ``hold_s``: LQR hold window after the handoff (0 -> terminate at the handoff, used for
@@ -207,6 +208,12 @@ class Goal1SwingupEnv(gym.Env):
         if force_ff is not None and not isinstance(force_ff, (bool, np.bool_)):
             raise ValueError("force_ff must be None, True or False")
         self.force_ff = None if force_ff is None else bool(force_ff)
+        # None = the inner_config's mujoco.gravity_feedforward_model if one is given, else "live"
+        # (historical: the adapter adds the TRUE plant's gravity). "nominal": the feedforward uses the
+        # model as it was before the world's rod_scale was applied (a real rod-mass mismatch).
+        if gravity_feedforward_model not in (None, "live", "nominal"):
+            raise ValueError("gravity_feedforward_model must be None, 'live' or 'nominal'")
+        self.gravity_feedforward_model = gravity_feedforward_model
         self._disturbance_spec = resolve_disturbance(disturbance)
         self.hold_tol_rad = 0.35
         self.privileged_obs = bool(privileged_obs)   # info["priv_obs"] only; touches no RNG, obs or reward
@@ -323,8 +330,17 @@ class Goal1SwingupEnv(gym.Env):
         if noise_ep is not None:   # per-joint stiction / damping scales of the noise model (harness rule)
             pj = {"frictionloss_scale_joints": getattr(noise_ep, "friction_scale_joints", None),
                   "damping_scale_joints": getattr(noise_ep, "damping_scale_joints", None)}
+        gff = self.gravity_feedforward_model
+        if gff is None and self.inner_config is not None:
+            gff = g1.load_config(self.inner_config)["mujoco"].get("gravity_feedforward_model", "live")
+        gff = gff or "live"
+        if gff not in ("live", "nominal"):
+            raise ValueError(f"gravity_feedforward_model must be 'live' or 'nominal'; got {gff!r}")
+        nom_out = {} if gff == "nominal" else None
         self._stack.enter_context(g1.perturbed_model(
-            model, frictionloss_scale=world["fs"], rod_scale=world["rod_scale"], **pj))
+            model, frictionloss_scale=world["fs"], rod_scale=world["rod_scale"],
+            nominal_out=nom_out, **pj))
+        gravity_model = None if nom_out is None else nom_out["model"]
 
         # ---- config: exactly as gain-search run_world (or an explicit inner config)
         if self.inner_config is not None:
@@ -386,7 +402,9 @@ class Goal1SwingupEnv(gym.Env):
             gravity_mode=config["mujoco"].get("gravity_mode", "gravity_comp"),
             gravity_source=config["mujoco"].get("gravity_source", "pinocchio"),
             coriolis_feedforward=bool(config["mujoco"].get("coriolis_feedforward", True)),
-            torque_limit_scale=1.0)
+            torque_limit_scale=1.0,
+            gravity_feedforward_model=gff, gravity_model=gravity_model,
+            gravity_scratch_data=None if gravity_model is None else mujoco.MjData(gravity_model))
         x0 = float(state0.ee_pos[0])
         cascade.reset(x0)
         adapter.actuation_delay_steps = max(int(world["delay"]), 0)
@@ -425,7 +443,9 @@ class Goal1SwingupEnv(gym.Env):
         ns.cascade, ns.adapter, ns.emu, ns.pred, ns.pred_tau = cascade, adapter, emu, pred, pred_tau
         ns.rguard, ns.fk_model, ns.ws_seen = rguard, fk_model, ws_seen
         ns.state0, ns.x0 = state0, x0
-        ns.grav_scratch = mujoco.MjData(model)   # reused by every _sense(): no per-tick MjData allocation
+        ns.gravity_model = gravity_model
+        # reused by every _sense(): no per-tick MjData allocation (an MjData of the gravity model if given)
+        ns.grav_scratch = mujoco.MjData(model if gravity_model is None else gravity_model)
         ns.hanging, ns.inverted, ns.constants = hanging, inverted, constants
         ns.cc, ns.cfg_path = cc, cfg_path
         ns.omega, ns.mgr, ns.i_pivot = (float(constants.omega_natural_radps),
@@ -501,7 +521,7 @@ class Goal1SwingupEnv(gym.Env):
             ep.model, ep.data, site_id=ep.site_id, joint_ids=ep.joint_ids, time_s=t,
             dt_s=g1.CONTROL_DT, target_x=ep.x0, target_x_vel=0.0, target_x_accel=0.0,
             reference_quat=ep.state0.ee_quat, transport_axis_index=0, gravity_compensation=True,
-            gravity_scratch_data=ep.grav_scratch)
+            gravity_scratch_data=ep.grav_scratch, gravity_model=ep.gravity_model)
         if ep.series is not None:   # recorded from the TRUE state, like the gain search's recorder
             s = ep.series
             s["q"].append(np.array(state.q, dtype=float))
