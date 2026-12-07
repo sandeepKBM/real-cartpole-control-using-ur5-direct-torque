@@ -58,6 +58,7 @@ from observability.run_logger import RunLogger
 from .joint_accel_estimator import JointAccelEstimator
 from .latency import PhaseLatencyRecorder
 from .link import RTDEStateError
+from .startup import StartupClockError, resolve_startup_clock_params, wait_for_live_robot_clock_from_limits
 from .local_dynamics import LocalMujocoDynamics, LocalPinocchioFastDynamics, normalize_dynamics_source
 from .safety import (
     CartesianMoveLimits,
@@ -915,6 +916,10 @@ def run_pendulum_osc(
     torque_sent_any = False
     enc_ages_ms: list[float] = []
     pending_raise: Optional[BaseException] = None
+    startup_clock_report: Optional[dict] = None
+    startup_refused = False
+    # Parse/validate the start-up clock limits BEFORE any connection (a bad value fails here).
+    startup_params = resolve_startup_clock_params(safety_limits, config.controller_safety_raw)
 
     try:
         link.connect(with_control=is_motion)
@@ -938,7 +943,12 @@ def run_pendulum_osc(
         )
         # The preflight window is 0.5 s: everything below (x0, drift references, controller/cascade
         # reset) must come from state read AFTER it, and the arm must be at rest.
-        fresh = _flange_state(link.read_state(), tcp_offset)
+        # Wait for a live robot clock instead of a bare read (no command is sent here); the in-loop
+        # StaleStateMonitor is unchanged.
+        fresh_raw, startup_clock_report = wait_for_live_robot_clock_from_limits(
+            link, params=startup_params
+        )
+        fresh = _flange_state(fresh_raw, tcp_offset)
         last_link_state = fresh
         fresh_qd = float(np.max(np.abs(np.asarray(fresh.qd, dtype=np.float64))))
         fresh_checks = pose_checks(fresh, config, fk_fn, suffix="_fresh")
@@ -1260,6 +1270,11 @@ def run_pendulum_osc(
 
             if stage == "r3_catch" and catch_achieved is None:
                 catch_achieved = t_switch_s is not None
+    except StartupClockError as exc:
+        termination_reason = str(exc)
+        startup_clock_report = dict(exc.report)
+        startup_refused = True
+        estop.trip(termination_reason)
     except RTDEStateError as exc:
         termination_reason = f"rtde_state_error: {exc}"
         estop.trip(termination_reason)
@@ -1316,6 +1331,8 @@ def run_pendulum_osc(
         "controller_kind": "impedance",
         "trajectory_profile": "cascade",
         "termination_reason": termination_reason,
+        "startup_clock": startup_clock_report,
+        **({"phase": "startup"} if startup_refused else {}),
         "ok": ok,
         "success": success,
         "steps": steps,

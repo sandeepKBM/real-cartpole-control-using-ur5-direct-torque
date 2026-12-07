@@ -217,6 +217,26 @@ def test_stale_monitor_does_not_count_when_host_frozen_too():
     assert mon.record(50.0, 1000) is None
 
 
+class _ClockGate:
+    """Per-read robot-clock schedule for the fakes. ``frozen_first=N``: the first N
+    timestamp reads do not advance (the real start-up stall: 11 of 136 runs froze for
+    5 reads). ``freeze_after=N``: the clock stops after N reads (an in-loop stall that
+    starts AFTER the start-up wait has seen a live clock). Default: always advancing."""
+
+    def __init__(self, *, freeze_after: int | None = None, frozen_first: int = 0) -> None:
+        self._freeze_after = freeze_after
+        self._frozen_first = int(frozen_first)
+        self.reads = 0
+
+    def advances(self) -> bool:
+        self.reads += 1
+        if self.reads <= self._frozen_first:
+            return False
+        if self._freeze_after is not None and self.reads > self._freeze_after:
+            return False
+        return True
+
+
 # --------------------------------------------------------------------------- #
 # Integration: motion.move_cartesian_bounded
 # --------------------------------------------------------------------------- #
@@ -224,9 +244,11 @@ class _MotionReceive:
     """Fake receive for the servoL motion loop. ``frozen_ts`` models a stalled
     stream (constant robot clock); ``read_sleep_s`` forces a deadline overrun."""
 
-    def __init__(self, tcp_pose, *, frozen_ts: bool = False, read_sleep_s: float = 0.0) -> None:
+    def __init__(self, tcp_pose, *, frozen_ts: bool = False, read_sleep_s: float = 0.0,
+                 freeze_after: int | None = None, frozen_first: int = 0) -> None:
         self._pose = list(tcp_pose)
         self._frozen_ts = frozen_ts
+        self._clock = _ClockGate(freeze_after=freeze_after, frozen_first=frozen_first)
         self._read_sleep_s = read_sleep_s
         self.q = [0.0] * 6
         self.qd = [0.0] * 6
@@ -244,7 +266,7 @@ class _MotionReceive:
         return list(self._pose)
 
     def getTimestamp(self):
-        if not self._frozen_ts:
+        if not self._frozen_ts and self._clock.advances():
             self._ts += 0.002
         return self._ts
 
@@ -279,7 +301,8 @@ def _motion_link(receive) -> UR5eLink:
 
 
 def test_motion_aborts_on_frozen_timestamp():
-    receive = _MotionReceive([0.0, 0.0, 0.5, 0.0, 0.0, 0.0], frozen_ts=True)
+    # Freeze only AFTER the start-up wait has seen a live clock, so this still tests the in-loop guard.
+    receive = _MotionReceive([0.0, 0.0, 0.5, 0.0, 0.0, 0.0], freeze_after=10)
     link = _motion_link(receive)
     link.connect(with_control=True)
     monitor = CartesianMoveMonitor(
@@ -319,9 +342,14 @@ def test_motion_aborts_on_deadline_overrun():
 # Integration: position_transport.run_x_transport_position
 # --------------------------------------------------------------------------- #
 class _PosReceive:
-    def __init__(self, *, frozen_ts: bool = False, read_sleep_s: float = 0.0) -> None:
+    def __init__(self, *, frozen_ts: bool = False, read_sleep_s: float = 0.0,
+                 freeze_after: int | None = None, frozen_first: int = 0,
+                 tcp_x_drift: tuple[float, int] | None = None) -> None:
         self._tcp_x = 0.4
+        self._tcp_x_drift = tcp_x_drift  # (metres per read, number of reads it applies to)
+        self._pose_reads = 0
         self._frozen_ts = frozen_ts
+        self._clock = _ClockGate(freeze_after=freeze_after, frozen_first=frozen_first)
         self._read_sleep_s = read_sleep_s
         self.q = [0.0, -0.835, -1.2, -0.985, 0.0, 0.0]
         self.qd = [0.0] * 6
@@ -336,10 +364,13 @@ class _PosReceive:
         return list(self.qd)
 
     def getActualTCPPose(self):
+        self._pose_reads += 1
+        if self._tcp_x_drift is not None and self._pose_reads <= self._tcp_x_drift[1]:
+            self._tcp_x += self._tcp_x_drift[0]
         return [self._tcp_x, -0.2, 0.3, 0.0, 3.14, 0.0]
 
     def getTimestamp(self):
-        if not self._frozen_ts:
+        if not self._frozen_ts and self._clock.advances():
             self._ts += 0.002
         return self._ts
 
@@ -350,8 +381,10 @@ class _PosReceive:
 class _PosControl:
     def __init__(self, receive: _PosReceive) -> None:
         self._receive = receive
+        self.servo_calls = 0
 
     def servoL(self, pose, speed, acceleration, time, lookahead_time, gain):
+        self.servo_calls += 1
         # Track commanded X slowly so the kinematic guards stay quiet.
         target_x = float(pose[0])
         delta = target_x - self._receive._tcp_x
@@ -379,7 +412,7 @@ def _pos_link(receive) -> UR5eLink:
 
 @pytest.mark.hardware
 def test_position_transport_aborts_on_frozen_timestamp(tmp_path: Path):
-    receive = _PosReceive(frozen_ts=True)
+    receive = _PosReceive(freeze_after=10)  # freezes only after the start-up wait
     link = _pos_link(receive)
     result = run_x_transport_position(
         link, config_path=CONFIG, target_x_delta_m=0.01,
@@ -408,8 +441,10 @@ def test_position_transport_aborts_on_deadline_overrun(tmp_path: Path):
 # --------------------------------------------------------------------------- #
 class _UrReceive:
     def __init__(self, *, frozen_ts: bool = False, read_sleep_s: float = 0.0,
-                 has_timestamp: bool = True) -> None:
+                 has_timestamp: bool = True, freeze_after: int | None = None,
+                 frozen_first: int = 0) -> None:
         self._frozen_ts = frozen_ts
+        self._clock = _ClockGate(freeze_after=freeze_after, frozen_first=frozen_first)
         self._read_sleep_s = read_sleep_s
         self._has_timestamp = has_timestamp
         self._pose = [0.4, -0.2, 0.3, 0.0, 3.14, 0.0]
@@ -429,7 +464,7 @@ class _UrReceive:
     def getTimestamp(self):
         if not self._has_timestamp:
             raise AttributeError("no timestamp")
-        if not self._frozen_ts:
+        if not self._frozen_ts and self._clock.advances():
             self._ts += 0.002
         return self._ts
 
@@ -487,7 +522,7 @@ def test_read_state_from_receive_now_populates_robot_timestamp():
 @pytest.mark.hardware
 def test_urscript_supervisor_aborts_on_frozen_timestamp(tmp_path: Path, monkeypatch):
     control = _UrControl()
-    receive = _UrReceive(frozen_ts=True)
+    receive = _UrReceive(freeze_after=10)  # freezes only after the start-up wait
     _patch_rtde(monkeypatch, control, receive)
     result = run_urscript_x_transport(
         robot_ip="127.0.0.1", config_path=DEFAULT_CONFIG,
@@ -570,12 +605,18 @@ class _MockDTLink:
     """Mock UR5eDirectTorqueLink (dynamics_source='rtde', so no pinocchio)."""
 
     def __init__(self, *, frozen_ts: bool = False, ts_start: float | None = None,
-                 slow_first_torque_s: float = 0.0) -> None:
+                 slow_first_torque_s: float = 0.0, freeze_after: int | None = None,
+                 frozen_first: int = 0, tcp_x_drift: tuple[float, int] | None = None) -> None:
         self._tcp_x = 0.4
+        self._tcp_x_drift = tcp_x_drift  # (metres per read, number of reads it applies to)
+        self._state_reads = 0
         self._frozen_ts = frozen_ts
+        self._clock = _ClockGate(freeze_after=freeze_after, frozen_first=frozen_first)
         self._ts = ts_start
         self._slow = slow_first_torque_s
         self._torque_calls = 0
+        self.torque_log: list[np.ndarray] = []
+        self.safe_stop_reasons: list[str] = []
         # A real link carries a UR5eSafetyLimits under .limits; the loop reads
         # max_deadline_ms from it -- provide it so we don't just hit the
         # fallback default (proves the wiring uses the link's own limit).
@@ -587,10 +628,13 @@ class _MockDTLink:
         pass
 
     def read_state(self) -> UR5eState:
+        self._state_reads += 1
+        if self._tcp_x_drift is not None and self._state_reads <= self._tcp_x_drift[1]:
+            self._tcp_x += self._tcp_x_drift[0]
         ts = None
         if self._ts is not None:
             ts = self._ts
-            if not self._frozen_ts:
+            if not self._frozen_ts and self._clock.advances():
                 self._ts += 0.002
         return UR5eState(
             q=HEIGHT_ALPHA_0_5_Q.copy(),
@@ -609,6 +653,7 @@ class _MockDTLink:
 
     def direct_torque(self, tau_nm: np.ndarray, *, friction_comp: bool = True) -> None:
         self._torque_calls += 1
+        self.torque_log.append(np.asarray(tau_nm, dtype=float).copy())
         if self._slow and self._torque_calls == 1:
             time.sleep(self._slow)
         self._tcp_x += float(tau_nm[0]) * 1e-6
@@ -629,12 +674,13 @@ class _MockDTLink:
         )
 
     def safe_stop(self, reason: str) -> None:
-        pass
+        self.safe_stop_reasons.append(reason)
 
 
 @pytest.mark.hardware
 def test_direct_torque_aborts_on_frozen_timestamp(tmp_path: Path):
-    link = _MockDTLink(frozen_ts=True, ts_start=5.0)
+    # Freeze only AFTER the start-up wait has seen a live clock, so this still tests the in-loop guard.
+    link = _MockDTLink(freeze_after=10, ts_start=5.0)
     result = run_x_transport_direct_torque(
         link,  # type: ignore[arg-type]
         config_path=CONFIG, target_x_delta_m=0.01,

@@ -16,6 +16,7 @@ from .direct_torque_transport import DirectTorqueTransportResult, run_x_transpor
 from .link import UR5eLink
 from .position_transport import PositionTransportResult, run_x_transport_position
 from .safety import UR5eSafetyLimits
+from .startup import StartupClockError, resolve_startup_clock_params, startup_refusal_summary, wait_for_live_robot_clock_from_limits, write_refusal_summary
 from .workspace_guard import (
     WorkspacePreflight,
     load_config_dict,
@@ -23,7 +24,11 @@ from .workspace_guard import (
     require_joint_path_inside,
     require_tcp_matches_fk,
 )
-from .transport_common import impedance_safety_config_from_section, validate_transport_axis_index
+from .transport_common import (
+    impedance_safety_config_from_section,
+    safety_section_from_config,
+    validate_transport_axis_index,
+)
 from .urscript_transport import UrscriptTransportResult, run_urscript_x_transport
 from .velocity_transport import VelocityTransportResult, run_x_transport_velocity
 
@@ -119,6 +124,16 @@ def _validate_start_q_rad(start_q_rad: np.ndarray) -> np.ndarray:
     return q
 
 
+def _startup_refusal_result(
+    exc: StartupClockError, mode: str, config_path: Path, output_dir: Path | None
+) -> "XTransportResult":
+    """Refusal result (same summary shape as the loops': phase \"startup\", startup_clock report)
+    for a clock that never went live before the pre-loop moveJ. No command was sent."""
+    summary = startup_refusal_summary(exc, control_mode=mode, config_path=str(config_path))
+    write_refusal_summary(output_dir, summary)
+    return XTransportResult(ok=False, reason=str(exc), summary=summary, trace_path=None, control_mode=mode)
+
+
 @dataclass
 class XTransportResult:
     ok: bool
@@ -207,6 +222,8 @@ def run_x_transport(
         HEIGHT_ALPHA_0_5_CLEARANCE_Q if start_q_rad is None else start_q_rad
     )
     ws_pre = _check_workspace_volume_for_live_torque(mode, config_path, joint_move_target)
+    # Parse/validate the start-up clock limits (defaults + YAML override) BEFORE any connection.
+    startup_params = resolve_startup_clock_params(UR5eSafetyLimits(), safety_section_from_config(config_path))
     if trajectory_profile != "min_jerk_move_hold" and mode != "direct_torque":
         # accel/duration profiles are wired for the direct_torque OSC loop
         # only tonight -- position/urscript have their own separate
@@ -249,7 +266,13 @@ def run_x_transport(
     if mode == "position":
         link = UR5eLink(robot_ip, frequency_hz=125.0)
         if not skip_joint_move:
-            _joint_move_ur5e_link(link, motion_opt_in=motion_opt_in, target_q_rad=start_q_rad, workspace=ws_pre)
+            try:
+                _joint_move_ur5e_link(
+                    link, motion_opt_in=motion_opt_in, target_q_rad=start_q_rad, workspace=ws_pre,
+                    startup_clock_params=startup_params,
+                )
+            except StartupClockError as exc:
+                return _startup_refusal_result(exc, mode, config_path, output_dir)
         raw_pos: PositionTransportResult = run_x_transport_position(
             link,
             config_path=config_path,
@@ -282,7 +305,13 @@ def run_x_transport(
     if mode == "velocity":
         link_v = UR5eLink(robot_ip, frequency_hz=125.0)
         if not skip_joint_move:
-            _joint_move_ur5e_link(link_v, motion_opt_in=motion_opt_in, target_q_rad=start_q_rad, workspace=ws_pre)
+            try:
+                _joint_move_ur5e_link(
+                    link_v, motion_opt_in=motion_opt_in, target_q_rad=start_q_rad, workspace=ws_pre,
+                    startup_clock_params=startup_params,
+                )
+            except StartupClockError as exc:
+                return _startup_refusal_result(exc, mode, config_path, output_dir)
         raw_vel: VelocityTransportResult = run_x_transport_velocity(
             link_v,
             config_path=config_path,
@@ -334,7 +363,13 @@ def run_x_transport(
             target_q_rad=target_q_rad,
             motion_opt_in=motion_opt_in,
             workspace=ws_pre,
+            startup_clock_params=startup_params,
         )
+        if jres.startup_clock is not None:
+            link.safe_stop(jres.reason)
+            return _startup_refusal_result(
+                StartupClockError(jres.reason, jres.startup_clock), mode, config_path, output_dir
+            )
         ok_v, reason_v, _ = verify_joint_pose(link, target_q_rad=target_q_rad)
         if not jres.ok or not ok_v:
             link.safe_stop("joint_move_failed")
@@ -393,6 +428,7 @@ def _joint_move_ur5e_link(
     motion_opt_in: bool,
     target_q_rad: np.ndarray | None = None,
     workspace: WorkspacePreflight | None = None,
+    startup_clock_params: tuple[int, float] | None = None,
 ) -> None:
     from .poses import HEIGHT_ALPHA_0_5_CLEARANCE_Q
 
@@ -407,10 +443,19 @@ def _joint_move_ur5e_link(
             "so the joint path cannot be checked against controller.safety.workspace_volume"
         )
     link.connect(with_control=True)
+    st_wait = None
+    if startup_clock_params is not None:
+        # Live-clock wait right after connect, BEFORE the moveJ pre-checks and any command.
+        # StartupClockError propagates to run_x_transport, which returns the refusal summary.
+        try:
+            st_wait, _ = wait_for_live_robot_clock_from_limits(link, params=startup_clock_params)
+        except StartupClockError as exc:
+            link.safe_stop(str(exc))
+            raise
     ws_active = workspace.active
     if ws_active:
         # Before sending moveJ: TCP == FK(q), and the whole joint path inside the volume.
-        st0 = link.read_state()
+        st0 = st_wait if st_wait is not None else link.read_state()
         try:
             require_tcp_matches_fk(st0.tcp_pose, st0.q, workspace, entry_point="moveJ")
             require_joint_path_inside(workspace, st0.q, target_q, entry_point="moveJ")

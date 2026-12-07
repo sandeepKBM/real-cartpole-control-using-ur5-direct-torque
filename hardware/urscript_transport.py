@@ -27,6 +27,13 @@ from .safety import (
     rate_fields_from_section,
     require_jacobian_for_model_rate,
 )
+from .startup import (
+    StartupClockError,
+    startup_refusal_summary,
+    resolve_startup_clock_params,
+    wait_for_live_robot_clock_from_limits,
+    write_refusal_summary,
+)
 from .transport_common import (
     impedance_safety_config_from_section,
     safety_section_from_config,
@@ -116,6 +123,18 @@ def _read_state_from_receive(receive: Any) -> UR5eState:
     )
 
 
+class _ReceiveStateLink:
+    """Adapter giving a bare RTDE receive interface the ``read_state()`` /
+    ``limits`` surface ``wait_for_live_robot_clock`` needs (this loop has no UR5eLink)."""
+
+    def __init__(self, receive: Any, limits: UR5eSafetyLimits | None = None) -> None:
+        self._receive = receive
+        self.limits = limits or UR5eSafetyLimits()
+
+    def read_state(self) -> UR5eState:
+        return _read_state_from_receive(self._receive)
+
+
 def run_urscript_x_transport(
     *,
     robot_ip: str,
@@ -201,21 +220,40 @@ def run_urscript_x_transport(
     )
     safety = ImpedanceSafetyMonitor(safety_cfg)
 
+    # Parse/validate the start-up clock limits BEFORE any RTDE object exists (a bad value fails here).
+    startup_params = resolve_startup_clock_params(
+        UR5eSafetyLimits(), safety_section_from_config(config_path)
+    )
+
     control = control_cls(robot_ip, 500.0)
     receive = receive_cls(robot_ip, 500.0)
 
     trace_rows: list[dict[str, Any]] = []
     termination_reason = "duration_complete"
+    startup_clock_report: dict[str, Any] | None = None
     monitor_fault: list[str] = []
     stop_monitor = threading.Event()
 
     try:
         if not skip_joint_move:
+            # Live-clock wait BEFORE the moveJ pre-checks (they read the state) and before any
+            # command, including moveJ. The later per-loop wait stays (moveJ may be skipped).
+            try:
+                st_pre_wait, startup_clock_report = wait_for_live_robot_clock_from_limits(
+                    _ReceiveStateLink(receive), params=startup_params
+                )
+            except StartupClockError as exc:
+                refusal = startup_refusal_summary(
+                    exc, backend="urscript_inner_loop", config_path=str(config_path)
+                )
+                if output_dir is not None:
+                    write_refusal_summary(output_dir, refusal)
+                return UrscriptTransportResult(ok=False, reason=str(exc), summary=refusal, script_path=script_path)
             target_q = joint_move_target
             if ws_pre.active:
                 # Before sending moveJ: TCP == FK(q), and the whole joint path inside the volume.
                 try:
-                    st_pre = _read_state_from_receive(receive)
+                    st_pre = st_pre_wait
                     require_tcp_matches_fk(st_pre.tcp_pose, st_pre.q, ws_pre, entry_point="urscript moveJ")
                     require_joint_path_inside(ws_pre, st_pre.q, target_q, entry_point="urscript moveJ")
                 except Exception as exc:
@@ -250,7 +288,18 @@ def run_urscript_x_transport(
                     script_path=script_path,
                 )
 
-        state0 = _read_state_from_receive(receive)
+        # Wait for a live robot clock before seeding the start; the script is only sent below,
+        # so a refusal here sends nothing (the finally block sets the stop register, as for any
+        # early return). The supervisor's StaleStateMonitor is unchanged.
+        try:
+            state0, startup_clock_report = wait_for_live_robot_clock_from_limits(
+                _ReceiveStateLink(receive), params=startup_params
+            )
+        except StartupClockError as exc:
+            refusal = startup_refusal_summary(exc, backend="urscript_inner_loop", config_path=str(config_path))
+            if output_dir is not None:
+                write_refusal_summary(output_dir, refusal)
+            return UrscriptTransportResult(ok=False, reason=str(exc), summary=refusal, script_path=script_path)
         try:
             require_start_state_inside(ws_pre, state0.q, state0.tcp_pose, entry_point="urscript transport")
         except ValueError as exc:
@@ -480,6 +529,7 @@ def run_urscript_x_transport(
         "move_duration_s": float(move_duration_s),
         "duration_s": float(duration_s),
         "termination_reason": termination_reason,
+        "startup_clock": startup_clock_report,
         "achieved_x_delta_m": achieved,
         "monitor_samples": len(trace_rows),
         "use_lambda": bool(params.use_lambda),

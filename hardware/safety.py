@@ -239,6 +239,10 @@ class UR5eSafetyLimits:
     # currently applies this via min(max_deadline_ms, max_deadline_fraction_of_period
     # * dt_s * 1000.0); the other three loops are unaffected.
     max_deadline_fraction_of_period: float = 0.5
+    # Start-up wait for a live robot clock (hardware/startup.py). Both values are ASSUMED
+    # (recorded in the values ledger). StaleStateMonitor is unchanged; this only delays the loop start.
+    startup_clock_advances: int = 3
+    startup_clock_timeout_s: float = 0.5
 
     def validate(self) -> None:
         for name in ("q_lower", "q_upper", "qd_max_radps", "qdd_max_radps2"):
@@ -257,6 +261,54 @@ class UR5eSafetyLimits:
             value = float(getattr(self, name))
             if not np.isfinite(value) or value <= 0.0:
                 raise ValueError(f"{name} must be positive and finite")
+        validate_startup_clock(self.startup_clock_advances, self.startup_clock_timeout_s)
+
+    @classmethod
+    def startup_clock_from_section(cls, section, base: "UR5eSafetyLimits | None" = None) -> "UR5eSafetyLimits":
+        """Limits with the start-up clock fields read from a YAML ``controller.safety`` section."""
+        limits = base or cls()
+        section = section or {}
+        advances, timeout_s = validate_startup_clock(
+            section.get("startup_clock_advances", limits.startup_clock_advances),
+            section.get("startup_clock_timeout_s", limits.startup_clock_timeout_s),
+        )
+        return replace(limits, startup_clock_advances=advances, startup_clock_timeout_s=timeout_s)
+
+
+STARTUP_CLOCK_MAX_ADVANCES = 100  # ASSUMED sanity bound
+STARTUP_CLOCK_MAX_TIMEOUT_S = 5.0  # ASSUMED sanity bound
+
+
+def validate_startup_clock(advances, timeout_s) -> "tuple[int, float]":
+    """Validate and normalize ``(startup_clock_advances, startup_clock_timeout_s)``.
+
+    ``advances``: an int (not bool/str/float/None), 1..100. ``timeout_s``: an int or float (not
+    bool/str/None), finite, > 0 and <= 5.0. Every bad value raises ``ValueError``."""
+    import numbers
+
+    if (
+        advances is None
+        or isinstance(advances, (bool, np.bool_))
+        or not isinstance(advances, numbers.Integral)
+    ):
+        raise ValueError(f"startup_clock_advances must be an integer; got {advances!r}")
+    advances = int(advances)
+    if not 1 <= advances <= STARTUP_CLOCK_MAX_ADVANCES:
+        raise ValueError(
+            f"startup_clock_advances must be in [1, {STARTUP_CLOCK_MAX_ADVANCES}]; got {advances!r}"
+        )
+    if (
+        timeout_s is None
+        or isinstance(timeout_s, (bool, np.bool_))
+        or not isinstance(timeout_s, numbers.Real)
+    ):
+        raise ValueError(f"startup_clock_timeout_s must be a number; got {timeout_s!r}")
+    timeout_s = float(timeout_s)
+    if not np.isfinite(timeout_s) or not 0.0 < timeout_s <= STARTUP_CLOCK_MAX_TIMEOUT_S:
+        raise ValueError(
+            f"startup_clock_timeout_s must be finite and in (0, {STARTUP_CLOCK_MAX_TIMEOUT_S:g}]; got {timeout_s!r}"
+        )
+    return advances, timeout_s
 
 
 def check_joint_state(q, qd, limits: UR5eSafetyLimits) -> SafetyDecision:

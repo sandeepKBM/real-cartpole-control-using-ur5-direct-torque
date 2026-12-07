@@ -250,8 +250,11 @@ def test_servol_checks_fk_body_points_each_cycle_not_the_rtde_tcp():
     q_rows = [Q0 + np.array([0.02 * i, 0, 0, 0, 0, 0]) for i in range(n)]
     key, off = _separating_plane(q_rows[0], q_rows[-1])
     tcp0 = _tcp_from_fk(Q0)
+    # The start-up wait consumes the first 4 reads (1 + 3 clock advances) before the move starts:
+    # pad with 3 extra rest rows so the START state is still row 0 (TCP == FK(q) at the start).
+    q_rows = [q_rows[0]] * 3 + q_rows
     # TCP-vs-FK must hold at the start; afterwards the TCP is frozen (would never trip on the TCP).
-    link, control = _servo_link(q_rows, [tcp0] * n)
+    link, control = _servo_link(q_rows, [tcp0] * len(q_rows))
     link.connect(with_control=True)
     vol = {"margin_m": 0.0, "planes": _planes(**{key: off})}
     lim = replace(CartesianMoveLimits(guard_profile="workspace", workspace_volume=vol), qd_max_radps=100.0)

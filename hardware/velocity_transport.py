@@ -37,6 +37,13 @@ from simulation.ur5e_mujoco_torque import x_profile_target
 from transport_metrics import compute_valid_move_hold_metrics, summarize_move_hold_trace
 
 from .link import RTDEStateError, UR5eLink
+from .startup import (
+    StartupClockError,
+    startup_refusal_summary,
+    resolve_startup_clock_params,
+    wait_for_live_robot_clock_from_limits,
+    write_refusal_summary,
+)
 from .local_dynamics import LocalMujocoDynamics
 from .position_transport import _load_cartesian_limits
 from .safety import (
@@ -47,7 +54,7 @@ from .safety import (
     UR5eSafetyLimits,
     is_robot_safety_normal,
 )
-from .transport_common import max_abs_qd_from_trace
+from .transport_common import max_abs_qd_from_trace, safety_section_from_config
 from .workspace_guard import preflight_workspace, require_start_state_inside
 
 
@@ -137,10 +144,24 @@ def run_x_transport_velocity(
     )
     dt_s = 1.0 / float(rate_hz)
 
+    # Parse/validate the start-up clock limits BEFORE any connection (a bad value fails here).
+    startup_params = resolve_startup_clock_params(
+        getattr(link, "limits", None), safety_section_from_config(config_path)
+    )
     link.connect(with_control=True)
     link.verify_speedl_signature()
     try:
-        state0 = link.read_state()
+        # Wait for a live robot clock (no speedL command is sent here); the in-loop
+        # StaleStateMonitor is unchanged.
+        state0, startup_clock_report = wait_for_live_robot_clock_from_limits(
+            link, params=startup_params
+        )
+    except StartupClockError as exc:
+        estop.trip(f"startup clock refused: {exc}")
+        link.safe_stop(str(exc))
+        refusal = startup_refusal_summary(exc, backend="speedL_velocity", config_path=str(config_path))
+        write_refusal_summary(output_dir, refusal)
+        return VelocityTransportResult(ok=False, reason=str(exc), summary=refusal, trace_path=None)
     except RTDEStateError as exc:
         estop.trip(f"initial state read failed: {exc}")
         link.safe_stop(str(exc))
@@ -326,6 +347,7 @@ def run_x_transport_velocity(
         "frequency_hz": float(rate_hz),
         "steps": steps,
         "termination_reason": termination_reason,
+        "startup_clock": startup_clock_report,
         "achieved_x_delta_m": achieved_x_delta_m,
         "final_tcp_pose": last_state.tcp_pose.tolist(),
         "initial_ee_pos": state0.tcp_pose[:3].tolist(),

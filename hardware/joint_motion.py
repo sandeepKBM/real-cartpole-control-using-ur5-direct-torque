@@ -9,6 +9,7 @@ import numpy as np
 
 from .direct_torque_link import UR5eDirectTorqueLink
 from .link import RTDEStateError
+from .startup import StartupClockError, wait_for_live_robot_clock_from_limits
 from .safety import EStopLatch, UR5eSafetyLimits, WorkspaceVolumeRequiredError, check_joint_state
 from .workspace_guard import (
     WorkspaceModelMismatchError,
@@ -24,6 +25,8 @@ class JointMoveResult:
     reason: str
     final_q_rad: np.ndarray | None
     elapsed_s: float
+    #: set (outcome "timeout") when the move was refused because the robot clock never went live
+    startup_clock: dict | None = None
 
 
 def move_joints_to_pose(
@@ -37,6 +40,7 @@ def move_joints_to_pose(
     q_tolerance_rad: float = 0.03,
     settle_timeout_s: float = 30.0,
     workspace: WorkspacePreflight | None = None,
+    startup_clock_params: tuple[int, float] | None = None,
 ) -> JointMoveResult:
     """Move to a named joint pose with ``moveJ`` before a direct-torque session.
 
@@ -66,9 +70,26 @@ def move_joints_to_pose(
         estop.trip(reason)
         return JointMoveResult(ok=False, reason=reason, final_q_rad=None, elapsed_s=0.0)
     ws_active = workspace.active
+    wait_state = None
+    if startup_clock_params is not None:
+        # Live-clock wait BEFORE the pre-checks read the state and before ANY command (including
+        # the zero direct_torque below). The caller pre-parsed the params before connecting.
+        try:
+            wait_state, _ = wait_for_live_robot_clock_from_limits(link, params=startup_clock_params)
+        except StartupClockError as exc:
+            reason = str(exc)
+            estop.trip(reason)
+            return JointMoveResult(
+                ok=False, reason=reason, final_q_rad=None, elapsed_s=time.monotonic() - t0,
+                startup_clock=dict(exc.report),
+            )
+        except RTDEStateError as exc:
+            reason = f"moveJ refused: {exc}"
+            estop.trip(reason)
+            return JointMoveResult(ok=False, reason=reason, final_q_rad=None, elapsed_s=time.monotonic() - t0)
     if ws_active:
         try:
-            state0 = link.read_state()
+            state0 = wait_state if wait_state is not None else link.read_state()
             require_tcp_matches_fk(state0.tcp_pose, state0.q, workspace, entry_point="moveJ")
             require_joint_path_inside(workspace, state0.q, target_q, entry_point="moveJ")
         except (WorkspaceVolumeRequiredError, WorkspaceModelMismatchError, RTDEStateError) as exc:

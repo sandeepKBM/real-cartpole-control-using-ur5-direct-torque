@@ -28,6 +28,7 @@ from hardware.joint_motion import move_joints_to_pose, verify_joint_pose  # noqa
 from hardware.link import RTDELinkError  # noqa: E402
 from hardware.poses import HEIGHT_ALPHA_0_5_CLEARANCE_Q, q_for_height_alpha  # noqa: E402
 from hardware.safety import EStopLatch, WorkspaceVolumeRequiredError  # noqa: E402
+from hardware.startup import resolve_startup_clock_params  # noqa: E402
 from hardware.workspace_guard import (  # noqa: E402
     DEFAULT_REAL_CONFIG,
     REPO_ROOT,
@@ -159,6 +160,8 @@ def main() -> int:
 
     link = UR5eDirectTorqueLink(args.robot_ip, frequency_hz=125.0)
     estop = EStopLatch()
+    # Robot clock must be live before any command; values validated before connecting.
+    startup_clock_params = resolve_startup_clock_params(link.limits)
     try:
         link.connect()
     except RTDELinkError as exc:
@@ -174,6 +177,7 @@ def main() -> int:
         acceleration_rad_s2=float(args.acceleration_rad_s2),
         q_tolerance_rad=float(args.q_tolerance_rad),
         workspace=workspace,
+        startup_clock_params=startup_clock_params,
     )
     ok_verify, reason, final_q = verify_joint_pose(
         link,

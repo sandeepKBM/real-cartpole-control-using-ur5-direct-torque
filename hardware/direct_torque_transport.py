@@ -33,6 +33,13 @@ from .residual_observer_worker import (
     ResidualObserverWorkerHandle,
     start_residual_observer_worker,
 )
+from .startup import (
+    StartupClockError,
+    startup_refusal_summary,
+    resolve_startup_clock_params,
+    wait_for_live_robot_clock_from_limits,
+    write_refusal_summary,
+)
 from .safety import (
     CartesianMoveLimits,
     CartesianMoveMonitor,
@@ -348,8 +355,24 @@ def run_x_transport_direct_torque(
         else None
     )
 
+    # Parse/validate the start-up clock limits BEFORE any connection (a bad value fails here).
+    startup_params = resolve_startup_clock_params(
+        getattr(link, "limits", None), safety_section_from_config(config_path)
+    )
     link.connect()
-    state0 = link.read_state()
+    # Wait for a live robot clock BEFORE seeding the start from the first read (no command is
+    # sent here); the in-loop StaleStateMonitor below is unchanged.
+    try:
+        state0, startup_clock_report = wait_for_live_robot_clock_from_limits(
+            link, params=startup_params
+        )
+    except StartupClockError as exc:
+        link.safe_stop(str(exc))
+        refusal = startup_refusal_summary(
+            exc, backend="ursim_rtde_direct_torque", config_path=str(config_path)
+        )
+        write_refusal_summary(output_dir, refusal)
+        return DirectTorqueTransportResult(ok=False, reason=str(exc), summary=refusal, trace_path=None)
     try:
         # Workspace points come from FK(q): the RTDE TCP must agree with FK, and the start
         # pose's body/tool balls must be inside the volume -- before any torque is sent.
@@ -1005,6 +1028,7 @@ def run_x_transport_direct_torque(
         "frequency_hz": frequency_hz,
         "steps": steps,
         "termination_reason": termination_reason,
+        "startup_clock": startup_clock_report,
         "pre_trip_trend": pre_trip_trend,
         "achieved_x_delta_m": achieved_x_delta_m,
         "final_tcp_pose": final_state.tcp_pose.tolist(),

@@ -29,6 +29,13 @@ from typing import Any
 import numpy as np
 
 from .link import RTDEStateError, UR5eLink
+from .startup import (
+    StartupClockError,
+    startup_refusal_summary,
+    resolve_startup_clock_params,
+    wait_for_live_robot_clock_from_limits,
+    write_refusal_summary,
+)
 from .safety import (
     CartesianMoveMonitor,
     DeadlineMonitor,
@@ -164,6 +171,8 @@ def move_cartesian_bounded(
     )
 
     trace_rows: list[dict[str, Any]] = []
+    startup_clock_report: dict[str, Any] | None = None
+    startup_refused = False
 
     def _write_artifacts(result: MoveResult) -> MoveResult:
         if trace_path is not None:
@@ -181,6 +190,8 @@ def move_cartesian_bounded(
             summary = {
                 "success": bool(result.ok),
                 "termination_reason": result.reason or "duration_complete",
+                "startup_clock": startup_clock_report,
+                **({"phase": "startup"} if startup_refused else {}),
                 "waypoints_sent": int(result.waypoints_sent),
                 "stopped_early": bool(result.stopped_early),
                 "final_tcp_pose": None if result.final_tcp_pose is None else result.final_tcp_pose.tolist(),
@@ -212,8 +223,20 @@ def move_cartesian_bounded(
             result.summary_path = summary_path
         return result
 
+    startup_params = resolve_startup_clock_params(getattr(link, "limits", None))
     try:
-        start_state = link.read_state()
+        # Wait for a live robot clock (no servo command is sent here); the in-loop
+        # StaleStateMonitor below is unchanged.
+        start_state, startup_clock_report = wait_for_live_robot_clock_from_limits(link, params=startup_params)
+    except StartupClockError as exc:
+        reason = str(exc)
+        startup_clock_report = dict(exc.report)
+        startup_refused = True
+        link.safe_stop(reason)
+        estop.trip(reason)
+        return _write_artifacts(
+            MoveResult(ok=False, reason=reason, waypoints_sent=0, stopped_early=True, final_tcp_pose=None)
+        )
     except RTDEStateError as exc:
         reason = f"initial state read failed: {exc}"
         link.safe_stop(reason)
