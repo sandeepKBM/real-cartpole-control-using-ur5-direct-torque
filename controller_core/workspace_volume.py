@@ -426,6 +426,11 @@ def anchor_volume_from_points(volume: Any, points: Any, *, force: bool = False) 
     Returns True if it anchored now."""
     if not isinstance(volume, XLineCylinderVolume) or (volume.anchored and not force):
         return False
+    if force:
+        # Re-anchoring was requested: the OLD anchor must not survive a failed re-anchor (missing /
+        # non-finite tool point), or the next check would silently run against a stale cylinder.
+        # Cleared first so that case fails closed on "not anchored".
+        volume.reset_anchor()
     _, p = _tool_point(points)
     if p is None or not bool(np.all(np.isfinite(p))):
         return False

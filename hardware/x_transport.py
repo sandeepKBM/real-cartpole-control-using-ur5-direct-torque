@@ -12,8 +12,12 @@ from typing import Any, Protocol
 
 from .control_mode import normalize_control_mode
 from .direct_torque_link import UR5eDirectTorqueLink
-from .direct_torque_transport import DirectTorqueTransportResult, run_x_transport_direct_torque
-from .link import UR5eLink
+from .direct_torque_transport import (
+    DirectTorqueTransportResult,
+    run_x_transport_direct_torque,
+    validate_direct_torque_args,
+)
+from .link import RTDEStateError, UR5eLink
 from .position_transport import PositionTransportResult, run_x_transport_position
 from .safety import UR5eSafetyLimits
 from .startup import StartupClockError, resolve_startup_clock_params, startup_refusal_summary, wait_for_live_robot_clock_from_limits, write_refusal_summary
@@ -341,65 +345,29 @@ def run_x_transport(
 
     link = UR5eDirectTorqueLink(robot_ip, frequency_hz=500.0)
     if not motion_opt_in:
-        # Mirror run_x_transport_position's / run_x_transport_direct_torque's
-        # own raise-before-connect check (hardware/position_transport.py,
-        # hardware/direct_torque_transport.py) -- previously this branch
-        # called link.connect() (which unconditionally opens BOTH the RTDE
-        # receive and control interfaces) before any opt-in check ran,
-        # unlike the position branch a few lines above, which never opens
-        # control unless motion_opt_in is True.
+        # (kept: also covered by validate_direct_torque_args, called just below)
         raise ValueError("motion_opt_in must be True for a live direct-torque transport")
-    link.connect(with_control=motion_opt_in)
-    if not skip_joint_move:
-        from .joint_motion import move_joints_to_pose, verify_joint_pose
-        from .poses import HEIGHT_ALPHA_0_5_CLEARANCE_Q
-        from .safety import EStopLatch
-
-        target_q_rad = HEIGHT_ALPHA_0_5_CLEARANCE_Q if start_q_rad is None else start_q_rad
-        estop = EStopLatch()
-        jres = move_joints_to_pose(
-            link,
-            estop,
-            target_q_rad=target_q_rad,
-            motion_opt_in=motion_opt_in,
-            workspace=ws_pre,
-            startup_clock_params=startup_params,
-        )
-        if jres.startup_clock is not None:
-            link.safe_stop(jres.reason)
-            return _startup_refusal_result(
-                StartupClockError(jres.reason, jres.startup_clock), mode, config_path, output_dir
-            )
-        ok_v, reason_v, _ = verify_joint_pose(link, target_q_rad=target_q_rad)
-        if not jres.ok or not ok_v:
-            link.safe_stop("joint_move_failed")
-            return XTransportResult(
-                ok=False,
-                reason=jres.reason or reason_v or "joint_move_failed",
-                summary={"success": False, "termination_reason": jres.reason or reason_v},
-                trace_path=None,
-                control_mode=mode,
-            )
-
-    raw_dt: DirectTorqueTransportResult = run_x_transport_direct_torque(
-        link,
+    # Every host-side config/argument check of the direct_torque loop runs HERE, before any RTDE object
+    # exists: previously they ran inside run_x_transport_direct_torque, i.e. AFTER connect, the zero
+    # directTorque and moveJ, so a bad config only failed once the arm had already moved.
+    validate_direct_torque_args(
         config_path=config_path,
         target_x_delta_m=target_x_delta_m,
         move_duration_s=move_duration_s,
         duration_s=duration_s,
-        output_dir=output_dir,
         motion_opt_in=motion_opt_in,
         transport_axis_index=transport_axis_index,
-        record_latency=record_latency,
+        trajectory_profile=trajectory_profile,
+        target_accel_mps2=target_accel_mps2,
         dynamics_source=dynamics_source,
         coriolis_feedforward=coriolis_feedforward,
         gain_overrides=gain_overrides,
-        max_tcp_accel_mps2_override=max_tcp_accel_mps2_override,
-        max_tcp_speed_mps_override=max_tcp_speed_mps_override,
         accel_gap_cycles_override=accel_gap_cycles_override,
         speed_lowpass_alpha_override=speed_lowpass_alpha_override,
         speed_limit_gap_cycles_override=speed_limit_gap_cycles_override,
         speed_limit_lowpass_alpha_override=speed_limit_lowpass_alpha_override,
+        max_tcp_accel_mps2_override=max_tcp_accel_mps2_override,
+        max_tcp_speed_mps_override=max_tcp_speed_mps_override,
         accel_max_consecutive_violations_override=accel_max_consecutive_violations_override,
         accel_hard_multiple_override=accel_hard_multiple_override,
         speed_max_consecutive_violations_override=speed_max_consecutive_violations_override,
@@ -407,12 +375,91 @@ def run_x_transport(
         accel_variable_tolerance_override=accel_variable_tolerance_override,
         speed_variable_tolerance_override=speed_variable_tolerance_override,
         enable_residual_observer=enable_residual_observer,
-        trajectory_profile=trajectory_profile,
-        target_accel_mps2=target_accel_mps2,
         residual_observer_async=residual_observer_async,
         telemetry_gap_bridge=telemetry_gap_bridge,
         telemetry_gap_bridge_max_cycles=telemetry_gap_bridge_max_cycles,
     )
+    link.connect(with_control=motion_opt_in)
+    try:
+        if not skip_joint_move:
+            from .joint_motion import move_joints_to_pose, verify_joint_pose
+            from .poses import HEIGHT_ALPHA_0_5_CLEARANCE_Q
+            from .safety import EStopLatch
+
+            target_q_rad = HEIGHT_ALPHA_0_5_CLEARANCE_Q if start_q_rad is None else start_q_rad
+            estop = EStopLatch()
+            jres = move_joints_to_pose(
+                link,
+                estop,
+                target_q_rad=target_q_rad,
+                motion_opt_in=motion_opt_in,
+                workspace=ws_pre,
+                startup_clock_params=startup_params,
+            )
+            if jres.startup_clock is not None:
+                link.safe_stop(jres.reason)
+                return _startup_refusal_result(
+                    StartupClockError(jres.reason, jres.startup_clock), mode, config_path, output_dir
+                )
+            if jres.ok:
+                try:
+                    ok_v, reason_v, _ = verify_joint_pose(link, target_q_rad=target_q_rad)
+                except RTDEStateError as exc:
+                    ok_v, reason_v = False, f"verify failed: {exc}"
+            else:
+                # the failed move already stopped (disconnected) the link; keep ITS reason
+                ok_v, reason_v = False, jres.reason
+            if not jres.ok or not ok_v:
+                link.safe_stop("joint_move_failed")
+                return XTransportResult(
+                    ok=False,
+                    reason=jres.reason or reason_v or "joint_move_failed",
+                    summary={"success": False, "termination_reason": jres.reason or reason_v},
+                    trace_path=None,
+                    control_mode=mode,
+                )
+
+        raw_dt: DirectTorqueTransportResult = run_x_transport_direct_torque(
+            link,
+            config_path=config_path,
+            target_x_delta_m=target_x_delta_m,
+            move_duration_s=move_duration_s,
+            duration_s=duration_s,
+            output_dir=output_dir,
+            motion_opt_in=motion_opt_in,
+            transport_axis_index=transport_axis_index,
+            record_latency=record_latency,
+            dynamics_source=dynamics_source,
+            coriolis_feedforward=coriolis_feedforward,
+            gain_overrides=gain_overrides,
+            max_tcp_accel_mps2_override=max_tcp_accel_mps2_override,
+            max_tcp_speed_mps_override=max_tcp_speed_mps_override,
+            accel_gap_cycles_override=accel_gap_cycles_override,
+            speed_lowpass_alpha_override=speed_lowpass_alpha_override,
+            speed_limit_gap_cycles_override=speed_limit_gap_cycles_override,
+            speed_limit_lowpass_alpha_override=speed_limit_lowpass_alpha_override,
+            accel_max_consecutive_violations_override=accel_max_consecutive_violations_override,
+            accel_hard_multiple_override=accel_hard_multiple_override,
+            speed_max_consecutive_violations_override=speed_max_consecutive_violations_override,
+            speed_hard_multiple_override=speed_hard_multiple_override,
+            accel_variable_tolerance_override=accel_variable_tolerance_override,
+            speed_variable_tolerance_override=speed_variable_tolerance_override,
+            enable_residual_observer=enable_residual_observer,
+            trajectory_profile=trajectory_profile,
+            target_accel_mps2=target_accel_mps2,
+            residual_observer_async=residual_observer_async,
+            telemetry_gap_bridge=telemetry_gap_bridge,
+            telemetry_gap_bridge_max_cycles=telemetry_gap_bridge_max_cycles,
+        )
+    except BaseException:
+        # Anything raised after connect (verify_joint_pose, a bad argument the early validation missed, ...)
+        # must not leave a live control connection behind. safe_stop is idempotent.
+        try:
+            link.safe_stop("x_transport_direct_torque_aborted")
+        except Exception:  # noqa: BLE001
+            pass
+        raise
+
     return XTransportResult(
         ok=raw_dt.ok,
         reason=raw_dt.reason,
@@ -462,11 +509,18 @@ def _joint_move_ur5e_link(
         except ValueError as exc:
             link.safe_stop(f"moveJ refused: {exc}")
             raise
-    link.move_j(target_q, speed_rad_s=0.5, acceleration_rad_s2=0.5)
-    deadline = time.monotonic() + 30.0
-    while time.monotonic() < deadline:
-        st = link.read_state()
-        if float(np.max(np.abs(st.q - target_q))) <= 0.03:
-            return
-        time.sleep(0.05)
-    raise RuntimeError("joint move did not settle within tolerance")
+    try:
+        link.move_j(target_q, speed_rad_s=0.5, acceleration_rad_s2=0.5)
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            st = link.read_state()
+            if float(np.max(np.abs(st.q - target_q))) <= 0.03:
+                return
+            time.sleep(0.05)
+        raise RuntimeError("joint move did not settle within tolerance")
+    except BaseException as exc:  # RTDEStateError mid-poll, did-not-settle, ...: stop the link, then re-raise
+        try:
+            link.safe_stop(f"joint move failed: {type(exc).__name__}: {exc}")
+        except Exception:  # noqa: BLE001
+            pass
+        raise

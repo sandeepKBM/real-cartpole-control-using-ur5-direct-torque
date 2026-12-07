@@ -114,6 +114,37 @@ def _rotvec_to_matrix(rotvec) -> np.ndarray:
 _SAFETY_STATUS_IS_NORMAL_MODE_BIT = 1  # bit 0
 
 
+#: ur_rtde ``SafetyStatus`` enum value for NORMAL (``RTDEReceiveInterface::getSafetyStatus()``);
+#: 2 = REDUCED, 3 = PROTECTIVE_STOP, 4 = RECOVERY, 5 = SAFEGUARD_STOP, ... all NOT normal.
+_SAFETY_STATUS_ENUM_NORMAL = 1
+
+
+def read_robot_safety_status(receive) -> int | None:
+    """Read the robot safety status as a value ``is_robot_safety_normal`` interprets correctly.
+
+    ``getSafetyStatusBits()`` is a bitmask (bit 0 = IS_NORMAL_MODE) and is returned as-is. The older
+    ``getSafetyStatus()`` fallback returns an ENUM, not a bitmask: read as bits, PROTECTIVE_STOP (3)
+    has bit 0 set and would look normal. It is therefore mapped to a mask value: 1 (normal bit set) only
+    for enum NORMAL (1), otherwise 0 (anything not provably normal is not normal). ``None`` only when no
+    getter exists ("cannot verify"); a getter that exists but raises -> ``RTDEStateError`` (fail closed)."""
+    from .link import RTDEStateError  # lazy: link.py imports this module
+
+    get_bits = getattr(receive, "getSafetyStatusBits", None)
+    if get_bits is not None:
+        try:
+            return int(get_bits())
+        except Exception as exc:
+            # getter exists but failed: fail closed (None would read as "normal")
+            raise RTDEStateError(f"getSafetyStatusBits() failed: {exc}") from exc
+    get_enum = getattr(receive, "getSafetyStatus", None)
+    if get_enum is not None:
+        try:
+            return 1 if int(get_enum()) == _SAFETY_STATUS_ENUM_NORMAL else 0
+        except Exception as exc:
+            raise RTDEStateError(f"getSafetyStatus() failed: {exc}") from exc
+    return None
+
+
 def is_robot_safety_normal(safety_status: int | None) -> bool:
     """True if the robot's own reported safety status is normal, or if the
     status isn't available at all (None means the getter isn't exposed on

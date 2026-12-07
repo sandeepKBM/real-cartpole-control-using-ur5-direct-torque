@@ -435,6 +435,47 @@ class _EncoderFeed:
         self.last_t_ard_us: Optional[int] = None
         self.n_clock_stalls = 0
         self.n_new_total = 0
+        # Every good sample drained by the LAST poll(), in order. The encoder (1 kHz) is faster than the
+        # loop (500 Hz), so a poll can drain several samples; the sensor monitor must see ALL of them,
+        # not just `latest`, or a one-sample spike inside a batch is fed to the estimator unseen.
+        self.last_new: list = []
+
+    def record_new(self, sensor_monitor, now_ns: int, stats: dict, latest, *, age_from_rx: bool = False):
+        """Vet every sample the last poll() drained, then keep the once-per-cycle ``record(latest)``.
+
+        Returns the first trip reason, else None. `age_from_rx` (backlog discard): content checks only,
+        no once-per-cycle record(latest) (sample age of queued-up samples is meaningless there).
+        """
+        first = None
+        check_only = getattr(sensor_monitor, "check_sample", None)
+        if check_only is not None:
+            # Content checks (jump / clock / fault burst) on EVERY drained sample, oldest first.
+            for s in self.last_new:
+                r = check_only(s, now_ns, stats)
+                if r is not None and first is None:
+                    first = r
+        if not age_from_rx:
+            # Exactly the pre-fix once-per-cycle record(latest): staleness / startup grace / age and the
+            # soft-age consecutive counter are properties of the NEWEST sample and keep their meaning.
+            newest = latest
+            if self.last_new and (latest is None or latest.seq < self.last_new[-1].seq):
+                # latest() was read BEFORE drain(), so the drain can be newer: never show the monitor a
+                # sample older than one it has already seen (that reads as a clock reset).
+                newest = self.last_new[-1]
+            r = sensor_monitor.record(newest, now_ns, stats)
+            if r is not None and first is None:
+                first = r
+        return first
+
+    def discard_backlog(self, sensor_monitor, stats: dict):
+        """Consume everything queued since the last poll (e.g. across the start-up clock wait).
+
+        Samples are processed in order (estimator ends consistent with the NEWEST sample, nothing stale is
+        served as current) and content-checked by the monitor, so no spike hides in the backlog. Call BEFORE the loop deadline is set so the drain cost cannot become a deadline overrun.
+        Returns the monitor's first trip reason, if any.
+        """
+        latest, _ = self.poll()
+        return self.record_new(sensor_monitor, monotonic_ns(), stats, latest, age_from_rx=True)
 
     def poll(self):
         """Return (latest_sample, n_new_this_poll)."""
@@ -444,6 +485,7 @@ class _EncoderFeed:
             new = list(drain())
         else:
             new = [latest] if (latest is not None and latest.seq != self.last_seq) else []
+        self.last_new = [s for s in new if getattr(s, "ok", True)]
         for s in new:
             if not getattr(s, "ok", True):
                 continue
@@ -605,7 +647,7 @@ def run_preflight(
     reason = None
     while time.monotonic() < t_end:
         latest, _ = feed.poll()
-        r = sensor_monitor.record(latest, monotonic_ns(), sensor.stats())
+        r = feed.record_new(sensor_monitor, monotonic_ns(), sensor.stats(), latest)
         if r is not None:
             reason = r
             break
@@ -949,6 +991,10 @@ def run_pendulum_osc(
         fresh_raw, startup_clock_report = wait_for_live_robot_clock_from_limits(
             link, params=startup_params
         )
+        # Samples queued since the preflight (incl. the start-up clock wait, up to ~0.5 s) would be drained
+        # inside cycle 1 and blow its deadline: consume + vet them now, BEFORE the workspace start check
+        # (so it uses the current theta) and before the loop deadline is set.
+        pending_sensor_trip = feed.discard_backlog(sensor_monitor, sensor.stats())
         fresh = _flange_state(fresh_raw, tcp_offset)
         last_link_state = fresh
         fresh_qd = float(np.max(np.abs(np.asarray(fresh.qd, dtype=np.float64))))
@@ -1005,10 +1051,15 @@ def run_pendulum_osc(
             energy_hist: deque = deque(maxlen=max(1, int(round(envelope.damp_energy_window_s / dt_s))))
             energy_ref: Optional[float] = None
             prev_cycle_start_ns: Optional[int] = None
+            if pending_sensor_trip is not None:
+                # A sensor fault in the start-up backlog: do not start the loop at all (no torque is ever
+                # sent); record it once as the termination reason.
+                termination_reason = pending_sensor_trip
+                estop.trip(termination_reason)
             next_deadline_ns = monotonic_ns() + tracker.period_ns
             gc.disable()
 
-            while t_s < duration_s - 1e-12:
+            while t_s < duration_s - 1e-12 and pending_sensor_trip is None:
                 if estop.tripped:
                     termination_reason = estop.reason or "estop"
                     break
@@ -1038,7 +1089,7 @@ def run_pendulum_osc(
                 # ---- encoder ---------------------------------------------------------
                 latest, n_new = feed.poll()
                 now_ns = monotonic_ns()
-                r = sensor_monitor.record(latest, now_ns, sensor.stats())
+                r = feed.record_new(sensor_monitor, now_ns, sensor.stats(), latest)  # EVERY drained sample
                 if r is not None:
                     trips.append(("sensor", r))
                 sensor_last_reason = getattr(sensor_monitor, "last_reason", None)

@@ -444,11 +444,28 @@ def move_cartesian_bounded(
             sleep_s = dt_s - elapsed_s
             if sleep_s > 0:
                 time.sleep(sleep_s)
+    except BaseException as exc:  # unexpected failure / KeyboardInterrupt mid-move: stop, latch, re-raise
+        reason = f"unexpected error during move: {type(exc).__name__}: {exc}"
+        try:
+            link.safe_stop(reason)
+        except Exception:  # noqa: BLE001 - never mask the original failure
+            pass
+        if not estop.tripped:  # keep the FIRST reason if a guard already tripped
+            estop.trip(reason)
+        raise
     finally:
         gc.enable()
 
     link.servo_stop()
-    final_state = link.read_state()
+    try:
+        final_state = link.read_state()
+    except RTDEStateError as exc:
+        reason = f"final state read failed: {exc}"
+        link.safe_stop(reason)
+        estop.trip(reason)
+        return _write_artifacts(
+            MoveResult(ok=False, reason=reason, waypoints_sent=len(waypoints), stopped_early=True, final_tcp_pose=None)
+        )
     return _write_artifacts(
         MoveResult(
             ok=True,

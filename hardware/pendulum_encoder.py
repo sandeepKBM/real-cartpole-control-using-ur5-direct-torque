@@ -245,7 +245,7 @@ class PendulumSensorMonitor:
         self._soft_run = 0
         self._snap: collections.deque = collections.deque([(0, 0)])
 
-    def _evaluate(self, sample, now_ns: int, stats: dict) -> Optional[str]:
+    def _evaluate(self, sample, now_ns: int, stats: dict, check_age: bool = True) -> Optional[str]:
         lim = self.limits
         if self._t_first_ns is None:
             self._t_first_ns = now_ns
@@ -297,7 +297,7 @@ class PendulumSensorMonitor:
             gap_ms = (now_ns - self._last_seq_change_ns) * 1e-6
             if gap_ms > lim.max_seq_gap_ms:
                 return f"no new sequence number for {gap_ms:.1f} ms"
-        if sample is not None:
+        if sample is not None and check_age:
             age_ms = (now_ns - sample.t_rx_ns) * 1e-6
             if age_ms > lim.max_age_ms:
                 return f"sample age {age_ms:.2f} ms > {lim.max_age_ms} ms"
@@ -309,10 +309,17 @@ class PendulumSensorMonitor:
                 self._soft_run = 0
         return None
 
-    def record(self, sample: Optional[EncoderSample], now_ns: int, stats: dict) -> Optional[str]:
+    def check_sample(self, sample: Optional[EncoderSample], now_ns: int, stats: dict) -> Optional[str]:
+        """Content checks (jump / clock / fault burst) on ONE drained sample, WITHOUT the age /
+        soft-age bookkeeping of :meth:`record`. The loop drains several 1 kHz samples per 500 Hz cycle;
+        every one of them must be vetted, but sample age (and its consecutive-record counter) stays a
+        once-per-cycle property of the newest sample, so no age limit is tightened or loosened."""
+        return self.record(sample, now_ns, stats, check_age=False)
+
+    def record(self, sample: Optional[EncoderSample], now_ns: int, stats: dict, check_age: bool = True) -> Optional[str]:
         if self._latched is not None:
             return self._latched
-        reason = self._evaluate(sample, int(now_ns), stats)
+        reason = self._evaluate(sample, int(now_ns), stats, check_age=check_age)
         if reason is None:
             return None
         full = f"{SENSOR_TRIP_PREFIX} {reason}"

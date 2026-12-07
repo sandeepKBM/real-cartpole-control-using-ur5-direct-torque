@@ -58,6 +58,14 @@ from .transport_common import max_abs_qd_from_trace, safety_section_from_config
 from .workspace_guard import preflight_workspace, require_start_state_inside
 
 
+def _stop_link_quietly(link, reason: str) -> None:
+    """Best-effort stop of a connected link on an error path; never masks the original exception."""
+    try:
+        link.safe_stop(reason)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 @dataclass
 class VelocityTransportResult:
     ok: bool
@@ -149,7 +157,11 @@ def run_x_transport_velocity(
         getattr(link, "limits", None), safety_section_from_config(config_path)
     )
     link.connect(with_control=True)
-    link.verify_speedl_signature()
+    try:
+        link.verify_speedl_signature()
+    except BaseException:
+        _stop_link_quietly(link, "speedl_signature_check_failed")
+        raise
     try:
         # Wait for a live robot clock (no speedL command is sent here); the in-loop
         # StaleStateMonitor is unchanged.
@@ -186,20 +198,24 @@ def run_x_transport_velocity(
 
     start_pose = state0.tcp_pose.copy()
     x0 = float(start_pose[0])
-    monitor.set_start(
-        start_pose,
-        move_axis_index=0,
-        **({"model_reference_position": guard_dyn.site_position(state0.q)} if model_rate else {}),
-    )
-    init_state = {
-        "time": 0.0,
-        "q": state0.q,
-        "qd": state0.qd,
-        "ee_pos": start_pose[:3].copy(),
-        "ee_quat": rotvec_to_quat_wxyz(start_pose[3:6]),
-        "target_x": x0,
-    }
-    controller.reset_from_state(init_state)
+    try:
+        monitor.set_start(
+            start_pose,
+            move_axis_index=0,
+            **({"model_reference_position": guard_dyn.site_position(state0.q)} if model_rate else {}),
+        )
+        init_state = {
+            "time": 0.0,
+            "q": state0.q,
+            "qd": state0.qd,
+            "ee_pos": start_pose[:3].copy(),
+            "ee_quat": rotvec_to_quat_wxyz(start_pose[3:6]),
+            "target_x": x0,
+        }
+        controller.reset_from_state(init_state)
+    except BaseException:
+        _stop_link_quietly(link, "velocity_transport_init_failed")
+        raise
 
     trace_rows: list[dict[str, Any]] = []
     termination_reason = "duration_complete"
@@ -258,13 +274,6 @@ def run_x_transport_velocity(
                 robot_state["jacobian"] = local_dyn.jacobian(link_state.q)
             xd_cmd = controller.compute(robot_state)
 
-            try:
-                link.speed_l(xd_cmd, acceleration=float(speed_l_acceleration), time_s=dt_s * 1.5)
-            except RTDEStateError as exc:
-                termination_reason = f"rtde_state_error: {exc}"
-                estop.trip(termination_reason)
-                break
-
             last_state = link_state
 
             stale_reason = stale_monitor.record(link_state.robot_timestamp_s, link_state.host_stamp_ns)
@@ -292,6 +301,15 @@ def run_x_transport_velocity(
 
             if not is_robot_safety_normal(link_state.safety_status):
                 termination_reason = f"robot_safety_status_abnormal: {link_state.safety_status}"
+                estop.trip(termination_reason)
+                break
+
+            # Every guard above runs on the state READ this cycle and must pass BEFORE a speed command
+            # goes out (same order as the direct_torque / pendulum loops): a tripped cycle sends nothing.
+            try:
+                link.speed_l(xd_cmd, acceleration=float(speed_l_acceleration), time_s=dt_s * 1.5)
+            except RTDEStateError as exc:
+                termination_reason = f"rtde_state_error: {exc}"
                 estop.trip(termination_reason)
                 break
 

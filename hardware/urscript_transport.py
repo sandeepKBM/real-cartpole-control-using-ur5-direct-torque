@@ -18,6 +18,7 @@ from controller_core.safety import ImpedanceSafetyConfig, ImpedanceSafetyMonitor
 from .link import RTDELinkError, RTDEStateError, UR5eState, _load_rtde_classes
 from .poses import HEIGHT_ALPHA_0_5_CLEARANCE_Q
 from .safety import (
+    read_robot_safety_status,
     CartesianMoveLimits,
     CartesianMoveMonitor,
     DeadlineMonitor,
@@ -103,15 +104,10 @@ def _read_state_from_receive(receive: Any) -> UR5eState:
     if get_timestamp is not None:
         try:
             robot_timestamp_s = float(get_timestamp())
-        except Exception:
-            robot_timestamp_s = None
-    safety_status = None
-    get_safety = getattr(receive, "getSafetyStatusBits", None) or getattr(receive, "getSafetyStatus", None)
-    if get_safety is not None:
-        try:
-            safety_status = int(get_safety())
-        except Exception:
-            safety_status = None
+        except Exception as exc:
+            # getter exists but failed: fail closed (None would disable stale detection / the clock wait)
+            raise RTDEStateError(f"getTimestamp() failed: {exc}") from exc
+    safety_status = read_robot_safety_status(receive)
     return UR5eState(
         q=q,
         qd=qd,

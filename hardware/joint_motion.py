@@ -118,13 +118,29 @@ def move_joints_to_pose(
                 )
             time.sleep(0.05)
         reason = f"joint move did not settle within {q_tolerance_rad} rad in {settle_timeout_s}s"
-        estop.trip(reason)
+        if not estop.tripped:
+            estop.trip(reason)
+        _safe_stop_quietly(link, reason)  # moveJ may still be executing: stop it, do not just return
         return JointMoveResult(ok=False, reason=reason, final_q_rad=final_q, elapsed_s=time.monotonic() - t0)
     except RTDEStateError as exc:
         reason = f"joint move failed: {exc}"
         link.safe_stop(reason)
-        estop.trip(reason)
+        if not estop.tripped:  # keep the first reason
+            estop.trip(reason)
         return JointMoveResult(ok=False, reason=reason, final_q_rad=None, elapsed_s=time.monotonic() - t0)
+    except BaseException as exc:  # unexpected (non-RTDE) failure mid-move: stop, latch, re-raise
+        reason = f"joint move aborted: {type(exc).__name__}: {exc}"
+        if not estop.tripped:
+            estop.trip(reason)
+        _safe_stop_quietly(link, reason)
+        raise
+
+
+def _safe_stop_quietly(link, reason: str) -> None:
+    try:
+        link.safe_stop(reason)
+    except Exception:  # noqa: BLE001 - never mask the original failure
+        pass
 
 
 def verify_joint_pose(

@@ -154,6 +154,203 @@ def _load_impedance_bundle(config_path: Path) -> tuple[CartesianImpedanceConfig,
     return impedance_cfg, safety_cfg, frequency_hz
 
 
+def _apply_move_limit_overrides(
+    move_limits: CartesianMoveLimits,
+    *,
+    max_tcp_accel_mps2_override=None,
+    max_tcp_speed_mps_override=None,
+    accel_gap_cycles_override=None,
+    speed_lowpass_alpha_override=None,
+    speed_limit_gap_cycles_override=None,
+    speed_limit_lowpass_alpha_override=None,
+    accel_max_consecutive_violations_override=None,
+    accel_hard_multiple_override=None,
+    speed_max_consecutive_violations_override=None,
+    speed_hard_multiple_override=None,
+    accel_variable_tolerance_override=None,
+    speed_variable_tolerance_override=None,
+) -> CartesianMoveLimits:
+    """Apply the explicit CartesianMoveMonitor overrides. Shared by the loop and by
+    ``validate_direct_torque_args`` so a bad value is refused before connecting. Behaviour is
+    unchanged from the previous inline code."""
+    if max_tcp_accel_mps2_override is not None:
+        # See the identical override in hardware/position_transport.py for
+        # the full rationale (real-hardware noise-amplification finding,
+        # 2026-07-28). Direct-torque runs at 500 Hz vs position mode's
+        # 125 Hz, so the same one-step finite-difference accel estimate's
+        # noise amplification (~1/dt^2) is ~16x worse here -- expect this
+        # override to matter more, not less, in this mode.
+        move_limits = replace(move_limits, max_tcp_accel_mps2=float(max_tcp_accel_mps2_override))
+    if max_tcp_speed_mps_override is not None:
+        # Explicit, opt-in override of CartesianMoveLimits.max_tcp_speed_mps
+        # (class default 0.05 m/s) -- mirrors max_tcp_accel_mps2_override's
+        # own pattern above. A real, deliberate, evidence-scoped decision by
+        # the caller (e.g. sized with margin above a specific target
+        # accel/duration's own computed peak velocity), not a silent
+        # threshold change -- default (None) leaves the class default
+        # untouched.
+        move_limits = replace(move_limits, max_tcp_speed_mps=float(max_tcp_speed_mps_override))
+    accel_overrides: dict[str, float] = {}
+    if accel_gap_cycles_override is not None:
+        accel_overrides["accel_gap_cycles"] = int(accel_gap_cycles_override)
+    if speed_lowpass_alpha_override is not None:
+        accel_overrides["speed_lowpass_alpha"] = float(speed_lowpass_alpha_override)
+    # Noise-robust TCP SPEED-LIMIT overrides (2026-08-01) -- see
+    # CartesianMoveLimits.speed_limit_gap_cycles/speed_limit_lowpass_alpha
+    # docstring. Independent from accel_gap_cycles/speed_lowpass_alpha above.
+    if speed_limit_gap_cycles_override is not None:
+        accel_overrides["speed_limit_gap_cycles"] = int(speed_limit_gap_cycles_override)
+    if speed_limit_lowpass_alpha_override is not None:
+        accel_overrides["speed_limit_lowpass_alpha"] = float(speed_limit_lowpass_alpha_override)
+    # DeadlineMonitor-style graduated tolerance overrides (2026-07-30) -- see
+    # CartesianMoveLimits.accel_max_consecutive_violations' docstring and
+    # NOISE_ROBUST_GUARD_OVERRIDES in hardware/safety.py. Explicit opt-in
+    # only; default (None) leaves the class's own no-op defaults untouched.
+    if accel_max_consecutive_violations_override is not None:
+        accel_overrides["accel_max_consecutive_violations"] = int(accel_max_consecutive_violations_override)
+    if accel_hard_multiple_override is not None:
+        accel_overrides["accel_hard_multiple"] = float(accel_hard_multiple_override)
+    if speed_max_consecutive_violations_override is not None:
+        accel_overrides["speed_max_consecutive_violations"] = int(speed_max_consecutive_violations_override)
+    if speed_hard_multiple_override is not None:
+        accel_overrides["speed_hard_multiple"] = float(speed_hard_multiple_override)
+    # Graduated (tiered) tolerance switches (landed 2026-08-02, see
+    # CartesianMoveLimits.accel_variable_tolerance's docstring in
+    # hardware/safety.py) -- turns on the severity-scaled tier1/tier2/tier3
+    # cycle counts (class defaults: 2x-multiple gets 10 cycles, 3.5x gets 5,
+    # up to the hard ceiling gets 2), letting a brief, moderate breakaway-
+    # transient spike ride through without weakening the untouched hard-
+    # ceiling instant-trip path. Tier values themselves are not exposed as
+    # CLI flags yet -- only the on/off switch, using the class's own already-
+    # documented defaults.
+    if accel_variable_tolerance_override is not None:
+        accel_overrides["accel_variable_tolerance"] = bool(accel_variable_tolerance_override)
+    if speed_variable_tolerance_override is not None:
+        accel_overrides["speed_variable_tolerance"] = bool(speed_variable_tolerance_override)
+    if accel_overrides:
+        move_limits = replace(move_limits, **accel_overrides)
+    return move_limits
+
+
+def validate_direct_torque_args(
+    *,
+    config_path: Path,
+    target_x_delta_m: float,
+    move_duration_s: float,
+    duration_s: float,
+    motion_opt_in: bool,
+    transport_axis_index: int = 0,
+    trajectory_profile: str = "min_jerk_move_hold",
+    target_accel_mps2: float | None = None,
+    dynamics_source: str = "rtde",
+    coriolis_feedforward: bool = False,
+    gain_overrides: dict[str, float] | None = None,
+    accel_gap_cycles_override: int | None = None,
+    speed_lowpass_alpha_override: float | None = None,
+    speed_limit_gap_cycles_override: int | None = None,
+    speed_limit_lowpass_alpha_override: float | None = None,
+    max_tcp_accel_mps2_override: float | None = None,
+    max_tcp_speed_mps_override: float | None = None,
+    accel_max_consecutive_violations_override: int | None = None,
+    accel_hard_multiple_override: float | None = None,
+    speed_max_consecutive_violations_override: int | None = None,
+    speed_hard_multiple_override: float | None = None,
+    accel_variable_tolerance_override: bool | None = None,
+    speed_variable_tolerance_override: bool | None = None,
+    enable_residual_observer: bool = True,
+    residual_observer_async: bool = False,
+    telemetry_gap_bridge: bool = False,
+    telemetry_gap_bridge_max_cycles: int = 2,
+    **_unused: Any,
+) -> None:
+    """Host-side, side-effect-free config/argument checks of ``run_x_transport_direct_torque``.
+
+    Raises ``ValueError`` on anything that function would refuse before its own loop. Callers that
+    connect to the robot first (``hardware/x_transport.py``) run this BEFORE any RTDE object exists, so a
+    message saying "refused before connecting" is true. The same checks stay in
+    ``run_x_transport_direct_torque`` (defence in depth for direct callers)."""
+    if not motion_opt_in:
+        raise ValueError("motion_opt_in must be True for a live direct-torque transport")
+    validate_transport_axis_index(transport_axis_index)
+    dynamics_source = normalize_dynamics_source(dynamics_source)
+    if coriolis_feedforward and dynamics_source not in ("local", "local_pinocchio"):
+        raise ValueError(
+            "coriolis_feedforward requires dynamics_source in {'local', 'local_pinocchio'} "
+            "(rtde path not implemented)"
+        )
+    if telemetry_gap_bridge and not enable_residual_observer:
+        raise ValueError("telemetry_gap_bridge requires enable_residual_observer=True")
+    if telemetry_gap_bridge and residual_observer_async:
+        raise ValueError("telemetry_gap_bridge requires residual_observer_async=False")
+    impedance_cfg, safety_cfg, frequency_hz = _load_impedance_bundle(config_path)
+    rate_fields = rate_fields_from_section(safety_section_from_config(config_path))
+    require_jacobian_for_model_rate(
+        rate_fields["tcp_rate_source"],
+        jacobian_available=dynamics_source in ("local", "local_pinocchio"),
+        entry_point="direct_torque transport",
+        why="dynamics_source=rtde: RTDE getJacobian's row order and reference point are unverified",
+    )
+    _given = sorted(
+        k for k, v in {
+            "accel_gap_cycles": accel_gap_cycles_override,
+            "speed_lowpass_alpha": speed_lowpass_alpha_override,
+            "speed_limit_gap_cycles": speed_limit_gap_cycles_override,
+            "speed_limit_lowpass_alpha": speed_limit_lowpass_alpha_override,
+        }.items() if v is not None
+    )
+    if rate_fields["tcp_rate_source"] == "model" and _given:
+        raise ValueError(
+            "direct_torque transport refused: TCP rate filtering overrides "
+            f"{_given} (e.g. --noise-robust-guards) are for tcp_rate_source=finite_difference; this config "
+            "uses tcp_rate_source=model, where they would only delay the speed/accel trips"
+        )
+    if abs(frequency_hz - 500.0) > 1.0:
+        raise ValueError(
+            f"direct_torque transport expects ~500 Hz RTDE; config requested {frequency_hz} Hz"
+        )
+    move_duration_s = float(move_duration_s)
+    duration_s = float(duration_s)
+    if move_duration_s <= 0.0 or duration_s <= 0.0:
+        raise ValueError("move_duration_s and duration_s must be positive")
+    if move_duration_s > duration_s:
+        raise ValueError("move_duration_s must not exceed duration_s")
+    if trajectory_profile in ("accel_duration_triangular", "accel_duration_scurve"):
+        if target_accel_mps2 is None:
+            raise ValueError(f"trajectory_profile={trajectory_profile!r} requires target_accel_mps2")
+        accel_duration_displacement(trajectory_profile, target_accel_mps2, move_duration_s)
+    elif target_accel_mps2 is not None:
+        raise ValueError(f"target_accel_mps2 is only meaningful for accel/duration profiles, not {trajectory_profile!r}")
+    if gain_overrides:
+        # Throwaway controller: set_gains validates unknown fields / non-finite values.
+        XAxisCartesianImpedanceController(impedance_cfg).set_gains(gain_overrides)
+    # CartesianMoveMonitor limits + overrides, built on throwaway objects (replace() re-validates).
+    move_limits = _apply_move_limit_overrides(
+        CartesianMoveLimits.from_impedance_safety_config(safety_cfg),
+        max_tcp_accel_mps2_override=max_tcp_accel_mps2_override,
+        max_tcp_speed_mps_override=max_tcp_speed_mps_override,
+        accel_gap_cycles_override=accel_gap_cycles_override,
+        speed_lowpass_alpha_override=speed_lowpass_alpha_override,
+        speed_limit_gap_cycles_override=speed_limit_gap_cycles_override,
+        speed_limit_lowpass_alpha_override=speed_limit_lowpass_alpha_override,
+        accel_max_consecutive_violations_override=accel_max_consecutive_violations_override,
+        accel_hard_multiple_override=accel_hard_multiple_override,
+        speed_max_consecutive_violations_override=speed_max_consecutive_violations_override,
+        speed_hard_multiple_override=speed_hard_multiple_override,
+        accel_variable_tolerance_override=accel_variable_tolerance_override,
+        speed_variable_tolerance_override=speed_variable_tolerance_override,
+    )
+    move_limits = replace(move_limits, **rate_fields)
+    move_limits.validate()
+    CartesianMoveMonitor(move_limits, jacobian_available=dynamics_source in ("local", "local_pinocchio"))
+    if telemetry_gap_bridge:
+        TelemetryGapBridge(max_bridge_cycles=telemetry_gap_bridge_max_cycles)
+    # Local dynamics constructors (the loop builds exactly these): a missing model/dependency fails here.
+    if dynamics_source == "local":
+        LocalPinocchioDynamics()
+    elif dynamics_source == "local_pinocchio":
+        LocalPinocchioFastDynamics()
+
+
 def run_x_transport_direct_torque(
     link: UR5eDirectTorqueLink,
     *,
@@ -445,62 +642,21 @@ def run_x_transport_direct_torque(
     # thresholds for qd/drift/orientation so this doesn't introduce a second,
     # different trip point for a check that already exists.
     move_limits = CartesianMoveLimits.from_impedance_safety_config(safety_cfg)
-    if max_tcp_accel_mps2_override is not None:
-        # See the identical override in hardware/position_transport.py for
-        # the full rationale (real-hardware noise-amplification finding,
-        # 2026-07-28). Direct-torque runs at 500 Hz vs position mode's
-        # 125 Hz, so the same one-step finite-difference accel estimate's
-        # noise amplification (~1/dt^2) is ~16x worse here -- expect this
-        # override to matter more, not less, in this mode.
-        move_limits = replace(move_limits, max_tcp_accel_mps2=float(max_tcp_accel_mps2_override))
-    if max_tcp_speed_mps_override is not None:
-        # Explicit, opt-in override of CartesianMoveLimits.max_tcp_speed_mps
-        # (class default 0.05 m/s) -- mirrors max_tcp_accel_mps2_override's
-        # own pattern above. A real, deliberate, evidence-scoped decision by
-        # the caller (e.g. sized with margin above a specific target
-        # accel/duration's own computed peak velocity), not a silent
-        # threshold change -- default (None) leaves the class default
-        # untouched.
-        move_limits = replace(move_limits, max_tcp_speed_mps=float(max_tcp_speed_mps_override))
-    accel_overrides: dict[str, float] = {}
-    if accel_gap_cycles_override is not None:
-        accel_overrides["accel_gap_cycles"] = int(accel_gap_cycles_override)
-    if speed_lowpass_alpha_override is not None:
-        accel_overrides["speed_lowpass_alpha"] = float(speed_lowpass_alpha_override)
-    # Noise-robust TCP SPEED-LIMIT overrides (2026-08-01) -- see
-    # CartesianMoveLimits.speed_limit_gap_cycles/speed_limit_lowpass_alpha
-    # docstring. Independent from accel_gap_cycles/speed_lowpass_alpha above.
-    if speed_limit_gap_cycles_override is not None:
-        accel_overrides["speed_limit_gap_cycles"] = int(speed_limit_gap_cycles_override)
-    if speed_limit_lowpass_alpha_override is not None:
-        accel_overrides["speed_limit_lowpass_alpha"] = float(speed_limit_lowpass_alpha_override)
-    # DeadlineMonitor-style graduated tolerance overrides (2026-07-30) -- see
-    # CartesianMoveLimits.accel_max_consecutive_violations' docstring and
-    # NOISE_ROBUST_GUARD_OVERRIDES in hardware/safety.py. Explicit opt-in
-    # only; default (None) leaves the class's own no-op defaults untouched.
-    if accel_max_consecutive_violations_override is not None:
-        accel_overrides["accel_max_consecutive_violations"] = int(accel_max_consecutive_violations_override)
-    if accel_hard_multiple_override is not None:
-        accel_overrides["accel_hard_multiple"] = float(accel_hard_multiple_override)
-    if speed_max_consecutive_violations_override is not None:
-        accel_overrides["speed_max_consecutive_violations"] = int(speed_max_consecutive_violations_override)
-    if speed_hard_multiple_override is not None:
-        accel_overrides["speed_hard_multiple"] = float(speed_hard_multiple_override)
-    # Graduated (tiered) tolerance switches (landed 2026-08-02, see
-    # CartesianMoveLimits.accel_variable_tolerance's docstring in
-    # hardware/safety.py) -- turns on the severity-scaled tier1/tier2/tier3
-    # cycle counts (class defaults: 2x-multiple gets 10 cycles, 3.5x gets 5,
-    # up to the hard ceiling gets 2), letting a brief, moderate breakaway-
-    # transient spike ride through without weakening the untouched hard-
-    # ceiling instant-trip path. Tier values themselves are not exposed as
-    # CLI flags yet -- only the on/off switch, using the class's own already-
-    # documented defaults.
-    if accel_variable_tolerance_override is not None:
-        accel_overrides["accel_variable_tolerance"] = bool(accel_variable_tolerance_override)
-    if speed_variable_tolerance_override is not None:
-        accel_overrides["speed_variable_tolerance"] = bool(speed_variable_tolerance_override)
-    if accel_overrides:
-        move_limits = replace(move_limits, **accel_overrides)
+    move_limits = _apply_move_limit_overrides(
+        move_limits,
+        max_tcp_accel_mps2_override=max_tcp_accel_mps2_override,
+        max_tcp_speed_mps_override=max_tcp_speed_mps_override,
+        accel_gap_cycles_override=accel_gap_cycles_override,
+        speed_lowpass_alpha_override=speed_lowpass_alpha_override,
+        speed_limit_gap_cycles_override=speed_limit_gap_cycles_override,
+        speed_limit_lowpass_alpha_override=speed_limit_lowpass_alpha_override,
+        accel_max_consecutive_violations_override=accel_max_consecutive_violations_override,
+        accel_hard_multiple_override=accel_hard_multiple_override,
+        speed_max_consecutive_violations_override=speed_max_consecutive_violations_override,
+        speed_hard_multiple_override=speed_hard_multiple_override,
+        accel_variable_tolerance_override=accel_variable_tolerance_override,
+        speed_variable_tolerance_override=speed_variable_tolerance_override,
+    )
     move_limits = replace(move_limits, **rate_fields)
     move_monitor = CartesianMoveMonitor(move_limits, jacobian_available=local_dynamics is not None)
     move_monitor.set_start(

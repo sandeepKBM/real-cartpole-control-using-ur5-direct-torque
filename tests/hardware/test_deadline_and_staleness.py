@@ -514,9 +514,15 @@ def test_read_state_from_receive_now_populates_robot_timestamp():
     receive = _UrReceive()
     state = _read_state_from_receive(receive)
     assert state.robot_timestamp_s is not None
-    # None-safe when the getter is absent/raising.
-    state2 = _read_state_from_receive(_UrReceive(has_timestamp=False))
+    # None when the getter is absent.
+    no_getter = _UrReceive()
+    no_getter.getTimestamp = None
+    state2 = _read_state_from_receive(no_getter)
     assert state2.robot_timestamp_s is None
+    # A getter that exists but raises fails closed (2026-12-07).
+    from hardware.link import RTDEStateError
+    with pytest.raises(RTDEStateError):
+        _read_state_from_receive(_UrReceive(has_timestamp=False))
 
 
 @pytest.mark.hardware

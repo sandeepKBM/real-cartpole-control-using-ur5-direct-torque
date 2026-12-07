@@ -25,7 +25,7 @@ ensure_repo_root()
 from hardware.dashboard import power_on_and_release, query_remote_control  # noqa: E402
 from hardware.direct_torque_link import UR5eDirectTorqueLink  # noqa: E402
 from hardware.joint_motion import move_joints_to_pose, verify_joint_pose  # noqa: E402
-from hardware.link import RTDELinkError  # noqa: E402
+from hardware.link import RTDELinkError, RTDEStateError  # noqa: E402
 from hardware.poses import HEIGHT_ALPHA_0_5_CLEARANCE_Q, q_for_height_alpha  # noqa: E402
 from hardware.safety import EStopLatch, WorkspaceVolumeRequiredError  # noqa: E402
 from hardware.startup import resolve_startup_clock_params  # noqa: E402
@@ -179,11 +179,20 @@ def main() -> int:
         workspace=workspace,
         startup_clock_params=startup_clock_params,
     )
-    ok_verify, reason, final_q = verify_joint_pose(
-        link,
-        target_q_rad=target_q,
-        q_tolerance_rad=float(args.q_tolerance_rad),
-    )
+    final_q = result.final_q_rad
+    if not result.ok:
+        # The failed move already stopped (and disconnected) the link: a verify read would only raise
+        # "read_state() called before connect()" and hide the real reason.
+        ok_verify, reason = False, f"verify skipped, move failed: {result.reason}"
+    else:
+        try:
+            ok_verify, reason, final_q = verify_joint_pose(
+                link,
+                target_q_rad=target_q,
+                q_tolerance_rad=float(args.q_tolerance_rad),
+            )
+        except RTDEStateError as exc:
+            ok_verify, reason = False, f"verify failed: {exc}"
     link.safe_stop("joint_move_complete")
 
     summary = {
@@ -196,7 +205,7 @@ def main() -> int:
         },
         "verify_ok": ok_verify,
         "verify_reason": reason,
-        "final_q_rad": final_q.tolist(),
+        "final_q_rad": None if final_q is None else [float(v) for v in final_q],
         "target_q_rad": target_q,
     }
     print(json.dumps(summary, indent=2))

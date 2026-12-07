@@ -24,7 +24,7 @@ from typing import Any, Callable
 
 import numpy as np
 
-from .safety import ConnectionHealth, UR5eSafetyLimits
+from .safety import ConnectionHealth, UR5eSafetyLimits, read_robot_safety_status
 
 
 class RTDELinkError(RuntimeError):
@@ -198,18 +198,12 @@ class UR5eLink:
         if get_timestamp is not None:
             try:
                 robot_timestamp_s = float(get_timestamp())
-            except Exception:
-                robot_timestamp_s = None
+            except Exception as exc:
+                # The getter EXISTS but failed: fail closed. Returning None here would make the start-up
+                # clock wait return at once ("no_robot_clock") and disable stale detection for the run.
+                raise RTDEStateError(f"getTimestamp() failed: {exc}") from exc
 
-        safety_status = None
-        get_safety = getattr(self._receive, "getSafetyStatusBits", None) or getattr(
-            self._receive, "getSafetyStatus", None
-        )
-        if get_safety is not None:
-            try:
-                safety_status = int(get_safety())
-            except Exception:
-                safety_status = None
+        safety_status = read_robot_safety_status(self._receive)
 
         state = UR5eState(
             q=q_arr,
