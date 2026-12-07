@@ -1,8 +1,8 @@
 # Goal 1 real cart-pole OSC, tuned v2 + MODEL-BASED rate guards (tcp_rate_source: model), 2026-12-03.
 # Identical to config/ur5e_real_pendulum_goal1_osc_tuned_v2.yaml except: controller.safety.tcp_rate_source
 # and the rate-guard numbers (joint speed / TCP speed / TCP accel and their estimator windows) of the
-# r1_shadow, r2_damp, r3_catch and r3_flip_hold envelopes. Gains, workspace_volume (still EMPTY) and all
-# tube/pendulum guards are unchanged. NOT yet run on the real arm.
+# r1_shadow, r2_damp, r3_catch and r3_flip_hold envelopes. Gains and all
+# tube/pendulum guards are unchanged; workspace_volume is the 2026-12-07 X-line cylinder. NOT yet run on the real arm.
 # Evidence: tools/analyze_state_noise_capture.py --backtest-report on outputs/real_pendulum/
 # state_noise_goal1_still.jsonl (10 s, 4909 cycles at rest) and xport_{tq_p05,tunedv1_p05,vel_p02,vel_p02_nr}
 # traces; sim peaks from outputs/goal1_cascade_sim_2026-11-30 (max over passing realistic runs).
@@ -120,13 +120,19 @@ controller:
     # instead of differences of RTDE TCP position. At rest RTDE qd is exactly 0 (4909/4909 cycles), so the
     # rest noise floor is exactly 0 (finite difference: accel p50 1.75, p99.9 9.42, max 10.5 m/s^2).
     tcp_rate_source: model
-    # EMPTY until measured on the real rig. Motion stages (r2_damp/r3_*) refuse to start while this is
-    # empty; r0_receive/r1_shadow still run. Schema:
+    # Motion stages (r2_damp/r3_*) refuse to start without a closed volume. Plane-list schema, for reference:
     #   workspace_volume:
     #     margin_m: 0.02
     #     planes:
     #       - {name: floor, normal: [0, 0, -1], offset_m: -0.05}   # keep normal . p <= offset_m
+    # Keep-in volume (user ruling 2026-12-07): a 10 cm radius cylinder along the base-frame X axis, +-40 cm in X,
+    # centred on the tool point (flange origin) measured at run start. Only the tool point is checked.
     workspace_volume:
+      kind: x_line_cylinder
+      radius_m: 0.10
+      x_half_length_m: 0.40
+      anchor: start_tool_point
+      points: [tool]
   wrist_orientation_task: false
   lambda_diagonal_shaping: true
 reward:

@@ -36,7 +36,12 @@ from controller_core.workspace_points import (
     WorkspacePointModel,
     interpolate_joint_path,
 )
-from controller_core.workspace_volume import WorkspaceVolume, workspace_volume_from_section
+from controller_core.workspace_volume import (
+    WorkspaceVolume,
+    anchor_volume_from_points,
+    closed_volume_problems,
+    workspace_volume_from_section,
+)
 
 from .safety import WorkspaceVolumeRequiredError, require_workspace_volume_for_live_torque
 
@@ -207,7 +212,14 @@ def require_start_state_inside(
     if pre.volume is None:
         return
     require_tcp_matches_fk(tcp_pose, q, pre, entry_point=entry_point, tol_m=tol_m)
-    res = pre.volume.check(pre.model.point_set(np.asarray(q, dtype=np.float64).reshape(-1), theta))
+    start_set = pre.model.point_set(np.asarray(q, dtype=np.float64).reshape(-1), theta)
+    # x_line_cylinder: centre it on the measured start tool point (before any command), then require
+    # the resolved volume to be closed and within reach of the base. No-op for plane volumes.
+    if anchor_volume_from_points(pre.volume, start_set, force=True):
+        problems = closed_volume_problems(pre.volume)
+        if problems:
+            raise WorkspaceVolumeRequiredError(f"{entry_point} refused: {'; '.join(problems)}")
+    res = pre.volume.check(start_set)
     if not res.ok:
         raise WorkspaceVolumeRequiredError(
             f"{entry_point} refused: the measured start pose is outside the workspace volume "
@@ -237,6 +249,10 @@ def check_joint_path(
     """Every body/tool ball along the linear joint path ``q_start -> q_end`` (moveJ), sampled
     with <= ``max_step_rad`` per joint, inside ``volume``. ``theta=None`` = pendulum sweep ball."""
     path = interpolate_joint_path(q_start, q_end, max_step_rad)
+    # A path check never anchors the run volume: a cylinder is checked on an unanchored COPY centred on q_start.
+    if hasattr(volume, "fresh_copy"):
+        volume = volume.fresh_copy()
+        anchor_volume_from_points(volume, model.point_set(path[0], theta))
     min_c = math.inf
     worst_i: int | None = None
     worst_pt: str | None = None

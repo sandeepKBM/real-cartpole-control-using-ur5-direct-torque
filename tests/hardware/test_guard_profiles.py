@@ -279,18 +279,35 @@ def test_position_loader_reads_guard_keys():
     assert _load_cartesian_limits(OSC_TUNED, "0.0.0.0").guard_profile == "workspace"
 
 
+#: Real Goal 1 configs carrying the 2026-12-07 X-line cylinder (tests/hardware/test_x_line_cylinder_transport.py
+#: checks its fields); every other Goal 1 config still has an empty volume.
+CYLINDER_GOAL1_CONFIGS = {
+    "ur5e_real_pendulum_goal1_osc_tuned_v3n.yaml",
+    "ur5e_real_pendulum_goal1_osc_tuned_v2_modelrate.yaml",
+}
+
+
 @pytest.mark.parametrize("cfg_path", GOAL1_CONFIGS, ids=lambda p: p.name)
 def test_goal1_configs_are_workspace_with_an_empty_volume(cfg_path):
     raw = yaml.safe_load(cfg_path.read_text())["controller"]["safety"]
     assert raw["guard_profile"] == "workspace"
-    assert "workspace_volume" in raw and raw["workspace_volume"] is None
+    assert "workspace_volume" in raw
+    has_cylinder = cfg_path.name in CYLINDER_GOAL1_CONFIGS
+    if has_cylinder:
+        assert raw["workspace_volume"]["kind"] == "x_line_cylinder"
+    else:
+        assert raw["workspace_volume"] is None
     config = pot.load_pendulum_osc_config(cfg_path)
     for stage in config.envelopes_raw:
         env = config.envelope_for(stage)
         assert env.safety_cfg.guard_profile == "workspace"
-        assert env.safety_cfg.workspace_volume is None
         assert env.move_limits.guard_profile == "workspace"
-        assert env.move_limits.workspace_volume is None
+        if has_cylinder:
+            assert env.safety_cfg.workspace_volume.kind == "x_line_cylinder"
+            assert env.move_limits.workspace_volume is env.safety_cfg.workspace_volume
+        else:
+            assert env.safety_cfg.workspace_volume is None
+            assert env.move_limits.workspace_volume is None
 
 
 def test_pendulum_envelope_gets_volume_from_controller_safety_and_rejects_guard_keys():

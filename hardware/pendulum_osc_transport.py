@@ -49,6 +49,7 @@ from controller_core.cartpole.real_contracts import (
 from controller_core.dynamics_residual import joint_acceleration_residual, predict_joint_acceleration
 from controller_core.model_dynamics import PinocchioUR5eDynamics
 from controller_core.safety import ImpedanceSafetyConfig, ImpedanceSafetyMonitor, guard_profile_summary
+from controller_core.workspace_volume import anchor_volume_from_points
 from controller_core.x_axis_cartesian_impedance import (
     CartesianImpedanceConfig,
     XAxisCartesianImpedanceController,
@@ -958,7 +959,9 @@ def run_pendulum_osc(
         )
         if ws_volume is not None:
             theta_now, _ = feed.theta_thetadot()
-            ws0 = ws_volume.check(ws_model.point_set(fresh.q, theta_now))
+            ws_start_set = ws_model.point_set(fresh.q, theta_now)
+            anchor_volume_from_points(ws_volume, ws_start_set, force=True)  # x_line_cylinder: centred on the measured start
+            ws0 = ws_volume.check(ws_start_set)
             fresh_checks.append(
                 _check("workspace_start", ws0.ok,
                        f"body/tool points at the measured start pose: min clearance {ws0.min_clearance_m:.4f} m "
@@ -984,7 +987,7 @@ def run_pendulum_osc(
                 cascade.reset(x0)
                 if residual_est is not None:
                     residual_est.reset(state0.qd)
-            safety.reset()
+            safety.reset(keep_workspace_anchor=True)
             safety.set_initial_position(np.asarray(state0.tcp_pose[:3], dtype=np.float64), move_axis=transport_axis)
             # tcp_pose here is the FLANGE pose; under tcp_rate_source=model the reference point is FK of the
             # same attachment_site the local Jacobian is taken at, so the model guard measures the flange too.

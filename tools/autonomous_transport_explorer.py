@@ -565,7 +565,7 @@ def main() -> int:
         return 2
     print(
         f"Workspace preflight OK: guard_profile={workspace.guard_profile} "
-        f"planes={len(workspace.volume.planes) if workspace.volume is not None else 0} "
+        f"volume={'none' if workspace.volume is None else (repr(workspace.volume) if hasattr(workspace.volume, 'radius_m') else str(len(workspace.volume.planes)) + ' planes')} "
         f"start_pose={args.start_pose} config={args.config}"
     )
 

@@ -81,6 +81,7 @@ def guard_profile_summary(safety_cfg: Any, trace_rows: Sequence[Mapping[str, Any
     return {
         "guard_profile": getattr(safety_cfg, "guard_profile", DEFAULT_GUARD_PROFILE),
         "workspace_volume": None if volume is None else volume.to_dict(),
+        "workspace_anchor_m": getattr(volume, "anchor_m", None),
         "tube_advisory_count": len(advisory_rows),
         "tube_advisory_first_reason": None if first is None else str(first["tube_advisory"]),
         "tube_advisory_first_time_s": None if first is None else first.get("time_s"),
@@ -227,6 +228,9 @@ class ImpedanceSafetyMonitor:
 
     def __init__(self, cfg: ImpedanceSafetyConfig) -> None:
         self.cfg = cfg
+        #: Sims set this: an unanchored x_line_cylinder is anchored on the first checked tool point.
+        #: Real loops leave it False and anchor explicitly (workspace_guard.require_start_state_inside).
+        self.workspace_auto_anchor: bool = False
         self._y0: float | None = None
         self._z0: float | None = None
         self._prev_abs_x_err: float | None = None
@@ -238,7 +242,13 @@ class ImpedanceSafetyMonitor:
         self._task_rotation: np.ndarray | None = None
         self._tracked_axes: frozenset[int] | None = None
 
-    def reset(self) -> None:
+    def reset(self, *, keep_workspace_anchor: bool = False) -> None:
+        """``keep_workspace_anchor``: real loops anchor the x_line_cylinder at the measured start
+        (workspace_guard.require_start_state_inside) just BEFORE this reset, so they keep it; the
+        default clears it so a reused config instance never carries an old run's anchor."""
+        reset_anchor = getattr(self.cfg.workspace_volume, "reset_anchor", None)
+        if reset_anchor is not None and not keep_workspace_anchor:  # x_line_cylinder: one run's anchor must not carry into the next
+            reset_anchor()
         self._y0 = None
         self._z0 = None
         self._prev_abs_x_err = None
@@ -451,6 +461,7 @@ class ImpedanceSafetyMonitor:
                 extra_points=extra_points,
                 point_radii=point_radii,
                 workspace_points=workspace_points,
+                auto_anchor=self.workspace_auto_anchor,
             )
             ws_clearance = float(ws.min_clearance_m)
             ws_worst = ws.worst_point

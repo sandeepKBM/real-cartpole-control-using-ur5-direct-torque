@@ -270,7 +270,7 @@ def main() -> int:
         return 2
     print(
         f"  guard_profile={workspace.guard_profile}  workspace_volume="
-        f"{'NOT CONFIGURED' if workspace.volume is None else f'{len(workspace.volume.planes)} planes'}  "
+        f"{'NOT CONFIGURED' if workspace.volume is None else (f'{len(workspace.volume.planes)} planes' if not hasattr(workspace.volume, 'radius_m') else f'x_line_cylinder r={workspace.volume.radius_m} m, |dx|<={workspace.volume.x_half_length_m} m')}  "
         f"body points={len(workspace.model.point_set([0.0] * 6).names)}"
     )
 

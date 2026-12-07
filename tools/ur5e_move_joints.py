@@ -100,8 +100,8 @@ def parse_args() -> argparse.Namespace:
         help=(
             "Config whose controller.safety.guard_profile / workspace_volume (and pendulum: section) bound "
             "this move. Under the workspace profile the move is refused before connecting without a closed "
-            "volume or when the target pose's body/tool balls are outside it; after connecting, the whole "
-            "joint path (<= 1 deg steps) is checked before moveJ is sent. "
+            "volume or when the target pose's body/tool balls are outside it; after connecting, the measured "
+            "TCP must match FK(q). The moveJ path itself is not checked against the volume. "
             f"Default: {DEFAULT_REAL_CONFIG.relative_to(REPO_ROOT)}."
         ),
     )

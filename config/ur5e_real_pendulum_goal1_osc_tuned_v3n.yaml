@@ -116,7 +116,14 @@ controller:
     max_orientation_error_rad: 0.25
     guard_profile: workspace
     tcp_rate_source: model
-    workspace_volume: null
+    # Keep-in volume (user ruling 2026-12-07): a 10 cm radius cylinder along the base-frame X axis, +-40 cm in X,
+    # centred on the tool point (flange origin) measured at run start. Only the tool point is checked.
+    workspace_volume:
+      kind: x_line_cylinder
+      radius_m: 0.10
+      x_half_length_m: 0.40
+      anchor: start_tool_point
+      points: [tool]
   wrist_orientation_task: false
   lambda_diagonal_shaping: false
 reward:

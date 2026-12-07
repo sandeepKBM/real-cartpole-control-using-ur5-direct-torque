@@ -111,6 +111,11 @@ def describe_plan(stage: str, config, envelope, duration_s: float, robot_ip: str
     volume = sc.workspace_volume
     if volume is None:
         volume_line = "    workspace volume: NOT CONFIGURED (controller.safety.workspace_volume)"
+    elif getattr(volume, "kind", None) == "x_line_cylinder":
+        volume_line = (
+            f"    workspace volume (base frame; tool point only): x_line_cylinder radius {volume.radius_m} m, "
+            f"|x-x0| <= {volume.x_half_length_m} m, axis = X line through the tool point at run start"
+        )
     else:
         planes = ", ".join(
             f"{p.name}: n={list(p.normal)} . p <= {p.offset_m:.4f}" for p in volume.planes

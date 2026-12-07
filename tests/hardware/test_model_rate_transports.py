@@ -323,8 +323,10 @@ def test_modelrate_config_changes_only_rate_fields_vs_tuned_v2():
         for key in rate_keys:
             new["envelopes"][stage].pop(key, None)
             old["envelopes"][stage].pop(key, None)
-    assert new == old  # gains, workspace_volume (still empty), tube and pendulum guards unchanged
-    assert new["controller"]["safety"]["workspace_volume"] is None
+    # the only other difference: modelrate carries the 2026-12-07 X-line cylinder (tuned_v2 is still empty)
+    assert new["controller"]["safety"].pop("workspace_volume")["kind"] == "x_line_cylinder"
+    assert old["controller"]["safety"].pop("workspace_volume") is None
+    assert new == old  # gains, tube and pendulum guards unchanged
 
 
 def test_other_loaders_read_tcp_rate_source(tmp_path):

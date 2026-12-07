@@ -206,7 +206,7 @@ def _path_crossing_plane():
     raise AssertionError("no crossing plane found")
 
 
-def test_joint_move_refused_when_the_path_leaves_the_volume_even_with_both_ends_inside():
+def test_joint_move_not_refused_when_the_path_leaves_the_volume():  # user ruling 2026-12-07: moveJ has no volume check
     q0, q1, n, offset = _path_crossing_plane()
     key = {(0, 1.0): "x_max", (0, -1.0): "x_min", (1, 1.0): "y_max", (1, -1.0): "y_min"}[
         (int(np.argmax(np.abs(n))), float(n[np.argmax(np.abs(n))]))]
@@ -217,9 +217,8 @@ def test_joint_move_refused_when_the_path_leaves_the_volume_even_with_both_ends_
     assert pre.volume.check(pm.point_set(q0)).ok and pre.volume.check(pm.point_set(q1)).ok
     link, control = _make_link_with_movej()
     _fk_consistent_receive(link_receive(link), q0)
-    with pytest.raises(ValueError, match="refused before sending moveJ: joint path sample"):
-        _joint_move_ur5e_link(link, motion_opt_in=True, target_q_rad=q1, workspace=pre)
-    assert control.move_j_calls == []
+    _joint_move_ur5e_link(link, motion_opt_in=True, target_q_rad=q1, workspace=pre)
+    assert len(control.move_j_calls) == 1
 
 
 def test_joint_move_refused_when_rtde_tcp_disagrees_with_fk():

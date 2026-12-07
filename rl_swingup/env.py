@@ -75,6 +75,7 @@ import gymnasium as gym
 import numpy as np
 from gymnasium import spaces
 
+from controller_core.workspace_volume import anchor_volume_from_points
 from rl_swingup import worlds as W
 from rl_swingup.disturbances import DisturbanceSchedule, resolve_spec as resolve_disturbance
 from rl_swingup.noise_hook import call_hook, resolve_noise
@@ -390,6 +391,8 @@ class Goal1SwingupEnv(gym.Env):
             ws_model = g1.WorkspacePointModel(
                 pendulum=g1.PendulumGeometry.from_section(config.get("pendulum") or {}))
             adapter.workspace_points_fn = lambda st: ws_model.point_set(st.q, ws_seen["theta"])
+            # x_line_cylinder: centre it on the start tool point before the first step (no-op for planes).
+            anchor_volume_from_points(eff_safety.workspace_volume, ws_model.point_set(state0.q, ws_seen["theta"]), force=True)
 
         enc = self._gs._encoder(world["latency_ms"])
         emu = g1.EncoderEmulator(enc, hanging_angle=hanging, inverted_angle=inverted,

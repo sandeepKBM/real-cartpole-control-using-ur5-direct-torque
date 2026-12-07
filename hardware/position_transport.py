@@ -425,6 +425,7 @@ def run_x_transport_position(
         "shadow_osc": bool(shadow_osc and controller is not None),
         "termination_reason": termination_reason,
         "startup_clock": startup_clock_report,
+        "workspace_anchor_m": getattr(getattr(ws_pre, "volume", None), "anchor_m", None),
         "achieved_x_delta_m": achieved_x_delta_m,
         "final_tcp_pose": last_state.tcp_pose.tolist(),
         "initial_ee_pos": state0.tcp_pose[:3].tolist(),

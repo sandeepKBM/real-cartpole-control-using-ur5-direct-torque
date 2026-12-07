@@ -42,7 +42,6 @@ from .transport_common import (
 from .workspace_guard import (
     load_config_dict,
     preflight_workspace,
-    require_joint_path_inside,
     require_start_state_inside,
     require_tcp_matches_fk,
 )
@@ -251,11 +250,11 @@ def run_urscript_x_transport(
                 return UrscriptTransportResult(ok=False, reason=str(exc), summary=refusal, script_path=script_path)
             target_q = joint_move_target
             if ws_pre.active:
-                # Before sending moveJ: TCP == FK(q), and the whole joint path inside the volume.
+                # Before sending moveJ: TCP == FK(q). The moveJ path is not volume-checked (ruling 2026-12-07).
                 try:
                     st_pre = st_pre_wait
                     require_tcp_matches_fk(st_pre.tcp_pose, st_pre.q, ws_pre, entry_point="urscript moveJ")
-                    require_joint_path_inside(ws_pre, st_pre.q, target_q, entry_point="urscript moveJ")
+                    # moveJ is NOT checked against the workspace volume (user ruling 2026-12-07); integrity checks only.
                 except Exception as exc:
                     return UrscriptTransportResult(
                         ok=False,
@@ -310,7 +309,7 @@ def run_urscript_x_transport(
                 script_path=script_path,
             )
         x0 = float(state0.tcp_pose[transport_axis_index])
-        safety.reset()
+        safety.reset(keep_workspace_anchor=True)
         safety.set_initial_position(
             np.asarray(state0.tcp_pose[:3], dtype=np.float64), move_axis=transport_axis_index
         )

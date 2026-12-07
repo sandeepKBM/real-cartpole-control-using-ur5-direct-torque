@@ -433,7 +433,7 @@ def run_x_transport_direct_torque(
             lowpass_alpha=residual_qdd_lowpass_alpha,
         )
 
-    safety.reset()
+    safety.reset(keep_workspace_anchor=True)
     safety.set_initial_position(
         np.asarray(state0.tcp_pose[:3], dtype=np.float64),
         move_axis=transport_axis_index,
@@ -1029,6 +1029,7 @@ def run_x_transport_direct_torque(
         "steps": steps,
         "termination_reason": termination_reason,
         "startup_clock": startup_clock_report,
+        "workspace_anchor_m": getattr(getattr(ws_pre, "volume", None), "anchor_m", None),
         "pre_trip_trend": pre_trip_trend,
         "achieved_x_delta_m": achieved_x_delta_m,
         "final_tcp_pose": final_state.tcp_pose.tolist(),

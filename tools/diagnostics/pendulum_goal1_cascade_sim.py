@@ -48,6 +48,7 @@ from controller_core.cartpole.real_contracts import (  # noqa: E402
 from controller_core.cartpole.velocity_estimators import CausalLSSlope  # noqa: E402
 from controller_core.cartpole.state_predictor import PendulumDelayPredictor  # noqa: E402
 from controller_core.workspace_points import PendulumGeometry, WorkspacePointModel  # noqa: E402
+from controller_core.workspace_volume import anchor_volume_from_points  # noqa: E402
 from simulation.ur5e_pendulum_compose import (  # noqa: E402
     REALROD_PENDULUM_XML, compose_ur5e_pendulum_model, derive_pendulum_constants,
 )
@@ -575,6 +576,12 @@ class SimRateGuard:
                                start_qd=np.asarray(state0.qd, float),
                                start_jacobian=np.asarray(state0.jacobian, float),
                                nominal_dt_s=CONTROL_DT)
+        # The monitor's limits carry their own volume instance. Anchor an x_line_cylinder on the
+        # point this guard checks (its default {"tcp": ee_pos}) at the start state, as every real
+        # loop does before its first command; no-op for plane volumes.
+        vol = getattr(limits, "workspace_volume", None)
+        if vol is not None:
+            anchor_volume_from_points(vol, {"tcp": np.asarray(state0.ee_pos, float)}, force=True)
         self.pose0 = pose0
 
     @contextlib.contextmanager
@@ -836,6 +843,8 @@ def _run_goal1_cascade_sim(
     ws_seen = {"theta": float(theta_start)}
     if eff_safety.workspace_volume is not None:
         adapter.workspace_points_fn = lambda st: ws_model.point_set(st.q, ws_seen["theta"])
+        # x_line_cylinder: centre it on the start tool point before the first step (no-op for planes).
+        anchor_volume_from_points(eff_safety.workspace_volume, ws_model.point_set(state0.q, ws_seen["theta"]), force=True)
     ws_min_clearance = float("inf"); advisory_steps = 0; first_advisory = None
 
     # ---- WP7 (all None unless asked for) ----
@@ -1155,6 +1164,7 @@ def _run_goal1_cascade_sim(
             "guard_profile": str(eff_safety.guard_profile),
             "workspace_volume": (None if eff_safety.workspace_volume is None
                                  else eff_safety.workspace_volume.to_dict()),
+            "workspace_anchor_m": getattr(eff_safety.workspace_volume, "anchor_m", None),
             "workspace_min_clearance_m": (None if ws_min_clearance == float("inf")
                                           else ws_min_clearance),
             "tube_advisory_steps": int(advisory_steps), "tube_advisory_first": first_advisory,

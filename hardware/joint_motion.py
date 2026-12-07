@@ -14,7 +14,6 @@ from .safety import EStopLatch, UR5eSafetyLimits, WorkspaceVolumeRequiredError, 
 from .workspace_guard import (
     WorkspaceModelMismatchError,
     WorkspacePreflight,
-    require_joint_path_inside,
     require_tcp_matches_fk,
 )
 
@@ -45,10 +44,9 @@ def move_joints_to_pose(
     """Move to a named joint pose with ``moveJ`` before a direct-torque session.
 
     ``workspace`` (from ``hardware.workspace_guard.preflight_workspace``): when it carries a
-    volume, the measured TCP must match FK(q), and the WHOLE joint-space path from the current
-    q to ``target_q_rad`` (linear interpolation, <= 1 deg steps, every body/tool ball, pendulum
-    as its full sweep ball) must stay inside the volume -- checked BEFORE ``moveJ`` is sent;
-    while the robot moves, every state poll is checked again and a violation stops it.
+    volume, the measured TCP must match FK(q) before ``moveJ`` is sent. The moveJ path and the
+    settle polls are NOT checked against the volume (user ruling 2026-12-07, "moveJ has no
+    checks"); the run's start check after the move anchors and checks the volume.
     ``workspace=None`` is refused: build it with ``preflight_workspace`` (which also refuses a
     missing volume under the ``workspace`` guard profile; ``legacy_tube`` passes with no volume)."""
     estop.raise_if_tripped()
@@ -91,7 +89,7 @@ def move_joints_to_pose(
         try:
             state0 = wait_state if wait_state is not None else link.read_state()
             require_tcp_matches_fk(state0.tcp_pose, state0.q, workspace, entry_point="moveJ")
-            require_joint_path_inside(workspace, state0.q, target_q, entry_point="moveJ")
+            # moveJ is NOT checked against the workspace volume (user ruling 2026-12-07); integrity checks only.
         except (WorkspaceVolumeRequiredError, WorkspaceModelMismatchError, RTDEStateError) as exc:
             reason = f"moveJ refused: {exc}"
             estop.trip(reason)
@@ -111,13 +109,6 @@ def move_joints_to_pose(
         while time.monotonic() < deadline:
             state = link.read_state()
             final_q = np.asarray(state.q, dtype=np.float64).reshape(6)
-            if ws_active:
-                ws = workspace.volume.check(workspace.model.point_set(final_q))
-                if not ws.ok:
-                    reason = f"moveJ stopped: {ws.reason}"
-                    link.safe_stop(reason)
-                    estop.trip(reason)
-                    return JointMoveResult(ok=False, reason=reason, final_q_rad=final_q, elapsed_s=time.monotonic() - t0)
             if float(np.max(np.abs(final_q - target_q))) <= float(q_tolerance_rad):
                 return JointMoveResult(
                     ok=True,

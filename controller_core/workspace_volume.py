@@ -27,6 +27,20 @@ YAML schema (under a ``safety:`` section)::
 An absent/null section, an empty mapping, or an empty ``planes`` list means
 "no volume configured" (:func:`workspace_volume_from_section` returns
 ``None``) and the check is off.
+
+Second kind, ``x_line_cylinder`` (:class:`XLineCylinderVolume`): a finite cylinder whose axis is
+the base-frame X line through the TOOL POINT measured at run start. Only the tool point is
+checked (no body or pendulum balls)::
+
+    workspace_volume:
+      kind: x_line_cylinder
+      radius_m: 0.10             # sqrt((y-y0)^2 + (z-z0)^2) <= radius_m
+      x_half_length_m: 0.40      # |x - x0| <= x_half_length_m
+      anchor: start_tool_point   # (x0, y0, z0) = tool point at run start
+      points: [tool]             # only the tool point is checked
+
+The tool point is the flange origin (``attachment_site`` in the sim, the ``flange`` FK point of
+the real loops). ``kind: planes`` is the default and is the form above.
 """
 
 from __future__ import annotations
@@ -41,6 +55,14 @@ import numpy as np
 WORKSPACE_FRAME_BASE = "base"
 _ALLOWED_FRAMES = frozenset({WORKSPACE_FRAME_BASE})
 _ALLOWED_SECTION_KEYS = frozenset({"frame", "margin_m", "planes"})
+_ALLOWED_CYLINDER_KEYS = frozenset({"kind", "frame", "radius_m", "x_half_length_m", "anchor", "points"})
+KIND_PLANES = "planes"
+KIND_X_LINE_CYLINDER = "x_line_cylinder"
+ANCHOR_START_TOOL_POINT = "start_tool_point"
+#: Names under which the tool point appears in a checked point set, in preference order: an
+#: explicit ``tool``, the FK ``flange`` point (every real loop and the sim point model), and the
+#: monitor's default ``tcp`` (end-effector position, used when no FK point set is supplied).
+TOOL_POINT_NAMES = ("tool", "flange", "tcp")
 _ALLOWED_PLANE_KEYS = frozenset({"name", "normal", "offset_m"})
 
 
@@ -226,7 +248,214 @@ class WorkspacePointSet:
             return None
 
 
-def workspace_volume_from_section(raw: Any) -> WorkspaceVolume | None:
+def _tool_point(points: Any) -> tuple[str | None, np.ndarray | None]:
+    """The tool point of a checked point set (``WorkspacePointSet`` or ``{name: xyz}`` mapping)."""
+    for name in TOOL_POINT_NAMES:
+        if isinstance(points, WorkspacePointSet):
+            p = points.get(name)
+        elif isinstance(points, Mapping) and name in points:
+            p = points[name]
+        else:
+            p = None
+        if p is not None:
+            arr = np.asarray(p, dtype=np.float64).reshape(-1)
+            if arr.shape != (3,):
+                raise ValueError(f"workspace point {name!r} must have 3 coordinates; got shape {arr.shape}")
+            return name, arr
+    return None, None
+
+
+def _cyl_fail(reason: str, name: str | None) -> WorkspaceCheckResult:
+    return WorkspaceCheckResult(
+        ok=False, reason=reason, min_clearance_m=-math.inf, worst_point=name, worst_plane="radial"
+    )
+
+
+class XLineCylinderVolume:
+    """Finite cylinder around the base-frame X line through the tool point at run start.
+
+    The tool point ``p`` is inside when ``hypot(y-y0, z-z0) <= radius_m`` AND
+    ``|x-x0| <= x_half_length_m`` (exact circle). ``(x0, y0, z0)`` is the tool point at run
+    start, taken from the FIRST tool point this volume is handed by a start check or by the
+    per-cycle monitor (:func:`check_monitor_points`), i.e. before any command is sent; until it is
+    anchored :meth:`check` FAILS CLOSED. Only the tool point is evaluated -- every other point in
+    the set (body balls, pendulum) is ignored and per-point radii are not used.
+
+    The instance carries the anchor, so it is one run's state: :meth:`to_dict` omits it, and
+    re-parsing a section gives a fresh, unanchored volume.
+    """
+
+    kind = KIND_X_LINE_CYLINDER
+    frame = WORKSPACE_FRAME_BASE
+    margin_m = 0.0
+    planes: tuple = ()
+    anchor_mode = ANCHOR_START_TOOL_POINT
+    points = ("tool",)
+
+    def __init__(self, radius_m: Any, x_half_length_m: Any, *, anchor: Any = None) -> None:
+        for label, v in (("radius_m", radius_m), ("x_half_length_m", x_half_length_m)):
+            if isinstance(v, (bool, str)):  # bool is an int, and float("0.1") would accept a quoted number
+                raise ValueError(f"workspace x_line_cylinder {label} must be a finite number > 0; got {v!r}")
+            try:
+                f = float(v)
+            except (TypeError, ValueError):
+                raise ValueError(f"workspace x_line_cylinder {label} must be a finite number > 0; got {v!r}") from None
+            if not math.isfinite(f) or f <= 0.0:
+                raise ValueError(f"workspace x_line_cylinder {label} must be a finite number > 0; got {v!r}")
+        self.radius_m = float(radius_m)
+        self.x_half_length_m = float(x_half_length_m)
+        self._anchor: np.ndarray | None = None
+        if anchor is not None:
+            self.anchor_at(anchor, force=True)
+
+    @property
+    def anchored(self) -> bool:
+        return self._anchor is not None
+
+    @property
+    def anchor_m(self) -> tuple[float, float, float] | None:
+        a = self._anchor
+        return None if a is None else (float(a[0]), float(a[1]), float(a[2]))
+
+    def anchor_at(self, point: Any, *, force: bool = False) -> bool:
+        """Anchor on ``point`` (the measured start tool point). The first anchor wins unless
+        ``force``. A non-finite point is refused (``ValueError``). Returns True if it anchored now."""
+        p = np.asarray(point, dtype=np.float64).reshape(-1)
+        if p.shape != (3,) or not np.all(np.isfinite(p)):
+            raise ValueError(f"workspace x_line_cylinder anchor must be 3 finite numbers; got {point!r}")
+        if self._anchor is not None and not force:
+            return False
+        self._anchor = p.copy()
+        return True
+
+    def reset_anchor(self) -> None:
+        self._anchor = None
+
+    def fresh_copy(self) -> "XLineCylinderVolume":
+        """Same cylinder, unanchored (a path check must not anchor the shared run volume)."""
+        return XLineCylinderVolume(self.radius_m, self.x_half_length_m)
+
+    def max_distance_from_base_m(self) -> float | None:
+        """Farthest point of the anchored cylinder from the base origin (None while unanchored)."""
+        a = self._anchor
+        if a is None:
+            return None
+        rho_far = math.hypot(float(a[1]), float(a[2])) + self.radius_m
+        return max(math.hypot(float(a[0]) + sx * self.x_half_length_m, rho_far) for sx in (-1.0, 1.0))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "frame": self.frame,
+            "radius_m": self.radius_m,
+            "x_half_length_m": self.x_half_length_m,
+            "anchor": self.anchor_mode,
+            "points": list(self.points),
+        }
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, XLineCylinderVolume):
+            return NotImplemented
+        return (self.radius_m, self.x_half_length_m, self.anchor_m) == (
+            other.radius_m, other.x_half_length_m, other.anchor_m)
+
+    __hash__ = None  # type: ignore[assignment]  # mutable (anchor)
+
+    def __repr__(self) -> str:
+        return (
+            f"XLineCylinderVolume(radius_m={self.radius_m}, x_half_length_m={self.x_half_length_m}, "
+            f"anchor={self.anchor_m})"
+        )
+
+    def check(
+        self,
+        points: "Mapping[str, Any] | WorkspacePointSet",
+        radii: Mapping[str, float] | None = None,  # noqa: ARG002 - the tool point is a point
+    ) -> WorkspaceCheckResult:
+        name, p = _tool_point(points)
+        if p is None:
+            have = list(points.names) if isinstance(points, WorkspacePointSet) else list(points)
+            return _cyl_fail(
+                f"workspace: x_line_cylinder needs the tool point (one of {list(TOOL_POINT_NAMES)}) in the "
+                f"checked point set; got {have}",
+                None,
+            )
+        if not bool(np.all(np.isfinite(p))):
+            return _cyl_fail(f"workspace: tool point {name} position is non-finite", name)
+        a = self._anchor
+        if a is None:
+            return _cyl_fail(
+                "workspace: x_line_cylinder is not anchored (no start tool point has been measured); "
+                "refusing to evaluate it",
+                name,
+            )
+        far = self.max_distance_from_base_m()
+        if far is not None and far > MAX_WORKSPACE_VOLUME_RADIUS_M:
+            return _cyl_fail(
+                f"workspace: x_line_cylinder anchored at {self.anchor_m} reaches {far:.3f} m from the base "
+                f"origin (> {MAX_WORKSPACE_VOLUME_RADIUS_M} m): it does not bound the arm",
+                name,
+            )
+        rho = math.hypot(float(p[1] - a[1]), float(p[2] - a[2]))
+        adx = abs(float(p[0] - a[0]))
+        c_rad = self.radius_m - rho
+        c_ax = self.x_half_length_m - adx
+        ok = c_rad >= 0.0 and c_ax >= 0.0
+        reason = ""
+        if not ok:
+            reason = (
+                f"workspace: tool point {name} left the x_line_cylinder volume: radial distance "
+                f"sqrt(dy^2+dz^2) = {rho:.4f} m (limit {self.radius_m:.4f} m), "
+                f"|dx| = {adx:.4f} m (limit {self.x_half_length_m:.4f} m)"
+            )
+        return WorkspaceCheckResult(
+            ok=ok,
+            reason=reason,
+            min_clearance_m=min(c_rad, c_ax),
+            clearances={name: {"radial": c_rad, "axial": c_ax}},
+            worst_point=name,
+            worst_plane="radial" if c_rad <= c_ax else "axial",
+        )
+
+
+def anchor_volume_from_points(volume: Any, points: Any, *, force: bool = False) -> bool:
+    """Anchor an :class:`XLineCylinderVolume` on the tool point of ``points`` (the measured start
+    state's point set). No-op for any other volume, a point set without a finite tool point, or --
+    unless ``force`` -- an already anchored cylinder (``force`` re-anchors: used by the start check of
+    every run, so the anchor is always the state measured right before the first command).
+    Returns True if it anchored now."""
+    if not isinstance(volume, XLineCylinderVolume) or (volume.anchored and not force):
+        return False
+    _, p = _tool_point(points)
+    if p is None or not bool(np.all(np.isfinite(p))):
+        return False
+    return volume.anchor_at(p, force=True)
+
+
+def _cylinder_from_section(raw: Mapping[str, Any]) -> XLineCylinderVolume:
+    unknown = set(raw) - _ALLOWED_CYLINDER_KEYS
+    if unknown:
+        raise ValueError(
+            f"unknown workspace_volume keys {sorted(unknown)} for kind {KIND_X_LINE_CYLINDER!r}; "
+            f"allowed {sorted(_ALLOWED_CYLINDER_KEYS)}"
+        )
+    for key in ("radius_m", "x_half_length_m"):
+        if raw.get(key) is None:
+            raise ValueError(f"workspace_volume kind {KIND_X_LINE_CYLINDER!r} requires {key}")
+    frame = raw.get("frame", WORKSPACE_FRAME_BASE)
+    frame = WORKSPACE_FRAME_BASE if frame is None else str(frame).strip().lower()
+    if frame not in _ALLOWED_FRAMES:
+        raise ValueError(f"workspace frame must be one of {sorted(_ALLOWED_FRAMES)}; got {frame!r}")
+    anchor = raw.get("anchor", ANCHOR_START_TOOL_POINT)
+    if anchor != ANCHOR_START_TOOL_POINT:
+        raise ValueError(f"workspace_volume.anchor must be {ANCHOR_START_TOOL_POINT!r}; got {anchor!r}")
+    pts = raw.get("points", ["tool"])
+    if not isinstance(pts, (list, tuple)) or list(pts) != ["tool"]:
+        raise ValueError(f"workspace_volume.points must be exactly ['tool'] for {KIND_X_LINE_CYLINDER!r}; got {pts!r}")
+    return XLineCylinderVolume(raw["radius_m"], raw["x_half_length_m"])
+
+
+def workspace_volume_from_section(raw: Any) -> "WorkspaceVolume | XLineCylinderVolume | None":
     """Parse a ``workspace_volume:`` YAML section. ``None`` = no volume configured.
 
     Accepts an already-built :class:`WorkspaceVolume` unchanged. Unknown keys are
@@ -234,10 +463,16 @@ def workspace_volume_from_section(raw: Any) -> WorkspaceVolume | None:
     """
     if raw is None:
         return None
-    if isinstance(raw, WorkspaceVolume):
+    if isinstance(raw, (WorkspaceVolume, XLineCylinderVolume)):
         return raw
     if not isinstance(raw, Mapping):
         raise ValueError(f"workspace_volume must be a mapping; got {type(raw).__name__}")
+    kind = raw.get("kind", KIND_PLANES)
+    if kind == KIND_X_LINE_CYLINDER:
+        return _cylinder_from_section(raw)
+    if kind != KIND_PLANES:
+        raise ValueError(f"unknown workspace_volume kind {kind!r}; allowed {[KIND_PLANES, KIND_X_LINE_CYLINDER]}")
+    raw = {k: v for k, v in raw.items() if k != "kind"}
     unknown = set(raw) - _ALLOWED_SECTION_KEYS
     if unknown:
         raise ValueError(f"unknown workspace_volume keys {sorted(unknown)}; allowed {sorted(_ALLOWED_SECTION_KEYS)}")
@@ -333,11 +568,26 @@ def volume_vertices(volume: WorkspaceVolume, *, include_margin: bool = True) -> 
 
 
 def closed_volume_problems(
-    volume: WorkspaceVolume, *, max_radius_m: float = MAX_WORKSPACE_VOLUME_RADIUS_M
+    volume: "WorkspaceVolume | XLineCylinderVolume", *, max_radius_m: float = MAX_WORKSPACE_VOLUME_RADIUS_M
 ) -> list[str]:
     """Why ``volume`` cannot be the only spatial bound of a live run (empty list = OK):
     unbounded in some direction, empty once shrunk by ``margin_m``, or reaching farther than
-    ``max_radius_m`` from the base origin."""
+    ``max_radius_m`` from the base origin. A cylinder is closed by construction (radius and half
+    length finite and > 0); once anchored its resolved extent must also be within ``max_radius_m``
+    of the base, and before anchoring its own half extent must be."""
+    if isinstance(volume, XLineCylinderVolume):
+        r, h = volume.radius_m, volume.x_half_length_m
+        if not (math.isfinite(r) and math.isfinite(h) and r > 0.0 and h > 0.0):
+            return [f"workspace x_line_cylinder needs finite radius_m > 0 and x_half_length_m > 0; got {r!r}, {h!r}"]
+        far = volume.max_distance_from_base_m()
+        if far is None:
+            far = math.hypot(r, h)  # extent about its (not yet known) axis point
+        if far > max_radius_m:
+            return [
+                f"workspace x_line_cylinder reaches {far:.3f} m from the base origin (> {max_radius_m} m): "
+                "it does not bound the arm"
+            ]
+        return []
     d = recession_direction(volume)
     if d is not None:
         return [
@@ -364,14 +614,25 @@ def check_monitor_points(
     extra_points: Mapping[str, Any] | None = None,
     point_radii: Mapping[str, float] | None = None,
     workspace_points: "Mapping[str, Any] | WorkspacePointSet | None" = None,
+    auto_anchor: bool = False,
 ) -> WorkspaceCheckResult:
     """The per-cycle volume check shared by the safety monitors.
+
+    ``auto_anchor`` (default off; only the sims ask for it): an unanchored x_line_cylinder is
+    anchored on this cycle's tool point. Real loops leave it off, so an unanchored cylinder FAILS
+    CLOSED in the monitor instead of being centred on whatever the first sample was.
 
     ``workspace_points`` (the FK body/tool point set) REPLACES the monitor's default point
     (the measured TCP / end-effector) -- every real loop passes FK points so nothing is checked
     from the RTDE TCP. Without it the legacy behaviour holds: ``default_points`` plus
     ``extra_points``, with ``point_radii``.
     """
+    if auto_anchor and isinstance(volume, XLineCylinderVolume) and not volume.anchored:
+        # First live cycle: anchor on the measured tool point (the same point set the check uses).
+        if workspace_points is not None:
+            anchor_volume_from_points(volume, workspace_points)
+        else:
+            anchor_volume_from_points(volume, {**dict(default_points), **dict(extra_points or {})})
     if workspace_points is not None:
         if extra_points:
             raise ValueError("pass either workspace_points or extra_points, not both")

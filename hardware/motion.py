@@ -28,6 +28,8 @@ from typing import Any
 
 import numpy as np
 
+from controller_core.workspace_volume import anchor_volume_from_points
+
 from .link import RTDEStateError, UR5eLink
 from .startup import (
     StartupClockError,
@@ -192,6 +194,7 @@ def move_cartesian_bounded(
                 "termination_reason": result.reason or "duration_complete",
                 "startup_clock": startup_clock_report,
                 **({"phase": "startup"} if startup_refused else {}),
+                "workspace_anchor_m": getattr(monitor.limits.workspace_volume, "anchor_m", None),
                 "waypoints_sent": int(result.waypoints_sent),
                 "stopped_early": bool(result.stopped_early),
                 "final_tcp_pose": None if result.final_tcp_pose is None else result.final_tcp_pose.tolist(),
@@ -258,7 +261,9 @@ def move_cartesian_bounded(
         ws_model = workspace.model
         try:
             require_tcp_matches_fk(start_state.tcp_pose, start_state.q, workspace, entry_point="servoL move")
-            ws0 = ws_volume.check(ws_model.point_set(start_state.q))
+            start_set = ws_model.point_set(start_state.q)
+            anchor_volume_from_points(ws_volume, start_set, force=True)  # x_line_cylinder: centred on the measured start
+            ws0 = ws_volume.check(start_set)
             if not ws0.ok:
                 raise WorkspaceVolumeRequiredError(f"servoL move refused: start pose outside the volume: {ws0.reason}")
         except (WorkspaceModelMismatchError, WorkspaceVolumeRequiredError) as exc:

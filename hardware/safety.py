@@ -47,6 +47,7 @@ from controller_core.safety_utils import (
 from controller_core.workspace_volume import (
     WorkspacePointSet,
     WorkspaceVolume,
+    XLineCylinderVolume,
     check_monitor_points,
     closed_volume_problems,
     workspace_volume_from_section,
@@ -175,7 +176,10 @@ def require_workspace_volume_for_live_torque(
                 f"{entry_point} refused before connecting: `{config_key}`{where} cannot be the only spatial "
                 f"bound: {'; '.join(problems)}"
             )
-    if workspace_volume is not None and start_points is not None:
+    # An x_line_cylinder is centred on the tool point MEASURED at run start, so a configured/nominal
+    # pose is trivially inside it and must not anchor it: its start check is the measured one.
+    cylinder_unanchored = isinstance(workspace_volume, XLineCylinderVolume) and not workspace_volume.anchored
+    if workspace_volume is not None and start_points is not None and not cylinder_unanchored:
         if isinstance(start_points, WorkspacePointSet):
             res = workspace_volume.check(start_points)
         else:

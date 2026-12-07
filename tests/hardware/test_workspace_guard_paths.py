@@ -198,12 +198,38 @@ def test_move_joints_to_pose_refuses_without_a_preflight():
     assert link.move_j_calls == []
 
 
-def test_move_joints_to_pose_refuses_a_path_that_leaves_the_volume():
+def test_move_joints_to_pose_is_not_checked_against_the_volume():
+    """User ruling 2026-12-07 "moveJ has no checks": a path that leaves the plane volume, and a target
+    outside it, are NOT refused or stopped by the volume (integrity checks stay: see the tests below)."""
     q1, key, off = _crossing_case()
     pre = preflight_workspace(entry_point="t", cfg=_cfg(_planes(**{key: off})))
     link, estop = _FakeDTLink(Q0), EStopLatch()
     res = move_joints_to_pose(link, estop, target_q_rad=q1, motion_opt_in=True, workspace=pre)
-    assert not res.ok and "refused before sending moveJ" in res.reason and link.move_j_calls == []
+    assert res.ok, res.reason
+    assert len(link.move_j_calls) == 1 and not estop.tripped
+
+
+def test_move_j_does_not_anchor_the_cylinder_and_the_start_check_anchors_after_it():
+    cfg = {"controller": {"safety": {"guard_profile": "workspace", "workspace_volume": {
+        "kind": "x_line_cylinder", "radius_m": 0.10, "x_half_length_m": 0.40,
+        "anchor": "start_tool_point", "points": ["tool"]}}}}
+    pre = preflight_workspace(entry_point="t", cfg=cfg)
+    cyl = pre.volume
+    q1 = Q0 + np.array([0.3, 0, 0, 0, 0, 0])
+    link, estop = _FakeDTLink(Q0), EStopLatch()
+    res = move_joints_to_pose(link, estop, target_q_rad=q1, motion_opt_in=True, workspace=pre)
+    assert res.ok, res.reason
+    assert not cyl.anchored  # the moveJ leaves no anchor behind
+    st = link.read_state()
+    require_start_state_inside(pre, st.q, st.tcp_pose, entry_point="t")
+    assert cyl.anchored
+    start = np.asarray(cyl.anchor_m)
+    # a stale anchor from before is overridden: force re-anchor at the post-moveJ start
+    cyl.anchor_at(start + np.array([0.0, 0.15, 0.0]), force=True)
+    require_start_state_inside(pre, st.q, st.tcp_pose, entry_point="t")
+    assert np.allclose(cyl.anchor_m, start)
+    pts = {"tool": start + np.array([0.0, 0.11, 0.0])}
+    assert not cyl.check(pts).ok
 
 
 def test_move_joints_to_pose_refuses_a_tcp_that_disagrees_with_fk():

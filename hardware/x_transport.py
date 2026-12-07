@@ -21,7 +21,6 @@ from .workspace_guard import (
     WorkspacePreflight,
     load_config_dict,
     preflight_workspace,
-    require_joint_path_inside,
     require_tcp_matches_fk,
 )
 from .transport_common import (
@@ -85,8 +84,9 @@ def _check_workspace_volume_for_live_torque(
     """Refuse a motion mode whose config has no (closed) workspace volume under the
     ``workspace`` guard profile, or whose known start pose (the moveJ target) puts a
     body/tool ball outside it. Host-side; runs before any connection. Applies to EVERY
-    mode (the name is historical): the moveJ every mode starts with is checked with the
-    returned preflight, and the position/velocity loops refuse the same configs themselves."""
+    mode (the name is historical): the moveJ every mode starts with uses the
+    returned preflight for the TCP==FK check only (its path is not volume-checked), and the
+    position/velocity loops refuse the same configs themselves."""
     cfg = load_config_dict(config_path)
     safety_cfg = impedance_safety_config_from_section((cfg.get("controller", {}) or {}).get("safety", {}) or {})
     return preflight_workspace(
@@ -454,11 +454,11 @@ def _joint_move_ur5e_link(
             raise
     ws_active = workspace.active
     if ws_active:
-        # Before sending moveJ: TCP == FK(q), and the whole joint path inside the volume.
+        # Before sending moveJ: TCP == FK(q). The moveJ path is not volume-checked (ruling 2026-12-07).
         st0 = st_wait if st_wait is not None else link.read_state()
         try:
             require_tcp_matches_fk(st0.tcp_pose, st0.q, workspace, entry_point="moveJ")
-            require_joint_path_inside(workspace, st0.q, target_q, entry_point="moveJ")
+            # moveJ is NOT checked against the workspace volume (user ruling 2026-12-07); integrity checks only.
         except ValueError as exc:
             link.safe_stop(f"moveJ refused: {exc}")
             raise
@@ -466,11 +466,6 @@ def _joint_move_ur5e_link(
     deadline = time.monotonic() + 30.0
     while time.monotonic() < deadline:
         st = link.read_state()
-        if ws_active:
-            ws = workspace.volume.check(workspace.model.point_set(st.q))
-            if not ws.ok:
-                link.safe_stop(f"moveJ stopped: {ws.reason}")
-                raise RuntimeError(f"moveJ stopped: {ws.reason}")
         if float(np.max(np.abs(st.q - target_q))) <= 0.03:
             return
         time.sleep(0.05)
