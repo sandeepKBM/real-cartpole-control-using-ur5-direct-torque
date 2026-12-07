@@ -562,8 +562,16 @@ def replay_rate_guards(rec: dict, limits) -> dict:
     real_time = hws.time
     hws.time = types.SimpleNamespace(monotonic_ns=lambda: clock["ns"])
     try:
-        mon = CartesianMoveMonitor(limits, jacobian_available=True)
         q, qd, pos, rv, jac = rec["q"], rec["qd"], rec["pos"], rec["rotvec"], rec["jac"]
+        # A start-anchored workspace volume (x_line_cylinder) is anchored at this record's start
+        # tool point, on a private copy so records never share an anchor.
+        if getattr(limits, "workspace_volume", None) is not None:
+            import copy
+
+            from controller_core.workspace_volume import anchor_volume_from_points
+            limits = copy.deepcopy(limits)
+            anchor_volume_from_points(limits.workspace_volume, {"tcp": np.asarray(pos[0], float)}, force=True)
+        mon = CartesianMoveMonitor(limits, jacobian_available=True)
         pose0 = np.concatenate([pos[0], rv[0]])
         mon.set_start(pose0, 0, model_reference_position=pos[0], start_qd=qd[0], start_jacobian=jac[0],
                       nominal_dt_s=CONTROL_DT_S)

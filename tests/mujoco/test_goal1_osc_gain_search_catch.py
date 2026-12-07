@@ -140,6 +140,31 @@ def test_rate_guard_replay_trips_on_oscillation_and_speed():
     assert r["trip"] is not None and "qd" in r["trip"]["reason"]
 
 
+def test_rate_guard_replay_anchors_the_cylinder_per_record():
+    """The replay anchors a start-anchored x_line_cylinder at each record's own start tool point, on a
+    private copy: a still record does not trip on "not anchored", the caller's volume stays unanchored,
+    and a record whose tool point leaves the 10 cm radius trips on the workspace volume."""
+    from controller_core.workspace_volume import XLineCylinderVolume
+
+    limits, env = gs.stage_move_limits()
+    vol = getattr(limits, "workspace_volume", None)
+    if not isinstance(vol, XLineCylinderVolume):
+        pytest.skip("stage limits carry no x_line_cylinder")
+    n = 300
+    q0 = np.array(gs.GOAL1_Q)
+    jac = np.tile(np.eye(6), (n, 1, 1))
+    pos = np.tile([0.4, -0.3, 0.3], (n, 1))
+    still = {"q": np.tile(q0, (n, 1)), "qd": np.zeros((n, 6)), "pos": pos, "rotvec": np.zeros((n, 3)), "jac": jac}
+    assert gs.replay_rate_guards(still, limits)["trip"] is None
+    assert not vol.anchored
+    qd = np.zeros((n, 6))
+    qd[:, 1] = 0.25          # jac = I: tool point moves +Y at 0.25 m/s, 0.15 m over the record
+    drift = pos.copy()
+    drift[:, 1] += np.arange(n) * gs.CONTROL_DT_S * 0.25
+    r = gs.replay_rate_guards(dict(still, qd=qd, pos=drift), limits)
+    assert r["trip"] is not None and "workspace" in r["trip"]["reason"]
+
+
 @pytest.mark.slow
 def test_end_to_end_smoke_through_queue_at_production_settings(tmp_path):
     """One real flip_hold rollout (delay 3, encoder latency 4 ms, ff on, fs 1.0) through the file queue
