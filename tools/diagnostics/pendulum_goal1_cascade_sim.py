@@ -826,6 +826,7 @@ def _run_goal1_cascade_sim(
         coriolis_feedforward=bool(config["mujoco"].get("coriolis_feedforward", True)),
         torque_limit_scale=1.0)
     x0 = float(state0.ee_pos[0]); y0 = float(state0.ee_pos[1]); z0 = float(state0.ee_pos[2])
+    grav_scratch = mujoco.MjData(model)   # reused by every build_mujoco_state() tick
     cascade.reset(x0)
     if start_cart_vel is not None and float(start_cart_vel) != 0.0:
         cascade.target_x_vel = float(start_cart_vel)
@@ -937,7 +938,8 @@ def _run_goal1_cascade_sim(
         state = build_mujoco_state(
             model, data, site_id=site_id, joint_ids=joint_ids, time_s=t, dt_s=CONTROL_DT,
             target_x=x0, target_x_vel=0.0, target_x_accel=0.0,
-            reference_quat=state0.ee_quat, transport_axis_index=0, gravity_compensation=True)
+            reference_quat=state0.ee_quat, transport_axis_index=0, gravity_compensation=True,
+            gravity_scratch_data=grav_scratch)
         state_true = state
         if nrt is not None:
             state = nrt.observe(state)   # what the cascade, the adapter and the guards read

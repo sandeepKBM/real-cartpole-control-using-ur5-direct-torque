@@ -113,6 +113,11 @@ class RewardConfig:
     w_guard: float = 0.5           # proximity-to-guard penalty (per policy step)
     w_rate: float = 0.02           # action-rate penalty
     upright_phi_rad: float = 0.7   # "upright" = |phi_up| below this (gain search FALL_PHI_RAD)
+    # Energy shaping is gamma*Phi(s') - Phi(s) on every NON-terminal step; the final step omits its term, so the
+    # telescoped shaping does not cancel (policy-invariance needs Phi(terminal) = 0, i.e. the last step adds
+    # -Phi(s_{T-1}); on a timeout, which a bootstrapping learner treats as a continuation, gamma*Phi(s_T) - Phi(s_{T-1})
+    # with s_T the real final observation). False (default) = the historical rewards, unchanged.
+    terminal_shaping: bool = False
 
 
 @dataclass
@@ -420,6 +425,7 @@ class Goal1SwingupEnv(gym.Env):
         ns.cascade, ns.adapter, ns.emu, ns.pred, ns.pred_tau = cascade, adapter, emu, pred, pred_tau
         ns.rguard, ns.fk_model, ns.ws_seen = rguard, fk_model, ws_seen
         ns.state0, ns.x0 = state0, x0
+        ns.grav_scratch = mujoco.MjData(model)   # reused by every _sense(): no per-tick MjData allocation
         ns.hanging, ns.inverted, ns.constants = hanging, inverted, constants
         ns.cc, ns.cfg_path = cc, cfg_path
         ns.omega, ns.mgr, ns.i_pivot = (float(constants.omega_natural_radps),
@@ -494,7 +500,8 @@ class Goal1SwingupEnv(gym.Env):
         state = g1.build_mujoco_state(
             ep.model, ep.data, site_id=ep.site_id, joint_ids=ep.joint_ids, time_s=t,
             dt_s=g1.CONTROL_DT, target_x=ep.x0, target_x_vel=0.0, target_x_accel=0.0,
-            reference_quat=ep.state0.ee_quat, transport_axis_index=0, gravity_compensation=True)
+            reference_quat=ep.state0.ee_quat, transport_axis_index=0, gravity_compensation=True,
+            gravity_scratch_data=ep.grav_scratch)
         if ep.series is not None:   # recorded from the TRUE state, like the gain search's recorder
             s = ep.series
             s["q"].append(np.array(state.q, dtype=float))
@@ -607,7 +614,7 @@ class Goal1SwingupEnv(gym.Env):
             (c.target_x - ep.x0) / 0.25, c.target_x_vel,
             (e - c.e_top) / c.e_top, min(k.t / 2.0, 1.0)], dtype=np.float64)
 
-    def _observe(self, first: bool = False):
+    def _observe(self, first: bool = False, want_label: bool = True):
         ep = self._ep
         base = self._base_obs()
         if first:
@@ -616,7 +623,7 @@ class Goal1SwingupEnv(gym.Env):
         parts = [base] + ep.obs_hist[: self.history_k]
         obs = np.concatenate(parts + [np.asarray(ep.act_hist[: self.history_k], dtype=np.float64)])
         ep.last_obs_base = base
-        label = self._expert_peek()
+        label = self._expert_peek() if want_label else (0.0, 0.0)
         return obs.astype(np.float32), label
 
     def _push_history(self, a: float) -> None:
@@ -781,7 +788,17 @@ class Goal1SwingupEnv(gym.Env):
             info = self._final_info()
             if truncated:
                 info["TimeLimit.truncated"] = True
-            obs = np.zeros(self.obs_dim, np.float32)
+                # a timeout is a TRUNCATION: a bootstrapping learner (SB3 PPO reads terminal_observation) needs the
+                # real last observation, not zeros. It is the last SENSED tick (<= 1 control tick before the end),
+                # built without the expert-label deepcopy. The off-policy trainer treats timeout as terminal via
+                # `done` and never reads this obs.
+                obs, _ = self._observe(want_label=False)
+                if rc.terminal_shaping:
+                    reward += rc.gamma * self._potential() - prev_pot
+            else:
+                obs = np.zeros(self.obs_dim, np.float32)
+                if rc.terminal_shaping:
+                    reward += -prev_pot    # Phi(terminal) = 0
             label = (0.0, 0.0)
             self._release_model()
         else:

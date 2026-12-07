@@ -96,7 +96,9 @@ def env_kwargs(a) -> dict:
             "params": a.params, "decimation": a.decimation, "history_k": a.history_k, "hold_s": a.hold_s,
             "duration_s": a.duration_s, "online_rate_guard": True, "online_tip_guard": True,
             "action_scale": a.action_scale if a.action_scale in (None, "kick_peak") else float(a.action_scale),
-            "cfg_dir": str(a.cfg_dir), "noise_delay_rule": "override", "sample_ff": a.sample_ff, "reward": {"gamma": a.gamma, "guard": a.guard_penalty},
+            "cfg_dir": str(a.cfg_dir), "noise_delay_rule": "override", "sample_ff": a.sample_ff,
+            "reward": {"gamma": a.gamma, "guard": a.guard_penalty,
+                       **({"terminal_shaping": True} if getattr(a, "terminal_shaping", False) else {})},
             "init_noise": json.loads(a.init_noise) if a.init_noise else None}
 
 
@@ -376,6 +378,8 @@ def main(argv=None) -> int:
     ap.add_argument("--log-std-init", type=float, default=-2.3,
                     help="initial policy log-std; the KL reference std is set to the same value")
     ap.add_argument("--guard-penalty", type=float, default=50.0, help="RewardConfig.guard (trip penalty)")
+    ap.add_argument("--terminal-shaping", action="store_true",
+                    help="RewardConfig.terminal_shaping: add the missing final-step energy-shaping term (default off)")
     ap.add_argument("--vf-warmup-iters", type=int, default=3,
                     help="legacy: critic-only for the first N PPO updates (ignored when --critic-warmup-steps > 0)")
     ap.add_argument("--critic-warmup-steps", type=int, default=0,

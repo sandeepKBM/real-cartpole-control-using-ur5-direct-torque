@@ -12,8 +12,9 @@ Action conventions (all in ENV action units, [-1, 1]):
   ``a = clip(base(obs) + r_max * u)`` (residual; ``base`` = frozen stage 1, ``residual.py``).
 * The replay buffer and the critic live in ENV-action space: ``Q(obs[, priv], a)``. Demos (the law's own
   action) therefore need no relabelling and every mode shares one buffer layout.
-* Truncated (timeout) episodes are treated as terminal in the TD target: the env returns a zero
-  observation at episode end, so there is nothing to bootstrap from (the timeout also carries a -5 penalty).
+* Truncated (timeout) episodes are treated as terminal in the TD target (``done`` from the vec env; the
+  stored next-obs is zeros whatever the env returned -- the env now returns the real final observation on a
+  timeout, for SB3 PPO's bootstrap, and this trainer deliberately ignores it; the timeout also carries a -5 penalty).
 
 Methods
 -------
@@ -47,6 +48,7 @@ import copy
 import csv
 import json
 import math
+import os
 import sys
 import time
 from pathlib import Path
@@ -134,6 +136,20 @@ class Buffer:
         b.n = n
         return b
 
+    _FIELDS = ("obs", "nobs", "act", "rew", "done", "priv", "npriv")
+
+    def state_dict(self) -> dict:
+        """Filled rows only (a ring that has not wrapped has ``i == n``), so the file is as small as the data."""
+        return {"cap": self.cap, "n": self.n, "i": self.i, **{k: getattr(self, k)[: self.n].copy() for k in self._FIELDS}}
+
+    def load_state_dict(self, st: dict) -> None:
+        if int(st["cap"]) != self.cap:
+            raise ValueError(f"replay capacity {st['cap']} in the state != --buffer-size {self.cap}")
+        n = int(st["n"])
+        for k in self._FIELDS:
+            getattr(self, k)[:n] = st[k]
+        self.n, self.i = n, int(st["i"])
+
     def sample(self, k: int, rng: np.random.Generator) -> dict:
         ix = rng.integers(0, self.n, size=int(k))
         return {"obs": self.obs[ix], "act": self.act[ix], "rew": self.rew[ix], "nobs": self.nobs[ix],
@@ -160,7 +176,8 @@ DEFAULTS = dict(
     batch=256, gamma=0.995, tau=0.005, actor_lr=3e-4, critic_lr=3e-4, alpha_lr=3e-4, init_alpha=0.1,
     target_entropy=-1.0, hidden_actor=(256, 256), hidden_critic=(256, 256), log_std_init=-1.5,
     expl_noise=0.1, policy_noise=0.2, noise_clip=0.5, policy_delay=2, grad_clip=10.0, q_clip=100.0,
-    q_abort=500.0, snapshot_every=500, demo_ratio=0.0, critic_warmup_steps=0)
+    q_abort=500.0, snapshot_every=500, demo_ratio=0.0, critic_warmup_steps=0,
+    ibrl_base_until_warm=False)
 
 
 class Learner:
@@ -237,8 +254,13 @@ class Learner:
         a = self.env_action(o, u)
         if self.mode == "ibrl":
             a_b = self.base(o)
-            q_rl, q_b = self.q_min2(self.critic, o, p, a), self.q_min2(self.critic, o, p, a_b)
-            pick_rl = q_rl > q_b
+            if self.c["ibrl_base_until_warm"] and self.env_steps < self.c["critic_warmup_steps"]:
+                # critic still in warm-up (random / barely trained): its argmax over {RL, base} is noise,
+                # so propose the stage-1 base action only
+                pick_rl = torch.zeros(len(o), dtype=torch.bool)
+            else:
+                q_rl, q_b = self.q_min2(self.critic, o, p, a), self.q_min2(self.critic, o, p, a_b)
+                pick_rl = q_rl > q_b
             a = torch.where(pick_rl.unsqueeze(-1), a, a_b)
             self.act_rl_picks += int(pick_rl.sum())
             self.act_picks += len(o)
@@ -358,7 +380,42 @@ class Learner:
                 "cfg": {k: (list(v) if isinstance(v, tuple) else v) for k, v in self.c.items()},
                 "actor": {k: v.detach().cpu() for k, v in self.actor.state_dict().items()},
                 "critic": {k: v.detach().cpu() for k, v in self.critic.state_dict().items()},
+                "log_alpha": float(self.log_alpha.detach()),
                 "base": self.base.ckpt, "meta": meta}
+
+    # -- full training state (resume)
+    def full_state(self) -> dict:
+        """Everything the update rule depends on: nets, targets, alpha, optimisers, counters, snapshot."""
+        cp = lambda m: {k: v.detach().cpu().clone() for k, v in m.state_dict().items()}
+        return {"actor": cp(self.actor), "critic": cp(self.critic), "critic_t": cp(self.critic_t),
+                "actor_t": None if self.actor_t is None else cp(self.actor_t),
+                "log_alpha": float(self.log_alpha.detach()),
+                "a_opt": copy.deepcopy(self.a_opt.state_dict()), "q_opt": copy.deepcopy(self.q_opt.state_dict()),
+                "al_opt": None if self.al_opt is None else copy.deepcopy(self.al_opt.state_dict()),
+                "snap": {k: v.clone() for k, v in self._snap.items()},
+                "counters": {"env_steps": self.env_steps, "n_updates": self.n_updates,
+                             "n_actor_updates": self.n_actor_updates, "critic_resets": self.critic_resets,
+                             "skipped": self.skipped, "act_rl_picks": self.act_rl_picks,
+                             "act_picks": self.act_picks, "last_target_idx": self.last_target_idx,
+                             "last_ibrl_rl_frac_target": self.last_ibrl_rl_frac_target},
+                "stats": dict(self.stats)}
+
+    def load_full_state(self, st: dict) -> None:
+        self.actor.load_state_dict(st["actor"])
+        self.critic.load_state_dict(st["critic"])
+        self.critic_t.load_state_dict(st["critic_t"])
+        if self.actor_t is not None:
+            self.actor_t.load_state_dict(st["actor_t"])
+        with torch.no_grad():
+            self.log_alpha.fill_(float(st["log_alpha"]))     # NOT re-initialised from init_alpha
+        self.a_opt.load_state_dict(st["a_opt"])
+        self.q_opt.load_state_dict(st["q_opt"])
+        if self.al_opt is not None:
+            self.al_opt.load_state_dict(st["al_opt"])
+        self._snap = {k: v.clone() for k, v in st["snap"].items()}
+        for k, v in st["counters"].items():
+            setattr(self, k, v)
+        self.stats = dict(st["stats"])
 
 
 # ----------------------------------------------------------------------------- loading / evaluation actor
@@ -373,6 +430,9 @@ def load_learner(path_or_ck) -> Learner:
     L.actor.load_state_dict(ck["actor"])
     L.critic.load_state_dict(ck["critic"])
     L.critic_t.load_state_dict(ck["critic"])
+    if "log_alpha" in ck:   # keep the trained temperature (older checkpoints lack it -> init_alpha)
+        with torch.no_grad():
+            L.log_alpha.fill_(float(ck["log_alpha"]))
     return L
 
 
@@ -480,6 +540,21 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--log-every", type=int, default=50, help="CSV row every this many critic updates")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--state-every", type=int, default=50_000,
+                    help="env steps between full training-state checkpoints (<out>/train_state.pt, one file, "
+                         "overwritten atomically); 0 = off. Resume with --resume")
+    ap.add_argument("--resume", default=None, metavar="PATH",
+                    help="resume from a train_state.pt (same --out, same architecture/args; envs restart a fresh "
+                         "episode, in-flight episodes are not restored)")
+    ap.add_argument("--torch-threads", type=int, default=1,
+                    help="learner torch threads in the main process (default 1 = historical behaviour)")
+    ap.add_argument("--overlap", action="store_true",
+                    help="overlap env stepping with learning: step_async -> learner updates -> step_wait. The "
+                         "action is chosen BEFORE that step's updates (one-update-stale policy) and the updates "
+                         "sample a buffer that lacks the step in flight. Default off = exact historical semantics")
+    ap.add_argument("--ibrl-base-until-warm", action="store_true",
+                    help="IBRL: while env_steps < --critic-warmup-steps act with the stage-1 base proposal "
+                         "instead of an argmax over an untrained critic (default OFF: changes early IBRL behaviour)")
     return ap
 
 
@@ -500,7 +575,7 @@ def resolve_args(a):
 def train(a, log=print) -> dict:
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    torch.set_num_threads(1)
+    torch.set_num_threads(max(1, int(a.torch_threads)))
     torch.manual_seed(a.seed)
     rng = np.random.default_rng(a.seed + 12345)
     base_ck = torch.load(a.base, map_location="cpu", weights_only=False)
@@ -518,7 +593,7 @@ def train(a, log=print) -> dict:
                log_std_init=a.log_std_init, hidden_actor=tuple(a.hidden_actor),
                hidden_critic=tuple(a.hidden_critic), expl_noise=a.expl_noise, grad_clip=a.grad_clip, q_clip=a.q_clip,
                q_abort=a.q_abort, demo_ratio=a.demo_ratio if a.demos else 0.0,
-               critic_warmup_steps=a.critic_warmup_steps)
+               critic_warmup_steps=a.critic_warmup_steps, ibrl_base_until_warm=a.ibrl_base_until_warm)
     L = Learner(base_ck, obs_dim, PRIV_DIM, **cfg)
     online = Buffer(a.buffer_size, obs_dim, PRIV_DIM)
     demo = Buffer.from_npz(a.demos, PRIV_DIM, a.asym_critic) if a.demos else None
@@ -529,15 +604,38 @@ def train(a, log=print) -> dict:
     curriculum.init_callback(shim)
 
     csv_path, ep_path = out / "train_log.csv", out / "episodes.jsonl"
-    fh = csv_path.open("w", newline="")
+    resuming = a.resume is not None
+    fh = csv_path.open("a" if resuming else "w", newline="")
     wr = csv.DictWriter(fh, CSV_COLS)
-    wr.writeheader()
+    if not (resuming and csv_path.exists() and csv_path.stat().st_size > 0):
+        wr.writeheader()
     probe_obs = None if demo is None else demo.obs[rng.integers(0, len(demo), size=min(512, len(demo)))]
     t0, steps, next_ckpt, owed = time.time(), 0, int(a.ckpt_every), 0.0
     last_logged_updates = 0
     demo_frac_acc, last_demo = [], [0.0]
+    state_path = out / "train_state.pt"
+    if resuming:
+        tst = torch.load(a.resume, map_location="cpu", weights_only=False)
+        if tst.get("kind") != "offpolicy_train_state":
+            raise ValueError(f"{a.resume}: not an offpolicy train-state file")
+        L.load_full_state(tst["learner"])
+        online.load_state_dict(tst["online"])
+        steps, next_ckpt, owed = int(tst["steps"]), int(tst["next_ckpt"]), float(tst["owed"])
+        last_logged_updates = int(tst["last_logged_updates"])
+        rng.bit_generator.state = tst["rng"]
+        np.random.set_state(tst["np_global_rng"])
+        torch.set_rng_state(tst["torch_rng"])
+        probe_obs = tst["probe_obs"]
+        t0 -= float(tst["wall_s"])
+        log(f"resumed from {a.resume}: steps={steps} updates={L.n_updates} buffer={len(online)} alpha={L.alpha:.4f}")
     obs = venv.reset()
     priv = np.stack([np.asarray(venv.reset_infos[i]["priv_obs"], np.float32) for i in range(a.n_envs)])
+    if resuming:
+        try:   # env-side RNG streams (episode world / init-noise draws); in-flight episodes are NOT restored
+            for i, g in enumerate(tst["env_rngs"]):
+                venv.set_attr("np_random", g, indices=i)
+        except Exception as e:   # best effort: an env without a settable np_random just reseeds
+            log(f"env RNG restore skipped: {e!r}")
 
     def sample():
         b = mixed_batch(online, demo, a.batch_size, cfg["demo_ratio"], rng)
@@ -566,6 +664,22 @@ def train(a, log=print) -> dict:
     def save(name):
         torch.save(L.checkpoint(meta, steps), out / name)
 
+    def save_state():
+        """Full training state, written to a tmp file then renamed: a crash mid-write never corrupts the last good one."""
+        try:
+            env_rngs = venv.get_attr("np_random")
+        except Exception:
+            env_rngs = None
+        st = {"kind": "offpolicy_train_state", "version": 1, "steps": steps, "next_ckpt": next_ckpt, "owed": owed,
+              "last_logged_updates": last_logged_updates, "learner": L.full_state(), "online": online.state_dict(),
+              "rng": rng.bit_generator.state, "np_global_rng": np.random.get_state(),
+              "torch_rng": torch.get_rng_state(), "probe_obs": probe_obs, "env_rngs": env_rngs,
+              "curriculum_level": curriculum.level, "wall_s": time.time() - t0, "meta": meta}
+        tmp = out / f".train_state.pt.tmp.{os.getpid()}"
+        torch.save(st, tmp)
+        os.replace(tmp, state_path)
+    next_state = (steps // int(a.state_every) + 1) * int(a.state_every) if a.state_every else None
+
     while steps < a.total_steps:
         if a.max_wall_s and time.time() - t0 > a.max_wall_s:
             log(f"max wall {a.max_wall_s}s reached at {steps} steps")
@@ -574,37 +688,57 @@ def train(a, log=print) -> dict:
         curriculum.on_step()
         learning = len(online) >= a.learning_starts
         act = L.act(obs, priv, explore=True)
-        nobs, rew, done, infos = venv.step(act.reshape(-1, 1))
-        steps += a.n_envs
-        for i in range(a.n_envs):
-            info = infos[i]
-            term = bool(done[i])
-            online.add(obs[i], act[i], rew[i], np.zeros_like(obs[i]) if term else nobs[i], float(term), priv[i],
-                       np.asarray(info["priv_obs"], np.float32))
-            if term:
-                if "outcome" in info:
-                    with ep_path.open("a") as ef:
-                        ef.write(json.dumps({"steps": steps, "outcome": info["outcome"], "t_end_s": info.get("t_end_s"),
-                                             "seed": info.get("seed"), "level": (info.get("noise") or {}).get("level", "off"),
-                                             "abs_s": None if not info.get("switch") else abs(info["switch"]["unstable_mode_s"]),
-                                             "guard": (info.get("guard") or {}).get("reason", "")[:60]}) + "\n")
-                priv[i] = np.asarray(venv.reset_infos[i]["priv_obs"], np.float32)
-            else:
-                priv[i] = np.asarray(info["priv_obs"], np.float32)
-        obs = nobs
-        L.env_steps = steps
-        if learning:
-            owed += a.utd * a.n_envs
-            n = int(owed)
-            owed -= n
-            L.update(sample, n)
-            if L.n_updates - last_logged_updates >= a.log_every:
-                last_logged_updates = L.n_updates
-                write_row()
+
+        def ingest(nobs, rew, done, infos):
+            for i in range(a.n_envs):
+                info = infos[i]
+                term = bool(done[i])
+                online.add(obs[i], act[i], rew[i], np.zeros_like(obs[i]) if term else nobs[i], float(term), priv[i],
+                           np.asarray(info["priv_obs"], np.float32))
+                if term:
+                    if "outcome" in info:
+                        with ep_path.open("a") as ef:
+                            ef.write(json.dumps({"steps": steps, "outcome": info["outcome"], "t_end_s": info.get("t_end_s"),
+                                                 "seed": info.get("seed"), "level": (info.get("noise") or {}).get("level", "off"),
+                                                 "abs_s": None if not info.get("switch") else abs(info["switch"]["unstable_mode_s"]),
+                                                 "guard": (info.get("guard") or {}).get("reason", "")[:60]}) + "\n")
+                    priv[i] = np.asarray(venv.reset_infos[i]["priv_obs"], np.float32)
+                else:
+                    priv[i] = np.asarray(info["priv_obs"], np.float32)
+
+        def learn():
+            nonlocal owed, last_logged_updates
+            if learning:
+                owed += a.utd * a.n_envs
+                n = int(owed)
+                owed -= n
+                L.update(sample, n)
+                if L.n_updates - last_logged_updates >= a.log_every:
+                    last_logged_updates = L.n_updates
+                    write_row()
+
+        if a.overlap:
+            venv.step_async(act.reshape(-1, 1))     # the envs simulate while the learner updates
+            L.env_steps = steps
+            learn()
+            nobs, rew, done, infos = venv.step_wait()
+            steps += a.n_envs
+            ingest(nobs, rew, done, infos)
+            obs = nobs
+        else:
+            nobs, rew, done, infos = venv.step(act.reshape(-1, 1))
+            steps += a.n_envs
+            ingest(nobs, rew, done, infos)
+            obs = nobs
+            L.env_steps = steps
+            learn()
         if steps >= next_ckpt:
             next_ckpt += int(a.ckpt_every)
             save(f"ckpt_{steps}.pt")
             save("latest.pt")
+        if next_state is not None and steps >= next_state:
+            next_state = (steps // int(a.state_every) + 1) * int(a.state_every)
+            save_state()
     write_row()
     save("final.pt")
     save("latest.pt")

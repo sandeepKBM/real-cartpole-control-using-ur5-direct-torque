@@ -40,6 +40,8 @@ def add_env_args(ap: argparse.ArgumentParser, *, hold_s: float = 3.0, duration_s
     ap.add_argument("--duration-s", type=float, default=duration_s)
     ap.add_argument("--gamma", type=float, default=0.995)
     ap.add_argument("--guard-penalty", type=float, default=20.0)
+    ap.add_argument("--terminal-shaping", action="store_true",
+                    help="RewardConfig.terminal_shaping: add the missing final-step energy-shaping term (default off)")
     ap.add_argument("--sample-ff", default="off", choices=["random", "off"])
     ap.add_argument("--init-noise", default=None)
     ap.add_argument("--noise-spec", default=None, help="JSON real-arm noise spec")

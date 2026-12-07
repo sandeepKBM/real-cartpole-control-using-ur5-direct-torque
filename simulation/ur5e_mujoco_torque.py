@@ -160,17 +160,40 @@ def asymmetric_coulomb_backdrive_torque(
     return np.where(backdriving, extra, 0.0).astype(np.float64)
 
 
-def expand_mass_matrix(model: mujoco.MjModel, data: mujoco.MjData) -> np.ndarray:
-    """Dense ``nv x nv`` mass matrix — compatible with MuJoCo 3.x and older bindings.
+def _detect_fullm_signature() -> str:
+    """Pick the ``mj_fullM`` calling convention ONCE (import time), not per call.
 
-    MuJoCo 3.x: ``mj_fullM(model, data, dst)`` reads compressed inertia from ``data``.
-    Older bindings: ``mj_fullM(model, dst, data.qM)``.
+    The installed bindings accept ``mj_fullM(model, dst, qM)`` (verified on MuJoCo 3.9.0).  The older
+    ``mj_fullM(model, data, dst)`` spelling raises TypeError there -- and building the pybind
+    argument-mismatch message costs ~0.5 ms, which used to be paid on every control tick.
+    """
+    probe_model = mujoco.MjModel.from_xml_string("<mujoco><worldbody><body><joint type='hinge'/>"
+                                                 "<geom size='.1'/></body></worldbody></mujoco>")
+    probe_data = mujoco.MjData(probe_model)
+    mujoco.mj_forward(probe_model, probe_data)
+    dst = np.zeros((probe_model.nv, probe_model.nv), dtype=np.float64)
+    try:
+        mujoco.mj_fullM(probe_model, dst, probe_data.qM)
+        return "model_dst_qM"
+    except TypeError:
+        return "model_data_dst"
+
+
+_FULLM_SIGNATURE = _detect_fullm_signature()
+
+
+def expand_mass_matrix(model: mujoco.MjModel, data: mujoco.MjData) -> np.ndarray:
+    """Dense ``nv x nv`` mass matrix from the compressed inertia ``data.qM``.
+
+    Uses ``mj_fullM(model, dst, data.qM)`` (the signature of the installed bindings, chosen once at
+    import by ``_detect_fullm_signature``); only bindings that lack it fall back to
+    ``mj_fullM(model, data, dst)``.  Both fill the identical dense matrix.
     """
     mass_full = np.zeros((model.nv, model.nv), dtype=np.float64)
-    try:
-        mujoco.mj_fullM(model, data, mass_full)
-    except TypeError:
+    if _FULLM_SIGNATURE == "model_dst_qM":
         mujoco.mj_fullM(model, mass_full, data.qM)
+    else:
+        mujoco.mj_fullM(model, data, mass_full)
     return mass_full
 
 
