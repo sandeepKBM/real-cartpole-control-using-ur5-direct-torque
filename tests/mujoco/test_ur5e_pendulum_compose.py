@@ -589,8 +589,9 @@ def test_derived_constants_match_the_model_gravity_torque(case):
     d.qpos[qadr] = 0.0
     d.qvel[:] = 0.0
     mujoco.mj_forward(model, d)
-    full_m = np.zeros((model.nv, model.nv))
-    mujoco.mj_fullM(model, full_m, d.qM)
+    from simulation.ur5e_mujoco_torque import _mass_matrix_by_mulm
+
+    full_m = _mass_matrix_by_mulm(model, d)
     assert constants.i_pivot_kgm2 == pytest.approx(float(full_m[dadr, dadr]), rel=1e-12)
 
     assert constants.omega_natural_radps == pytest.approx(

@@ -311,8 +311,9 @@ def derive_pendulum_constants(
 
     # I about the hinge is angle-invariant; evaluate at theta=0 for determinism.
     _pose(0.0)
-    full_m = np.zeros((model.nv, model.nv))
-    mujoco.mj_fullM(model, full_m, data.qM)
+    from simulation.ur5e_mujoco_torque import expand_mass_matrix
+
+    full_m = expand_mass_matrix(model, data)
     i_pivot = float(full_m[dadr, dadr])
 
     m_total = float(model.body_subtreemass[hub_bid])

@@ -160,40 +160,73 @@ def asymmetric_coulomb_backdrive_torque(
     return np.where(backdriving, extra, 0.0).astype(np.float64)
 
 
-def _detect_fullm_signature() -> str:
-    """Pick the ``mj_fullM`` calling convention ONCE (import time), not per call.
+def _mass_matrix_by_mulm(model: mujoco.MjModel, data: mujoco.MjData) -> np.ndarray:
+    """Dense mass matrix built column by column with ``mj_mulM`` (M @ e_j)."""
+    nv = model.nv
+    mass_full = np.zeros((nv, nv), dtype=np.float64)
+    unit = np.zeros(nv, dtype=np.float64)
+    col = np.zeros(nv, dtype=np.float64)
+    for j in range(nv):
+        unit[:] = 0.0
+        unit[j] = 1.0
+        mujoco.mj_mulM(model, data, col, unit)
+        mass_full[:, j] = col
+    return mass_full
 
-    The installed bindings accept ``mj_fullM(model, dst, qM)`` (verified on MuJoCo 3.9.0).  The older
-    ``mj_fullM(model, data, dst)`` spelling raises TypeError there -- and building the pybind
-    argument-mismatch message costs ~0.5 ms, which used to be paid on every control tick.
+
+#: ``mj_fullM`` spellings across MuJoCo binding versions, tried in this order. Bindings differ in the
+#: argument order and in the name of the compressed-inertia field (``qM`` in older releases; absent in
+#: some newer ones).
+_FULLM_CALLS = {
+    "model_dst_qM": lambda model, data, dst: mujoco.mj_fullM(model, dst, data.qM),
+    "model_data_dst": lambda model, data, dst: mujoco.mj_fullM(model, data, dst),
+    "model_dst_M": lambda model, data, dst: mujoco.mj_fullM(model, dst, data.M),
+}
+
+
+def _detect_fullm_signature() -> str:
+    """Pick the dense-mass-matrix method ONCE (import time), not per call.
+
+    A candidate ``mj_fullM`` spelling is accepted only if it runs AND reproduces the ``mj_mulM``
+    reference on a 3-DOF probe with off-diagonal inertia; a call that raises (wrong argument order,
+    missing ``qM`` field) or fills a different matrix is skipped. If none qualifies, the ``mj_mulM``
+    column build is used (correct on every version, slower). Picking once also avoids paying a pybind
+    argument-mismatch error (~0.5 ms) on every control tick.
     """
-    probe_model = mujoco.MjModel.from_xml_string("<mujoco><worldbody><body><joint type='hinge'/>"
-                                                 "<geom size='.1'/></body></worldbody></mujoco>")
+    probe_model = mujoco.MjModel.from_xml_string(
+        "<mujoco><worldbody><body><joint type='hinge' axis='0 0 1'/><geom size='.1' pos='.2 0 0'/>"
+        "<body pos='.3 0 0'><joint type='hinge' axis='0 1 0'/><geom size='.05' pos='0 0 .15'/>"
+        "<body pos='0 0 .3'><joint type='hinge' axis='1 0 0'/><geom size='.04' pos='0 .1 0'/>"
+        "</body></body></body></worldbody></mujoco>"
+    )
     probe_data = mujoco.MjData(probe_model)
+    probe_data.qpos[:] = [0.3, -0.7, 1.1]
     mujoco.mj_forward(probe_model, probe_data)
-    dst = np.zeros((probe_model.nv, probe_model.nv), dtype=np.float64)
-    try:
-        mujoco.mj_fullM(probe_model, dst, probe_data.qM)
-        return "model_dst_qM"
-    except TypeError:
-        return "model_data_dst"
+    reference = _mass_matrix_by_mulm(probe_model, probe_data)
+    for name, call in _FULLM_CALLS.items():
+        dst = np.zeros((probe_model.nv, probe_model.nv), dtype=np.float64)
+        try:
+            call(probe_model, probe_data, dst)
+        except (TypeError, AttributeError, ValueError):
+            continue
+        if np.allclose(dst, reference, rtol=1e-10, atol=1e-12):
+            return name
+    return "mulm_columns"
 
 
 _FULLM_SIGNATURE = _detect_fullm_signature()
 
 
 def expand_mass_matrix(model: mujoco.MjModel, data: mujoco.MjData) -> np.ndarray:
-    """Dense ``nv x nv`` mass matrix from the compressed inertia ``data.qM``.
+    """Dense ``nv x nv`` mass matrix of ``data``'s current configuration.
 
-    Uses ``mj_fullM(model, dst, data.qM)`` (the signature of the installed bindings, chosen once at
-    import by ``_detect_fullm_signature``); only bindings that lack it fall back to
-    ``mj_fullM(model, data, dst)``.  Both fill the identical dense matrix.
+    Uses the ``mj_fullM`` spelling that ``_detect_fullm_signature`` verified at import against
+    ``mj_mulM``; on bindings where no spelling qualifies, builds it from ``mj_mulM`` columns.
     """
+    if _FULLM_SIGNATURE == "mulm_columns":
+        return _mass_matrix_by_mulm(model, data)
     mass_full = np.zeros((model.nv, model.nv), dtype=np.float64)
-    if _FULLM_SIGNATURE == "model_dst_qM":
-        mujoco.mj_fullM(model, mass_full, data.qM)
-    else:
-        mujoco.mj_fullM(model, data, mass_full)
+    _FULLM_CALLS[_FULLM_SIGNATURE](model, data, mass_full)
     return mass_full
 
 
