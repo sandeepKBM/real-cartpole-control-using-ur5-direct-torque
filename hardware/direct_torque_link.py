@@ -18,6 +18,11 @@ from controller_core.kinematics_utils import rotvec_to_quat_wxyz
 from .link import RTDELinkError, RTDEStateError, UR5eState, _load_rtde_classes
 from .safety import ConnectionHealth, UR5eSafetyLimits, read_robot_safety_status
 
+#: Joint deceleration [rad/s^2] of the stopJ in ``safe_stop`` (user ruling 2026-12-08: 10 rad/s^2).
+#: Measured on the real arm at 2.0: a trip at 0.226 m/s TCP / 0.736 rad/s peak joint speed coasted 4.1 cm;
+#: stopping distance ~ v_tcp * qd_max / (2 * decel), so 0.75 m/s at 2 rad/s stops in ~7.5 cm here.
+STOPJ_DECEL_RAD_S2 = 10.0
+
 
 def _reshape_square_matrix(flat: Any, *, name: str) -> np.ndarray:
     arr = np.asarray(flat, dtype=np.float64).reshape(-1)
@@ -272,7 +277,7 @@ class UR5eDirectTorqueLink:
                     continue
                 try:
                     if method_name in ("stopJ", "stopj"):
-                        method(2.0)
+                        method(STOPJ_DECEL_RAD_S2)
                     else:
                         method()
                 except Exception:
