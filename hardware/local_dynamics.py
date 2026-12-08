@@ -62,6 +62,17 @@ class LocalMujocoDynamics:
         jacobian, _ = self.jacobian_and_mass_matrix(q)
         return jacobian
 
+    def joint_axis_world(self, q: np.ndarray, joint_name: str = "shoulder_lift_joint") -> np.ndarray:
+        """World-frame unit axis of ``joint_name`` at ``q`` (one mj_forward pass). Used to derive the
+        line-frame heading (reach direction = cross(z, shoulder_lift axis))."""
+        q_arr = np.asarray(q, dtype=np.float64).reshape(self.n_joints)
+        jid = int(self._mujoco.mj_name2id(self.model, self._mujoco.mjtObj.mjOBJ_JOINT, joint_name))
+        if jid < 0:
+            raise ValueError(f"joint {joint_name!r} not found in the dynamics model")
+        self.data.qpos[: self.n_joints] = q_arr
+        self._mujoco.mj_forward(self.model, self.data)
+        return np.asarray(self.data.xaxis[jid], dtype=np.float64).copy()
+
     def site_position(self, q: np.ndarray) -> np.ndarray:
         """World position of the Jacobian's reference site at ``q``."""
         return self.fk_and_jacobian(q)[0]

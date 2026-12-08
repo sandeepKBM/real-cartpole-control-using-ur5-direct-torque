@@ -13,6 +13,7 @@ from typing import Any
 import numpy as np
 import yaml
 
+from controller_core.kinematics_utils import rotvec_to_quat_wxyz
 from controller_core.dynamics_residual import joint_acceleration_residual, predict_joint_acceleration
 from controller_core.model_dynamics import PinocchioUR5eDynamics
 from controller_core.safety import ImpedanceSafetyConfig, ImpedanceSafetyMonitor, guard_profile_summary
@@ -54,6 +55,8 @@ from .safety import (
 from .telemetry_gap_bridge import TelemetryGapBridge
 from .timing import TimingTracker, monotonic_ns
 from .workspace_guard import load_config_dict, preflight_workspace, require_start_state_inside
+from .line_frame_start import apply_heading_to_volume, line_frame_section_from_cfg, resolve_line_frame
+from controller_core.line_frame import line_frame_from_section
 from .transport_common import (
     impedance_safety_config_from_section,
     max_abs_qd_from_trace,
@@ -465,10 +468,17 @@ def run_x_transport_direct_torque(
             f"{_given} (e.g. --noise-robust-guards) are for tcp_rate_source=finite_difference; this config "
             "uses tcp_rate_source=model, where they would only delay the speed/accel trips"
         )
+    # Line frame (controller.line_frame, default off): parsed + validated BEFORE any connection; the
+    # heading itself is derived from the measured start q below.
+    _cfg_dict = load_config_dict(config_path)
+    line_frame_section = line_frame_section_from_cfg(_cfg_dict)
+    line_frame_from_section(line_frame_section, (0.0, 1.0, 0.0), (1.0, 0.0))  # raises on a bad section
+    if line_frame_section is not None and bool(line_frame_section.get("enabled", False)) and transport_axis_index != 0:
+        raise ValueError("controller.line_frame requires transport_axis_index 0 (line X)")
     # Volume present + closed (workspace profile). The start pose is checked on the first state.
     ws_pre = preflight_workspace(
         entry_point="direct_torque transport",
-        cfg=load_config_dict(config_path),
+        cfg=_cfg_dict,
         config_path=config_path,
         guard_profile=safety_cfg.guard_profile,
         workspace_volume=safety_cfg.workspace_volume,
@@ -571,13 +581,24 @@ def run_x_transport_direct_torque(
         write_refusal_summary(output_dir, refusal)
         return DirectTorqueTransportResult(ok=False, reason=str(exc), summary=refusal, trace_path=None)
     try:
+        # Line frame heading from the START q (FK of the shoulder_lift axis); the cylinder takes it
+        # BEFORE it is anchored and closed-checked. Lab planes are never rotated.
+        line_frame, line_frame_record = resolve_line_frame(
+            line_frame_section, state0.q, state0.tcp_pose, dyn=local_dynamics
+        )
+        apply_heading_to_volume(getattr(ws_pre, "volume", None), line_frame)
         # Workspace points come from FK(q): the RTDE TCP must agree with FK, and the start
         # pose's body/tool balls must be inside the volume -- before any torque is sent.
+        # (Raw BASE-frame tcp_pose here: the line frame is for line consumers only.)
         require_start_state_inside(ws_pre, state0.q, state0.tcp_pose, entry_point="direct_torque transport")
     except ValueError as exc:
         link.safe_stop(f"workspace startup check failed: {exc}")
         raise
-    x0 = float(state0.tcp_pose[transport_axis_index])
+    # Line-frame copy of the start pose: feeds x0, the drift reference, the move monitor and the
+    # target pose. Identical object to state0.tcp_pose when the line frame is off.
+    tcp_start_line = state0.tcp_pose if line_frame is None else line_frame.rotvec_pose_to_line(state0.tcp_pose)
+    lf_kw: dict[str, Any] = {} if line_frame is None else {"line_frame": line_frame}
+    x0 = float(tcp_start_line[transport_axis_index])
     if local_dynamics is not None:
         J0, M0 = local_dynamics.jacobian_and_mass_matrix(state0.q)
         init_robot_state = link.compose_robot_state(
@@ -588,6 +609,7 @@ def run_x_transport_direct_torque(
             target_x=x0,
             target_x_vel=0.0,
             transport_axis_index=transport_axis_index,
+            **lf_kw,
         )
     else:
         init_robot_state = link.build_robot_state(
@@ -596,6 +618,7 @@ def run_x_transport_direct_torque(
             target_x=x0,
             target_x_vel=0.0,
             transport_axis_index=transport_axis_index,
+            **lf_kw,
         )
     controller.reset_from_state(init_robot_state)
     if residual_accel_estimator is not None:
@@ -632,7 +655,7 @@ def run_x_transport_direct_torque(
 
     safety.reset(keep_workspace_anchor=True)
     safety.set_initial_position(
-        np.asarray(state0.tcp_pose[:3], dtype=np.float64),
+        np.asarray(tcp_start_line[:3], dtype=np.float64),
         move_axis=transport_axis_index,
     )
     # ImpedanceSafetyMonitor (above) has no TCP speed/acceleration/waypoint-jump
@@ -660,15 +683,23 @@ def run_x_transport_direct_torque(
     move_limits = replace(move_limits, **rate_fields)
     move_monitor = CartesianMoveMonitor(move_limits, jacobian_available=local_dynamics is not None)
     move_monitor.set_start(
-        state0.tcp_pose,
+        tcp_start_line,
         move_axis_index=transport_axis_index,
         # tcp_rate_source=model: FK of the Jacobian's site at q0, so the model guard measures the RTDE TCP.
         # The accel window is seeded with v0 = J(q0) qd0, so the accel guard is live from cycle 1.
         **(
             {
-                "model_reference_position": local_dynamics.site_position(state0.q),
+                "model_reference_position": (
+                    local_dynamics.site_position(state0.q)
+                    if line_frame is None
+                    else line_frame.pos_to_line(local_dynamics.site_position(state0.q))
+                ),
                 "start_qd": state0.qd,
-                "start_jacobian": local_dynamics.jacobian_and_mass_matrix(state0.q)[0],
+                "start_jacobian": (
+                    local_dynamics.jacobian_and_mass_matrix(state0.q)[0]
+                    if line_frame is None
+                    else line_frame.jacobian_to_line(local_dynamics.jacobian_and_mass_matrix(state0.q)[0])
+                ),
                 "nominal_dt_s": dt_s,
             }
             if move_limits.tcp_rate_source == "model"
@@ -695,7 +726,7 @@ def run_x_transport_direct_torque(
     pre_trip_window: deque[tuple[float, float, float, float, float, float, float]] = deque(
         maxlen=PRE_TRIP_TREND_WINDOW_CYCLES
     )
-    prev_tcp_pos_for_trend = np.asarray(state0.tcp_pose[:3], dtype=np.float64)
+    prev_tcp_pos_for_trend = np.asarray(tcp_start_line[:3], dtype=np.float64)
     # Deliberately world-Y / world-Z, NOT "the two non-transport axes": the
     # reported field names (y_drift_m/z_drift_m) are literal world axes and the
     # values stay correct for any transport_axis_index. What they do NOT do is
@@ -704,8 +735,8 @@ def run_x_transport_direct_torque(
     # than a drift. Left as-is because a non-zero axis is rejected for this
     # mode at dispatch (see hardware/x_transport.py); revisit together with an
     # axis-aware control law, not before.
-    y0_for_trend = float(state0.tcp_pose[1])
-    z0_for_trend = float(state0.tcp_pose[2])
+    y0_for_trend = float(tcp_start_line[1])
+    z0_for_trend = float(tcp_start_line[2])
 
     # Enforce the previously-unchecked max_deadline_ms, and catch a
     # frozen-but-non-raising RTDE stream, on every cycle (see hardware/safety.py
@@ -830,6 +861,7 @@ def run_x_transport_direct_torque(
                 dt_s=real_dt_s,
                 target_x_accel=target_x_accel,
                 transport_axis_index=transport_axis_index,
+                **lf_kw,
             )
             if phases is not None:
                 phases.record("build_state_ns", monotonic_ns() - t_build)
@@ -849,7 +881,13 @@ def run_x_transport_direct_torque(
             # any guard check below can break the loop, so a trip-causing
             # cycle's own values land in the window too, not just the cycles
             # leading up to it.
-            tcp_pos_now = np.asarray(link_state.tcp_pose[:3], dtype=np.float64)
+            # Line-frame position (== raw tcp_pose[:3] when the line frame is off): the trend's
+            # y/z drift is the LATERAL deviation from the line.
+            tcp_line_now = (
+                link_state.tcp_pose if line_frame is None else line_frame.rotvec_pose_to_line(link_state.tcp_pose)
+            )
+            jacobian_line = jacobian if line_frame is None else line_frame.jacobian_to_line(jacobian)
+            tcp_pos_now = np.asarray(tcp_line_now[:3], dtype=np.float64)
             pre_trip_window.append(
                 (
                     float(np.max(np.abs(link_state.qd))),
@@ -888,7 +926,7 @@ def run_x_transport_direct_torque(
             # controller above (which already computed tau from the raw
             # link_state this cycle, unchanged). See
             # hardware/telemetry_gap_bridge.py's module docstring.
-            guard_q, guard_qd, guard_tcp_pose = link_state.q, link_state.qd, link_state.tcp_pose
+            guard_q, guard_qd, guard_tcp_pose = link_state.q, link_state.qd, tcp_line_now
             telemetry_bridged = False
             if gap_bridge is not None:
                 t_bridge = monotonic_ns()
@@ -896,12 +934,12 @@ def run_x_transport_direct_torque(
                 bridge_result = gap_bridge.process(
                     q=link_state.q,
                     qd=link_state.qd,
-                    tcp_pose=link_state.tcp_pose,
+                    tcp_pose=tcp_line_now,
                     robot_timestamp_s=link_state.robot_timestamp_s,
                     tau_applied=tau,
                     mass_matrix=mass_matrix,
                     coriolis_term=bridge_coriolis,
-                    jacobian=jacobian,
+                    jacobian=jacobian_line,
                     dt_s=real_dt_s,
                 )
                 guard_q, guard_qd, guard_tcp_pose = bridge_result.q, bridge_result.qd, bridge_result.tcp_pose
@@ -917,7 +955,7 @@ def run_x_transport_direct_torque(
             # transport axis at its start value, i.e. guarded the wrong axis.
             # Same allocation-per-cycle shape/dtype as the concatenate it
             # replaces, and bit-identical for transport_axis_index=0.
-            target_tcp_pose = state0.tcp_pose.copy()
+            target_tcp_pose = tcp_start_line.copy()
             target_tcp_pose[transport_axis_index] = target_x
             move_decision = move_monitor.check(
                 q=guard_q,
@@ -927,7 +965,7 @@ def run_x_transport_direct_torque(
                 orientation_error_rad=float(output.orientation_error_norm),
                 axis_target_moving=bool(t_s <= move_duration_s),
                 dt_s=dt_s,
-                jacobian=jacobian,
+                jacobian=jacobian_line,
                 workspace_points=(
                     ws_points if (ws_points is None or guard_q is link_state.q) else ws_pre.model.point_set(guard_q)
                 ),
@@ -1049,8 +1087,9 @@ def run_x_transport_direct_torque(
                     "time_s": t_s,
                     "q": link_state.q.tolist(),
                     "qd": link_state.qd.tolist(),
-                    "ee_pos": robot_state["ee_pos"].tolist(),
-                    "ee_quat": robot_state["ee_quat"].tolist(),
+                    # Raw BASE-frame position stays in ee_pos; line_pos (below) carries the line frame.
+                    "ee_pos": (robot_state["ee_pos"] if line_frame is None else link_state.tcp_pose[:3]).tolist(),
+                    "ee_quat": (robot_state["ee_quat"] if line_frame is None else rotvec_to_quat_wxyz(link_state.tcp_pose[3:6])).tolist(),
                     "tcp_pose": link_state.tcp_pose.tolist(),
                     "target_x": target_x,
                     "x_error": float(output.x_error),
@@ -1091,6 +1130,9 @@ def run_x_transport_direct_torque(
             tube_advisory = "; ".join(
                 r for r in (safety_decision.advisory_reason, move_decision.advisory_reason) if r
             )
+            if line_frame is not None:
+                trace_rows[-1]["line_pos"] = robot_state["ee_pos"].tolist()
+                trace_rows[-1]["line_quat"] = robot_state["ee_quat"].tolist()
             if link_state.robot_timestamp_s is not None:  # robot clock, for jitter / stale-read analysis
                 trace_rows[-1]["robot_timestamp_s"] = float(link_state.robot_timestamp_s)
             if tube_advisory:
@@ -1162,7 +1204,10 @@ def run_x_transport_direct_torque(
             residual_async_merged_count += 1
 
     final_state = last_link_state
-    achieved_x_delta_m = float(final_state.tcp_pose[transport_axis_index] - x0)
+    final_tcp_line = (
+        final_state.tcp_pose if line_frame is None else line_frame.rotvec_pose_to_line(final_state.tcp_pose)
+    )
+    achieved_x_delta_m = float(final_tcp_line[transport_axis_index] - x0)
     hold_duration_s = max(duration_s - move_duration_s, 0.0)
     max_abs_qd = max_abs_qd_from_trace(trace_rows)
     pre_trip_trend = _build_pre_trip_trend(pre_trip_window, termination_reason)
@@ -1190,6 +1235,7 @@ def run_x_transport_direct_torque(
         "achieved_x_delta_m": achieved_x_delta_m,
         "final_tcp_pose": final_state.tcp_pose.tolist(),
         "initial_ee_pos": state0.tcp_pose[:3].tolist(),
+        "line_frame": line_frame_record,
         "success": termination_reason == "duration_complete" and not estop.tripped,
         "velocity_guard_ok": max_abs_qd <= safety_cfg.max_joint_velocity_radps,
         "max_abs_qd_radps": max_abs_qd,
@@ -1219,8 +1265,10 @@ def run_x_transport_direct_torque(
         }
     summary.update(
         summarize_move_hold_trace(
-            trace_rows,
-            initial_ee_pos=state0.tcp_pose[:3],
+            trace_rows
+            if line_frame is None
+            else [{**r, "ee_pos": r.get("line_pos", r["ee_pos"])} for r in trace_rows],
+            initial_ee_pos=tcp_start_line[:3],
             move_duration_s=move_duration_s,
             total_duration_s=duration_s,
             transport_axis_index=transport_axis_index,

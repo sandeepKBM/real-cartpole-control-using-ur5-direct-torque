@@ -21,6 +21,7 @@ from controller_core.x_axis_cartesian_impedance import (
 from simulation.ur5e_mujoco_torque import x_profile_target
 from transport_metrics import compute_valid_move_hold_metrics, summarize_move_hold_trace
 
+from .line_frame_start import refuse_line_frame
 from .direct_torque_link import UR5eDirectTorqueLink
 from .link import RTDEStateError, UR5eLink
 from .startup import (
@@ -169,6 +170,7 @@ def run_x_transport_position(
     estop = EStopLatch()
     if not motion_opt_in:
         raise ValueError("motion_opt_in must be True for live position transport")
+    refuse_line_frame(config_path, where="position transport")
 
     transport_axis_index = validate_transport_axis_index(transport_axis_index)
     move_duration_s = float(move_duration_s)

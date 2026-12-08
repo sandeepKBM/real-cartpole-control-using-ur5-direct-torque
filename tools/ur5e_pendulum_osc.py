@@ -123,6 +123,14 @@ def describe_plan(stage: str, config, envelope, duration_s: float, robot_ip: str
         volume_line = (
             f"    workspace volume (base frame, margin {volume.margin_m} m; TCP and pendulum tip): {planes}"
         )
+    _lf = (getattr(config, "raw", {}) or {}).get("controller", {}) or {}
+    _lf = _lf.get("line_frame")
+    if isinstance(_lf, dict) and _lf.get("enabled") is True:
+        lines.append(
+            f"  LINE FRAME ON (heading={_lf.get('heading', 'start_reach')}): line X = the arm's reach direction at "
+            "run start; the controller, drift guards and drive travel use line axes; the workspace volume "
+            "points and lab planes stay in the base frame."
+        )
     lines += [
         f"  guard profile: {sc.guard_profile}",
         f"  guards [{mode}]:",

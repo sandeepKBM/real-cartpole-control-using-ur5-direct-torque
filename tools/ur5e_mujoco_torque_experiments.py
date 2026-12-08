@@ -985,8 +985,14 @@ def run() -> int:
         coriolis_feedforward=coriolis_feedforward,
         torque_limit_scale=float(args.torque_limit_scale),
         gravity_scratch_data=gravity_scratch,
+        allow_line_frame=True,
     )
     adapter.actuation_delay_steps = max(int(args.actuation_delay_steps), 0)
+    if adapter.line_frame is not None:
+        summary["line_frame"] = adapter.line_frame_record
+        if noise_spec is not None:
+            raise SystemExit("controller.line_frame is not supported together with --noise-level "
+                             "(the noise proxy perturbs base-frame FK)")
     if noise_spec is not None:
         if adapter.actuation_delay_steps == 0:
             adapter.actuation_delay_steps = int(noise_ep.delay_steps)
@@ -1120,6 +1126,7 @@ def run() -> int:
                 transport_axis_index=int(args.transport_axis_index),
                 gravity_compensation=bool(gravity_mode == "gravity_comp"),
                 gravity_scratch_data=gravity_scratch,
+                line_frame=adapter.line_frame,
             )
 
             # Sensor-noise proxy (default off = identical to pre_state): the
@@ -1237,6 +1244,7 @@ def run() -> int:
                     transport_axis_index=int(args.transport_axis_index),
                     gravity_compensation=bool(gravity_mode == "gravity_comp"),
                     gravity_scratch_data=gravity_scratch,
+                    line_frame=adapter.line_frame,
                 )
                 joint_prox = compute_joint_limit_proximity(model, post_state.q, joint_ids)
                 joint_limit_min_fraction = float(min(joint_prox.values())) if joint_prox else 0.0
@@ -1267,7 +1275,8 @@ def run() -> int:
                     "dt_s": dt,
                     "q": post_state.q.tolist(),
                     "qd": post_state.qd.tolist(),
-                    "ee_pos": post_state.ee_pos.tolist(),
+                    "ee_pos": (post_state.ee_pos if post_state.ee_pos_base is None else post_state.ee_pos_base).tolist(),
+                    **({"line_pos": post_state.ee_pos.tolist()} if post_state.ee_pos_base is not None else {}),
                     "ee_quat": post_state.ee_quat.tolist(),
                     "ee_lin_vel": post_state.ee_lin_vel.tolist(),
                     "ee_ang_vel": post_state.ee_ang_vel.tolist(),
@@ -1355,6 +1364,7 @@ def run() -> int:
                 transport_axis_index=int(args.transport_axis_index),
                 gravity_compensation=bool(gravity_mode == "gravity_comp"),
                 gravity_scratch_data=gravity_scratch,
+                line_frame=adapter.line_frame,
             )
             guard_state = post_state
             if nrt is not None:
@@ -1388,6 +1398,7 @@ def run() -> int:
                 axis_error=post_axis_err,
                 orientation_error_norm=post_orient_err,
                 axis_target_moving=bool(abs(post_axis_target_vel) > 1e-9),
+                workspace_points=(adapter.workspace_points_fn(guard_state) if adapter.workspace_points_fn is not None else None),
             )
             # Opt-in TCP-accel/speed guard (see move_monitor's construction above).
             # move_monitor is None unless --enable-tcp-accel-guard was passed, in
@@ -1410,6 +1421,7 @@ def run() -> int:
                     orientation_error_rad=post_orient_err,
                     axis_target_moving=bool(abs(post_axis_target_vel) > 1e-9),
                     dt_s=dt,
+                    workspace_points=(adapter.workspace_points_fn(guard_state) if adapter.workspace_points_fn is not None else None),
                 )
             row_safety_ok = bool(post_safety.ok)
             row_safety_reason = str(post_safety.reason)
@@ -1452,7 +1464,8 @@ def run() -> int:
                 "dt_s": dt,
                 "q": post_state.q.tolist(),
                 "qd": post_state.qd.tolist(),
-                "ee_pos": post_state.ee_pos.tolist(),
+                "ee_pos": (post_state.ee_pos if post_state.ee_pos_base is None else post_state.ee_pos_base).tolist(),
+                **({"line_pos": post_state.ee_pos.tolist()} if post_state.ee_pos_base is not None else {}),
                 "ee_quat": post_state.ee_quat.tolist(),
                 "ee_lin_vel": post_state.ee_lin_vel.tolist(),
                 "ee_ang_vel": post_state.ee_ang_vel.tolist(),
@@ -1554,7 +1567,14 @@ def run() -> int:
         write_trace_plot(trace_rows, plot_path)
         _write_diagnostics_plot(trace_rows, diag_plot_path)
 
-    final_state = trace_rows[-1] if trace_rows else {}
+    # Summaries (achieved delta, drift, move/hold metrics) are computed in the LINE frame when it is on:
+    # the trace keeps the raw base ee_pos and carries line_pos alongside.
+    analysis_rows = (
+        trace_rows
+        if adapter.line_frame is None
+        else [{**r, "ee_pos": r.get("line_pos", r["ee_pos"])} for r in trace_rows]
+    )
+    final_state = analysis_rows[-1] if analysis_rows else {}
     summary.update(
         {
             "success": not safety_violation,
@@ -1565,10 +1585,10 @@ def run() -> int:
             "dt_s": dt,
             "initial_q": state0.q.tolist(),
             "initial_qd": state0.qd.tolist(),
-            "initial_ee_pos": state0.ee_pos.tolist(),
+            "initial_ee_pos": (state0.ee_pos if state0.ee_pos_base is None else state0.ee_pos_base).tolist(),
             "final_q": final_state.get("q"),
             "final_qd": final_state.get("qd"),
-            "final_ee_pos": final_state.get("ee_pos"),
+            "final_ee_pos": (trace_rows[-1] if trace_rows else {}).get("ee_pos"),
             "final_ee_quat": final_state.get("ee_quat"),
             "gravity_mode": gravity_mode,
             "trajectory_profile": trajectory_profile,
@@ -1601,7 +1621,7 @@ def run() -> int:
             dtype=np.float64,
         ).reshape(3)
         transport_summary = _transport_trace_summary(
-            trace_rows,
+            analysis_rows,
             start_ee=np.asarray(state0.ee_pos, dtype=np.float64).reshape(3),
             transport_axis_index=int(args.transport_axis_index),
         )
@@ -1647,7 +1667,7 @@ def run() -> int:
         if trajectory_profile in _MOVE_DURATION_PROFILES:
             summary.update(
                 summarize_move_hold_trace(
-                    trace_rows,
+                    analysis_rows,
                     initial_ee_pos=np.asarray(state0.ee_pos, dtype=np.float64).reshape(3),
                     move_duration_s=float(move_duration_s if move_duration_s is not None else 0.0),
                     total_duration_s=float(args.duration),
@@ -1662,6 +1682,10 @@ def run() -> int:
     if move_monitor is not None:
         summary["tcp_accel_guard_tripped"] = bool(termination_reason.startswith("tcp_accel_guard:"))
     summary.update(guard_profile_summary(adapter.safety_monitor.cfg, trace_rows))
+    if adapter.line_frame is not None:
+        # The position fields above are LINE-frame values; keep the raw base-frame ones alongside.
+        summary["initial_ee_pos_base"] = state0.ee_pos_base.tolist()
+        summary["final_ee_pos_base"] = trace_rows[-1]["ee_pos"] if trace_rows else None
     if args.mode == "safety-clipping":
         summary["success"] = bool(clip_observed) and not safety_violation
 

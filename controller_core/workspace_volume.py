@@ -292,7 +292,9 @@ class XLineCylinderVolume:
     anchor_mode = ANCHOR_START_TOOL_POINT
     points = ("tool",)
 
-    def __init__(self, radius_m: Any, x_half_length_m: Any, *, anchor: Any = None) -> None:
+    def __init__(
+        self, radius_m: Any, x_half_length_m: Any, *, anchor: Any = None, heading_rad: Any = 0.0
+    ) -> None:
         for label, v in (("radius_m", radius_m), ("x_half_length_m", x_half_length_m)):
             if isinstance(v, (bool, str)):  # bool is an int, and float("0.1") would accept a quoted number
                 raise ValueError(f"workspace x_line_cylinder {label} must be a finite number > 0; got {v!r}")
@@ -304,6 +306,7 @@ class XLineCylinderVolume:
                 raise ValueError(f"workspace x_line_cylinder {label} must be a finite number > 0; got {v!r}")
         self.radius_m = float(radius_m)
         self.x_half_length_m = float(x_half_length_m)
+        self.heading_rad = _checked_heading(heading_rad)
         self._anchor: np.ndarray | None = None
         if anchor is not None:
             self.anchor_at(anchor, force=True)
@@ -332,19 +335,27 @@ class XLineCylinderVolume:
         self._anchor = None
 
     def fresh_copy(self) -> "XLineCylinderVolume":
-        """Same cylinder, unanchored (a path check must not anchor the shared run volume)."""
-        return XLineCylinderVolume(self.radius_m, self.x_half_length_m)
+        """Same cylinder (same heading), unanchored (a path check must not anchor the shared run volume)."""
+        return XLineCylinderVolume(self.radius_m, self.x_half_length_m, heading_rad=self.heading_rad)
+
+    def _to_line(self, v: np.ndarray) -> np.ndarray:
+        """Rotate a base-frame vector into the cylinder's line frame (R.T v, R = Rz(heading_rad))."""
+        if self.heading_rad == 0.0:
+            return v  # bit-identical to the pre-line-frame behaviour
+        c, s = math.cos(self.heading_rad), math.sin(self.heading_rad)
+        return np.array([c * v[0] + s * v[1], -s * v[0] + c * v[1], v[2]], dtype=np.float64)
 
     def max_distance_from_base_m(self) -> float | None:
         """Farthest point of the anchored cylinder from the base origin (None while unanchored)."""
         a = self._anchor
         if a is None:
             return None
-        rho_far = math.hypot(float(a[1]), float(a[2])) + self.radius_m
-        return max(math.hypot(float(a[0]) + sx * self.x_half_length_m, rho_far) for sx in (-1.0, 1.0))
+        al = self._to_line(a)  # Rz is a rotation about vertical: distances from the base origin are unchanged
+        rho_far = math.hypot(float(al[1]), float(al[2])) + self.radius_m
+        return max(math.hypot(float(al[0]) + sx * self.x_half_length_m, rho_far) for sx in (-1.0, 1.0))
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "kind": self.kind,
             "frame": self.frame,
             "radius_m": self.radius_m,
@@ -352,19 +363,22 @@ class XLineCylinderVolume:
             "anchor": self.anchor_mode,
             "points": list(self.points),
         }
+        if self.heading_rad != 0.0:  # absent at 0.0 so the historical dict is unchanged
+            out["heading_rad"] = self.heading_rad
+        return out
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, XLineCylinderVolume):
             return NotImplemented
-        return (self.radius_m, self.x_half_length_m, self.anchor_m) == (
-            other.radius_m, other.x_half_length_m, other.anchor_m)
+        return (self.radius_m, self.x_half_length_m, self.anchor_m, self.heading_rad) == (
+            other.radius_m, other.x_half_length_m, other.anchor_m, other.heading_rad)
 
     __hash__ = None  # type: ignore[assignment]  # mutable (anchor)
 
     def __repr__(self) -> str:
         return (
             f"XLineCylinderVolume(radius_m={self.radius_m}, x_half_length_m={self.x_half_length_m}, "
-            f"anchor={self.anchor_m})"
+            f"anchor={self.anchor_m}, heading_rad={self.heading_rad})"
         )
 
     def check(
@@ -396,8 +410,9 @@ class XLineCylinderVolume:
                 f"origin (> {MAX_WORKSPACE_VOLUME_RADIUS_M} m): it does not bound the arm",
                 name,
             )
-        rho = math.hypot(float(p[1] - a[1]), float(p[2] - a[2]))
-        adx = abs(float(p[0] - a[0]))
+        d = self._to_line(np.asarray(p, dtype=np.float64) - a)
+        rho = math.hypot(float(d[1]), float(d[2]))
+        adx = abs(float(d[0]))
         c_rad = self.radius_m - rho
         c_ax = self.x_half_length_m - adx
         ok = c_rad >= 0.0 and c_ax >= 0.0
@@ -418,13 +433,33 @@ class XLineCylinderVolume:
         )
 
 
-def anchor_volume_from_points(volume: Any, points: Any, *, force: bool = False) -> bool:
+def _checked_heading(heading_rad: Any) -> float:
+    if isinstance(heading_rad, (bool, str)):
+        raise ValueError(f"workspace x_line_cylinder heading_rad must be a finite number; got {heading_rad!r}")
+    try:
+        h = float(heading_rad)
+    except (TypeError, ValueError):
+        raise ValueError(f"workspace x_line_cylinder heading_rad must be a finite number; got {heading_rad!r}") from None
+    if not math.isfinite(h):
+        raise ValueError(f"workspace x_line_cylinder heading_rad must be a finite number; got {heading_rad!r}")
+    return h
+
+
+def anchor_volume_from_points(
+    volume: Any, points: Any, *, force: bool = False, heading_rad: Any = None
+) -> bool:
     """Anchor an :class:`XLineCylinderVolume` on the tool point of ``points`` (the measured start
     state's point set). No-op for any other volume, a point set without a finite tool point, or --
     unless ``force`` -- an already anchored cylinder (``force`` re-anchors: used by the start check of
     every run, so the anchor is always the state measured right before the first command).
+    ``heading_rad`` (line frame on): the cylinder's axis heading about vertical, set even when the
+    cylinder is already anchored (the anchor point itself is unchanged); None leaves the volume's heading untouched (0.0 = base X, the historical behaviour).
     Returns True if it anchored now."""
-    if not isinstance(volume, XLineCylinderVolume) or (volume.anchored and not force):
+    if not isinstance(volume, XLineCylinderVolume):
+        return False
+    if heading_rad is not None:
+        volume.heading_rad = _checked_heading(heading_rad)
+    if volume.anchored and not force:
         return False
     if force:
         # Re-anchoring was requested: the OLD anchor must not survive a failed re-anchor (missing /
@@ -438,6 +473,11 @@ def anchor_volume_from_points(volume: Any, points: Any, *, force: bool = False) 
 
 
 def _cylinder_from_section(raw: Mapping[str, Any]) -> XLineCylinderVolume:
+    if "heading_rad" in raw:
+        raise ValueError(
+            "workspace_volume.heading_rad is runtime-only (set from controller.line_frame at run start by "
+            "apply_heading_to_volume); it cannot be configured in YAML"
+        )
     unknown = set(raw) - _ALLOWED_CYLINDER_KEYS
     if unknown:
         raise ValueError(

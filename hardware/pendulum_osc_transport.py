@@ -49,6 +49,7 @@ from controller_core.cartpole.real_contracts import (
 from controller_core.dynamics_residual import joint_acceleration_residual, predict_joint_acceleration
 from controller_core.model_dynamics import PinocchioUR5eDynamics
 from controller_core.safety import ImpedanceSafetyConfig, ImpedanceSafetyMonitor, guard_profile_summary
+from controller_core.line_frame import line_frame_from_section
 from controller_core.workspace_volume import anchor_volume_from_points
 from controller_core.x_axis_cartesian_impedance import (
     CartesianImpedanceConfig,
@@ -57,6 +58,7 @@ from controller_core.x_axis_cartesian_impedance import (
 from observability.run_logger import RunLogger
 
 from .joint_accel_estimator import JointAccelEstimator
+from .line_frame_start import line_frame_section_from_cfg, resolve_line_frame
 from .latency import PhaseLatencyRecorder
 from .link import RTDEStateError
 from .startup import StartupClockError, resolve_startup_clock_params, wait_for_live_robot_clock_from_limits
@@ -867,6 +869,22 @@ def run_pendulum_osc(
         config = replace(config, tcp_offset_in_flange_m=tuple(float(v) for v in _offset_vec(tcp_offset_in_flange_m)))
     tcp_offset = _offset_vec(config.tcp_offset_in_flange_m)
     envelope = config.envelope_for(stage)
+    # Line frame (controller.line_frame, default off): validated before any connection; the heading is
+    # derived from the measured start q below. transport_axis 0 then means LINE X.
+    line_frame_section = line_frame_section_from_cfg(config.raw)
+    _, _lf_probe_record = line_frame_from_section(line_frame_section, (0.0, 1.0, 0.0), (1.0, 0.0))  # raises on a bad section
+    if _lf_probe_record["enabled"]:
+        # The cart->pole coupling flips sign between base X and line X (measure_pivot_coupling, realrod,
+        # Goal 1: base X c0=-0.001993, line X c0=+0.002840) and the LQR / swing-up / damp parameters
+        # and cartpole/real_contracts.py assume base X. The wiring below is therefore unreachable.
+        raise ValueError(
+            f"controller.line_frame is enabled in {config_path} but the pendulum stages refuse it: the "
+            "pendulum parameters (LQR, swing-up, damp) must be re-derived for line X first; "
+            "refusing before any connection"
+        )
+    line_frame = None
+    line_frame_record = line_frame_from_section(None)[1]
+    lf_kw: dict[str, Any] = {}
     payload_expected = check_motion_prerequisites(
         stage, config, calibration=calibration, params_bundle=params_bundle,
         expected_payload_kg=expected_payload_kg,
@@ -1003,10 +1021,19 @@ def run_pendulum_osc(
             _check("qd_fresh", fresh_qd <= FRESH_QD_TOL_RADPS,
                    f"max|qd|={fresh_qd:.4f} rad/s after preflight (tol {FRESH_QD_TOL_RADPS})", max_qd=fresh_qd)
         )
+        # Line frame heading from the START q (FK of the shoulder_lift axis), before the cylinder anchors.
+        line_frame, line_frame_record = resolve_line_frame(
+            line_frame_section, fresh.q, fresh.tcp_pose, dyn=local_dynamics
+        )
+        lf_kw = {} if line_frame is None else {"line_frame": line_frame}
         if ws_volume is not None:
             theta_now, _ = feed.theta_thetadot()
             ws_start_set = ws_model.point_set(fresh.q, theta_now)
-            anchor_volume_from_points(ws_volume, ws_start_set, force=True)  # x_line_cylinder: centred on the measured start
+            # x_line_cylinder: centred on the measured start (heading = line heading; lab planes never rotate)
+            anchor_volume_from_points(
+                ws_volume, ws_start_set, force=True,
+                heading_rad=None if line_frame is None else line_frame.heading_rad,
+            )
             ws0 = ws_volume.check(ws_start_set)
             fresh_checks.append(
                 _check("workspace_start", ws0.ok,
@@ -1021,29 +1048,37 @@ def run_pendulum_osc(
             failed = [c["name"] + ": " + c["detail"] for c in preflight["checks"] if not c["ok"]]
             termination_reason = "preflight_failed: " + " | ".join(failed)
         else:
-            x0 = float(state0.tcp_pose[0])
+            # Line-frame start flange pose (the same object as state0.tcp_pose when the line frame is off).
+            tcp_start_line = (
+                state0.tcp_pose if line_frame is None else line_frame.rotvec_pose_to_line(state0.tcp_pose)
+            )
+            x0 = float(tcp_start_line[0])
             transport_axis = 0
             if needs_control_law:
                 J0, M0 = local_dynamics.jacobian_and_mass_matrix(state0.q)
                 init_state = link.compose_robot_state(
                     state0, jacobian=J0, mass_matrix=M0, time_s=0.0, target_x=x0, target_x_vel=0.0,
-                    transport_axis_index=transport_axis,
+                    transport_axis_index=transport_axis, **lf_kw,
                 )
                 controller.reset_from_state(init_state)
                 cascade.reset(x0)
                 if residual_est is not None:
                     residual_est.reset(state0.qd)
             safety.reset(keep_workspace_anchor=True)
-            safety.set_initial_position(np.asarray(state0.tcp_pose[:3], dtype=np.float64), move_axis=transport_axis)
+            safety.set_initial_position(np.asarray(tcp_start_line[:3], dtype=np.float64), move_axis=transport_axis)
             # tcp_pose here is the FLANGE pose; under tcp_rate_source=model the reference point is FK of the
             # same attachment_site the local Jacobian is taken at, so the model guard measures the flange too.
             move_monitor.set_start(
-                state0.tcp_pose, move_axis_index=transport_axis,
+                tcp_start_line, move_axis_index=transport_axis,
                 # The accel window is seeded with v0 = J(q0) qd0, so the accel guard is live from cycle 1
                 # (the monitor is only checked on control-law stages, which always have local_dynamics).
-                **({"model_reference_position": fk_fn(state0.q)}
+                **({"model_reference_position": (
+                        fk_fn(state0.q) if line_frame is None else line_frame.pos_to_line(fk_fn(state0.q)))}
                    if envelope.move_limits.tcp_rate_source == "model" else {}),
-                **({"start_qd": state0.qd, "start_jacobian": local_dynamics.jacobian_and_mass_matrix(state0.q)[0],
+                **({"start_qd": state0.qd,
+                    "start_jacobian": (
+                        local_dynamics.jacobian_and_mass_matrix(state0.q)[0] if line_frame is None
+                        else line_frame.jacobian_to_line(local_dynamics.jacobian_and_mass_matrix(state0.q)[0])),
                     "nominal_dt_s": dt_s}
                    if envelope.move_limits.tcp_rate_source == "model" and local_dynamics is not None else {}),
             )
@@ -1099,7 +1134,9 @@ def run_pendulum_osc(
                 theta, thetadot = feed.theta_thetadot()
 
                 tcp = np.asarray(link_state.tcp_pose, dtype=np.float64)
-                x_cart = float(tcp[0])
+                # Line-frame flange pose (the same array as tcp when the line frame is off).
+                tcp_line = tcp if line_frame is None else line_frame.rotvec_pose_to_line(tcp)
+                x_cart = float(tcp_line[0])
                 row: dict[str, Any] = {
                     "time_s": t_s,
                     "stage": stage,
@@ -1116,6 +1153,8 @@ def run_pendulum_osc(
                     "sensor_last_reason": sensor_last_reason,
                     "phase": "receive",
                 }
+                if line_frame is not None:
+                    row["line_pos"] = tcp_line[:3].tolist()
                 if link_state.robot_timestamp_s is not None:  # robot clock, for jitter / stale-read analysis
                     row["robot_timestamp_s"] = float(link_state.robot_timestamp_s)
 
@@ -1133,7 +1172,8 @@ def run_pendulum_osc(
                         jacobian, mass_matrix = local_dynamics.jacobian_and_mass_matrix(link_state.q)
                     if phases is not None:
                         phases.record("local_dynamics_ns", monotonic_ns() - t_jac)
-                    v_cart = float((jacobian @ link_state.qd)[0])
+                    jacobian_line = jacobian if line_frame is None else line_frame.jacobian_to_line(jacobian)
+                    v_cart = float((jacobian_line @ link_state.qd)[0])
 
                     if theta is None or thetadot is None:
                         trips.append(("estimator_not_ready", "estimator_not_ready: no theta/thetadot yet"))
@@ -1165,7 +1205,7 @@ def run_pendulum_osc(
                     robot_state = link.compose_robot_state(
                         link_state, jacobian=jacobian, mass_matrix=mass_matrix, time_s=t_s,
                         target_x=target_x, target_x_vel=target_x_vel, dt_s=real_dt_s,
-                        target_x_accel=target_x_accel, transport_axis_index=transport_axis,
+                        target_x_accel=target_x_accel, transport_axis_index=transport_axis, **lf_kw,
                     )
                     t_ctrl = monotonic_ns()
                     output = controller.compute(robot_state)
@@ -1188,13 +1228,13 @@ def run_pendulum_osc(
                     )
                     if not d.ok:
                         trips.append(("safety", d.reason or "safety_stop"))
-                    target_tcp_pose = state0.tcp_pose.copy()
+                    target_tcp_pose = tcp_start_line.copy()
                     target_tcp_pose[transport_axis] = target_x
                     md = move_monitor.check(
-                        q=link_state.q, qd=link_state.qd, tcp_pose=link_state.tcp_pose,
+                        q=link_state.q, qd=link_state.qd, tcp_pose=tcp_line,
                         target_tcp_pose=target_tcp_pose,
                         orientation_error_rad=float(output.orientation_error_norm),
-                        axis_target_moving=True, dt_s=real_dt_s, jacobian=jacobian,
+                        axis_target_moving=True, dt_s=real_dt_s, jacobian=jacobian_line,
                         workspace_points=ws_points if ws_volume is not None else None,
                     )
                     if not md.ok:
@@ -1253,7 +1293,7 @@ def run_pendulum_osc(
                         orientation_error_norm=float(output.orientation_error_norm),
                         jacobian_cond=float(output.jacobian_cond),
                         tau_controller=tau_controller.tolist(), tau_applied=tau.tolist(),
-                        ee_pos=robot_state["ee_pos"].tolist(),
+                        ee_pos=(robot_state["ee_pos"] if line_frame is None else np.asarray(tcp[:3], dtype=float)).tolist(),
                     )
 
                 # ---- trip handling ----------------------------------------------------
@@ -1376,6 +1416,14 @@ def run_pendulum_osc(
     qd_arr = np.asarray([r["qd"] for r in trace_rows], dtype=np.float64).reshape(-1, 6)
     tcp_arr = np.asarray([r["tcp_pose"] for r in trace_rows], dtype=np.float64).reshape(-1, 6)
     init_pos = None if state0 is None else np.asarray(state0.tcp_pose[:3], dtype=np.float64)
+    # Drift is reported in the line frame when it is on (lateral deviation from the line).
+    if line_frame is not None and init_pos is not None:
+        tcp_arr = np.asarray(
+            [np.concatenate([r.get("line_pos", line_frame.pos_to_line(r["tcp_pose"][:3])), r["tcp_pose"][3:]])
+             for r in trace_rows], dtype=np.float64).reshape(-1, 6)
+        drift_ref = line_frame.pos_to_line(init_pos)
+    else:
+        drift_ref = init_pos
     summary: dict[str, Any] = {
         "backend": "real_rtde_direct_torque_pendulum" if is_motion else "real_rtde_receive_pendulum",
         "contract_version": CONTRACT_VERSION,
@@ -1421,8 +1469,9 @@ def run_pendulum_osc(
         "max_drive_travel_m": max_drive_travel,
         "initial_ee_pos": None if init_pos is None else init_pos.tolist(),
         "max_abs_qd_radps": float(np.max(np.abs(qd_arr))) if qd_arr.size else 0.0,
-        "max_abs_y_drift_m": float(np.max(np.abs(tcp_arr[:, 1] - init_pos[1]))) if qd_arr.size else 0.0,
-        "max_abs_z_drift_m": float(np.max(np.abs(tcp_arr[:, 2] - init_pos[2]))) if qd_arr.size else 0.0,
+        "max_abs_y_drift_m": float(np.max(np.abs(tcp_arr[:, 1] - drift_ref[1]))) if qd_arr.size else 0.0,
+        "max_abs_z_drift_m": float(np.max(np.abs(tcp_arr[:, 2] - drift_ref[2]))) if qd_arr.size else 0.0,
+        "line_frame": line_frame_record,
         "max_abs_orientation_error_rad": float(
             max([r.get("orientation_error_norm") or 0.0 for r in trace_rows] or [0.0])
         ),

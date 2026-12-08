@@ -177,8 +177,14 @@ class UR5eDirectTorqueLink:
         dt_s: float | None = None,
         target_x_accel: float | None = None,
         transport_axis_index: int = 0,
+        line_frame: Any = None,
     ) -> dict[str, np.ndarray | float | bool | None]:
         """Map RTDE telemetry + pre-fetched dynamics into controller_core RobotState.
+
+        ``line_frame`` (a ``controller_core.line_frame.LineFrame`` or ``None``): when given, the
+        CARTESIAN parts of the state (``ee_pos``, ``ee_quat``, ``ee_lin_vel``/``ee_ang_vel`` and both
+        3-row blocks of ``jacobian``) are expressed in the line frame; joint quantities are frame-free
+        and untouched. ``None`` (default) is the unchanged base-frame behaviour.
 
         ``dt_s`` is the real per-cycle timestep (seconds), when the caller has
         one cheaply available (e.g. the measured interval between successive
@@ -204,6 +210,10 @@ class UR5eDirectTorqueLink:
         ee_quat = rotvec_to_quat_wxyz(tcp[3:6])
         q = np.asarray(link_state.q, dtype=np.float64).reshape(6)
         qd = np.asarray(link_state.qd, dtype=np.float64).reshape(6)
+        if line_frame is not None:
+            ee_pos = line_frame.pos_to_line(ee_pos)
+            ee_quat = line_frame.quat_to_line(ee_quat)
+            jacobian = line_frame.jacobian_to_line(jacobian)
         twist = jacobian @ qd
         return {
             "time": float(time_s),
@@ -232,6 +242,7 @@ class UR5eDirectTorqueLink:
         dt_s: float | None = None,
         target_x_accel: float | None = None,
         transport_axis_index: int = 0,
+        line_frame: Any = None,
     ) -> dict[str, np.ndarray | float | bool | None]:
         """Map RTDE telemetry into the controller_core RobotState contract."""
         return self.compose_robot_state(
@@ -244,6 +255,7 @@ class UR5eDirectTorqueLink:
             dt_s=dt_s,
             target_x_accel=target_x_accel,
             transport_axis_index=transport_axis_index,
+            line_frame=line_frame,
         )
 
     def move_j(

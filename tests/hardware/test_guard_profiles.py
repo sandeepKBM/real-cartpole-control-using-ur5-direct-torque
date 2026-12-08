@@ -283,7 +283,14 @@ def test_position_loader_reads_guard_keys():
 #: checks its fields); every other Goal 1 config still has an empty volume.
 CYLINDER_GOAL1_CONFIGS = {
     "ur5e_real_pendulum_goal1_osc_tuned_v3n.yaml",
+    "ur5e_real_pendulum_goal1_osc_tuned_v3n_linefrm.yaml",
+    "ur5e_real_pendulum_goal1_osc_tuned_v3n_lambdablock.yaml",
+    "ur5e_real_pendulum_goal1_osc_tuned_v3n_lambdablock_proj.yaml",
+    "ur5e_real_pendulum_goal1_osc_tuned_v3n_lambdablock_rescaled.yaml",
     "ur5e_real_pendulum_goal1_osc_tuned_v2_modelrate.yaml",
+    "ur5e_real_pendulum_goal1_osc_tuned_v2_modelrate_lambdablock.yaml",
+    "ur5e_real_pendulum_goal1_osc_tuned_v2_modelrate_lambdablock_proj.yaml",
+    "ur5e_real_pendulum_goal1_osc_tuned_v2_modelrate_lambdablock_rescaled.yaml",
 }
 
 

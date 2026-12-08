@@ -268,6 +268,13 @@ def main() -> int:
         print(f"Wrote {path}")
         return 0
 
+    from hardware.line_frame_start import refuse_line_frame
+
+    try:  # before the opt-in prompt, dashboard power-on and every connection: nothing is contacted for a config this mode cannot honour
+        refuse_line_frame(args.config, where="the URScript transport")
+    except ValueError as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 2
     if not args.motion_opt_in:
         print("Refusing motion without --i-understand-this-moves-the-robot", file=sys.stderr)
         return 2

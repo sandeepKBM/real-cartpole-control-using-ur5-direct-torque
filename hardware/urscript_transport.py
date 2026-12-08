@@ -15,6 +15,7 @@ import yaml
 
 from controller_core.safety import ImpedanceSafetyConfig, ImpedanceSafetyMonitor, guard_profile_summary
 
+from .line_frame_start import refuse_line_frame
 from .link import RTDELinkError, RTDEStateError, UR5eState, _load_rtde_classes
 from .poses import HEIGHT_ALPHA_0_5_CLEARANCE_Q
 from .safety import (
@@ -167,6 +168,7 @@ def run_urscript_x_transport(
     """
     if not motion_opt_in:
         raise ValueError("motion_opt_in must be True for live URScript transport")
+    refuse_line_frame(config_path, where="URScript transport")
     transport_axis_index = validate_transport_axis_index(transport_axis_index)
     require_jacobian_for_model_rate(
         rate_fields_from_section(safety_section_from_config(config_path))["tcp_rate_source"],

@@ -17,6 +17,7 @@ from .direct_torque_transport import (
     run_x_transport_direct_torque,
     validate_direct_torque_args,
 )
+from .line_frame_start import refuse_line_frame
 from .link import RTDEStateError, UR5eLink
 from .position_transport import PositionTransportResult, run_x_transport_position
 from .safety import UR5eSafetyLimits
@@ -220,6 +221,10 @@ def run_x_transport(
     if start_q_rad is not None:
         start_q_rad = _validate_start_q_rad(start_q_rad)
     _check_wrist_singularity_for_cartesian_mode(mode, start_q_rad)
+    # controller.line_frame is wired for direct_torque and velocity only: refuse it for the other
+    # modes rather than silently running them on base X.
+    if mode not in ("direct_torque", "velocity"):
+        refuse_line_frame(config_path, where=f"control_mode={mode!r} (only 'direct_torque' and 'velocity' do)")
     from .poses import HEIGHT_ALPHA_0_5_CLEARANCE_Q
 
     joint_move_target = None if skip_joint_move else (

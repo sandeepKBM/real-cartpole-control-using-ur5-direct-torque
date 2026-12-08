@@ -1,0 +1,83 @@
+# LINE-FRAME variant of config/ur5e_real_velocity_goal1_xline.yaml: the same file plus controller.line_frame
+# {enabled: true, heading: start_reach}. Line X is the arm's reach direction at run start (the
+# heading of cross(z, shoulder_lift axis) at the start q, +X outward); the controller, drift guards,
+# drive travel and the x_line_cylinder run in that frame. Lab planes and the points the workspace
+# volume checks stay in the base frame.
+# Gains and limits are copied from the source file. Sim check at Goal 1 with the line frame, +-20 cm, 1.5 s move, friction x1 and
+# x3: travel -19.1 / +18.1 cm (x1), sideways <= 2.3 mm, pan <= 0.3 deg, tool pitch ~11 deg.
+# This config uses equal kp on all axes (kp_x = kp_y = kp_z = kp_rot = 2.0), so its law is rotation-invariant.
+#
+# Header of the source file follows.
+# Real-arm X-line moves in velocity mode (speedL) at the Goal 1 pose, to measure drift.
+# Pose: hardware/poses.py::GOAL1_W2NEG90_Q (ARM_Q0 with wrist_2 = -90 deg, cond(J) ~7.2), passed with
+#   --start-q-rad -2.3688 -2.1801 -1.8838 -0.7962 -1.5707963267948966 0.0206
+# Control law: controller_core/cartesian_velocity_controller, full 6-D hold (reduced_task_dims: false):
+# P on position and orientation error plus the profile feedforward, sent as a speedL twist. The
+# reduced-task option of config/ur5e_velocity_control.yaml exists for a near-singular pose; this pose
+# is well conditioned, so all six task rows are held.
+# Gains are 1/s velocity gains (kp = 2.0, error time constant 0.5 s), the same values as
+# config/ur5e_velocity_control.yaml; not tuned at this pose.
+# Safety: guard_profile workspace. The 10 cm radius cylinder along base X, +-40 cm in X, anchored at the
+# tool point measured at run start (user rulings 2026-12-06 and 2026-12-07). Drift, orientation and
+# axis-growth values are logged as advisories. Rate guards use the model TCP rate (J(q) qd).
+mujoco:
+  scene_xml: "assets/ur5e_torque/scene.xml"
+  joint_order:
+    - shoulder_pan_joint
+    - shoulder_lift_joint
+    - elbow_joint
+    - wrist_1_joint
+    - wrist_2_joint
+    - wrist_3_joint
+  actuator_order:
+    - shoulder_pan_torque
+    - shoulder_lift_torque
+    - elbow_torque
+    - wrist_1_torque
+    - wrist_2_torque
+    - wrist_3_torque
+  site_name: "attachment_site"
+  home_qpos: [-2.3688, -2.1801, -1.8838, -0.7962, -1.5707963267948966, 0.0206]
+  use_home_qpos_as_start: true
+  output_dir: "outputs/ur5e_real_velocity_goal1_xline"
+
+controller:
+  line_frame:
+    enabled: true
+    heading: start_reach
+  velocity_control:
+    kp_x: 2.0
+    kp_y: 2.0
+    kp_z: 2.0
+    kp_rot: 2.0
+    max_lin_speed_mps: 0.25
+    max_ang_speed_radps: 0.5
+    reduced_task_dims: false
+    task_dim_rx: true
+    task_dim_ry: true
+    task_dim_rz: true
+    kp_posture: 1.0
+    pinv_damping: 0.005
+  safety:
+    max_joint_velocity_radps: 3.0
+    max_abs_y_drift_m: 0.03
+    max_abs_z_drift_m: 0.03
+    max_abs_orthogonal_drift_m: 0.03
+    max_orientation_error_rad: 0.25
+    guard_profile: workspace
+    tcp_rate_source: model
+    workspace_volume:
+      kind: x_line_cylinder
+      radius_m: 0.10
+      x_half_length_m: 0.40
+      anchor: start_tool_point
+      points: [tool]
+
+hardware:
+  robot_ip: 172.16.71.77
+  # PolyScope TCP is 31 mm along flange Z (measured receive-only 2026-11-30, commit 91d2105); every RTDE
+  # tcp_pose is converted to the flange, the frame of the FK, the Jacobian and the cylinder anchor.
+  tcp_offset_in_flange_m:
+  - -0.001
+  - 0.0013
+  - 0.0312

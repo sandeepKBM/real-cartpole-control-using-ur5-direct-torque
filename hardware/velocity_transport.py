@@ -56,6 +56,8 @@ from .safety import (
 )
 from .transport_common import max_abs_qd_from_trace, safety_section_from_config
 from .workspace_guard import preflight_workspace, require_start_state_inside
+from .line_frame_start import apply_heading_to_volume, line_frame_section_from_cfg, resolve_line_frame
+from controller_core.line_frame import line_frame_from_section
 
 
 def _stop_link_quietly(link, reason: str) -> None:
@@ -118,6 +120,16 @@ def run_x_transport_velocity(
 
     cfg = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     velocity_cfg = CartesianVelocityConfig.from_controller_yaml_section(cfg.get("controller", {}) or {})
+    # Line frame (controller.line_frame, default off): validated before any connection.
+    line_frame_section = line_frame_section_from_cfg(cfg)
+    line_frame_from_section(line_frame_section, (0.0, 1.0, 0.0), (1.0, 0.0))  # raises on a bad section
+    if line_frame_section is not None and bool(line_frame_section.get("enabled", False)):
+        if velocity_cfg.reduced_task_dims or velocity_cfg.split_base_wrist_task or velocity_cfg.ik_seeded_resolution:
+            raise ValueError(
+                "controller.line_frame is refused together with reduced_task_dims / split_base_wrist_task / "
+                "ik_seeded_resolution: their row selectors and FK callbacks are physical base-frame rows, "
+                "not line-frame rows"
+            )
     controller = CartesianVelocityController(velocity_cfg)
     local_dyn: LocalMujocoDynamics | None = None
     if velocity_cfg.reduced_task_dims or velocity_cfg.split_base_wrist_task or velocity_cfg.ik_seeded_resolution:
@@ -185,6 +197,12 @@ def run_x_transport_velocity(
         )
 
     try:
+        # Line frame heading from the START q; the cylinder takes it before it is anchored. Lab planes
+        # and the raw-TCP start check stay in the base frame.
+        line_frame, line_frame_record = resolve_line_frame(
+            line_frame_section, state0.q, state0.tcp_pose, dyn=local_dyn or guard_dyn
+        )
+        apply_heading_to_volume(getattr(ws_pre, "volume", None), line_frame)
         require_start_state_inside(ws_pre, state0.q, state0.tcp_pose, entry_point="velocity transport")
     except ValueError as exc:
         estop.trip(f"workspace startup check failed: {exc}")
@@ -196,13 +214,23 @@ def run_x_transport_velocity(
             trace_path=None,
         )
 
-    start_pose = state0.tcp_pose.copy()
+    # start_pose is the LINE-frame start pose when the line frame is on (identical to the raw TCP
+    # pose otherwise); raw_start_pose keeps the base-frame one for the summary.
+    raw_start_pose = state0.tcp_pose.copy()
+    start_pose = raw_start_pose if line_frame is None else line_frame.rotvec_pose_to_line(raw_start_pose)
     x0 = float(start_pose[0])
+
+    def _to_line_pos(p):
+        return p if line_frame is None else line_frame.pos_to_line(p)
+
+    def _to_line_jac(j):
+        return j if line_frame is None else line_frame.jacobian_to_line(j)
+
     try:
         monitor.set_start(
             start_pose,
             move_axis_index=0,
-            **({"model_reference_position": guard_dyn.site_position(state0.q)} if model_rate else {}),
+            **({"model_reference_position": _to_line_pos(guard_dyn.site_position(state0.q))} if model_rate else {}),
         )
         init_state = {
             "time": 0.0,
@@ -254,12 +282,13 @@ def run_x_transport_velocity(
                 estop.trip(termination_reason)
                 break
 
+            tcp_line = link_state.tcp_pose if line_frame is None else line_frame.rotvec_pose_to_line(link_state.tcp_pose)
             robot_state = {
                 "time": t_s,
                 "q": link_state.q,
                 "qd": link_state.qd,
-                "ee_pos": link_state.tcp_pose[:3].copy(),
-                "ee_quat": rotvec_to_quat_wxyz(link_state.tcp_pose[3:6]),
+                "ee_pos": tcp_line[:3].copy(),
+                "ee_quat": rotvec_to_quat_wxyz(tcp_line[3:6]),
                 "target_x": float(target_x),
                 "target_ee_pos": target_ee_pos,
                 "target_ee_vel": target_ee_vel,
@@ -271,8 +300,11 @@ def run_x_transport_velocity(
                 # otherwise-wasted extra mj_forward call for the current q.
                 robot_state["fk_jacobian_fn"] = local_dyn.fk_and_jacobian
             elif local_dyn is not None:
-                robot_state["jacobian"] = local_dyn.jacobian(link_state.q)
+                robot_state["jacobian"] = _to_line_jac(local_dyn.jacobian(link_state.q))
             xd_cmd = controller.compute(robot_state)
+            # The controller works in the line frame; speedL takes a BASE-frame twist. This is the
+            # only back-rotation in the loop.
+            xd_send = xd_cmd if line_frame is None else line_frame.twist_to_base(xd_cmd)
 
             last_state = link_state
 
@@ -282,16 +314,16 @@ def run_x_transport_velocity(
                 estop.trip(termination_reason)
                 break
 
-            orientation_error_rad = float(np.linalg.norm(link_state.tcp_pose[3:] - start_pose[3:]))
+            orientation_error_rad = float(np.linalg.norm(tcp_line[3:] - start_pose[3:]))
             decision = monitor.check(
                 q=link_state.q,
                 qd=link_state.qd,
-                tcp_pose=link_state.tcp_pose,
+                tcp_pose=tcp_line,
                 target_tcp_pose=waypoint,
                 orientation_error_rad=orientation_error_rad,
                 axis_target_moving=bool(t_s <= move_duration_s),
                 dt_s=dt_s,
-                jacobian=guard_dyn.jacobian(link_state.q) if model_rate else None,
+                jacobian=_to_line_jac(guard_dyn.jacobian(link_state.q)) if model_rate else None,
                 workspace_points=ws_pre.model.point_set(link_state.q) if ws_pre.active else None,
             )
             if not decision.ok:
@@ -307,7 +339,7 @@ def run_x_transport_velocity(
             # Every guard above runs on the state READ this cycle and must pass BEFORE a speed command
             # goes out (same order as the direct_torque / pendulum loops): a tripped cycle sends nothing.
             try:
-                link.speed_l(xd_cmd, acceleration=float(speed_l_acceleration), time_s=dt_s * 1.5)
+                link.speed_l(xd_send, acceleration=float(speed_l_acceleration), time_s=dt_s * 1.5)
             except RTDEStateError as exc:
                 termination_reason = f"rtde_state_error: {exc}"
                 estop.trip(termination_reason)
@@ -323,9 +355,15 @@ def run_x_transport_velocity(
                 "xd_cmd": xd_cmd.tolist(),
                 "command_mode": "speedL",
             }
-            tcp = np.asarray(link_state.tcp_pose, dtype=np.float64).reshape(6)
-            row["ee_pos"] = tcp[:3].tolist()
-            row["ee_quat"] = rotvec_to_quat_wxyz(tcp[3:6]).tolist()
+            tcp_base = np.asarray(link_state.tcp_pose, dtype=np.float64).reshape(6)
+            tcp = np.asarray(tcp_line, dtype=np.float64).reshape(6)
+            # Raw BASE-frame pose stays in ee_pos/ee_quat; with the line frame on, the commanded
+            # base twist and the line position are added alongside.
+            row["ee_pos"] = tcp_base[:3].tolist()
+            row["ee_quat"] = rotvec_to_quat_wxyz(tcp_base[3:6]).tolist()
+            if line_frame is not None:
+                row["line_pos"] = tcp[:3].tolist()
+                row["xd_send_base"] = np.asarray(xd_send, dtype=np.float64).tolist()
             row["x_error"] = float(target_x - tcp[0])
             row["orientation_error_norm"] = float(np.linalg.norm(tcp[3:] - start_pose[3:]))
             trace_rows.append(row)
@@ -348,7 +386,8 @@ def run_x_transport_velocity(
         link.speed_stop()
         link.safe_stop("transport_exit")
 
-    achieved_x_delta_m = float(last_state.tcp_pose[0] - x0)
+    last_tcp_line = last_state.tcp_pose if line_frame is None else line_frame.rotvec_pose_to_line(last_state.tcp_pose)
+    achieved_x_delta_m = float(last_tcp_line[0] - x0)
     max_abs_qd = max_abs_qd_from_trace(trace_rows)
     summary = {
         "backend": "speedL_velocity",
@@ -370,6 +409,7 @@ def run_x_transport_velocity(
         "achieved_x_delta_m": achieved_x_delta_m,
         "final_tcp_pose": last_state.tcp_pose.tolist(),
         "initial_ee_pos": state0.tcp_pose[:3].tolist(),
+        "line_frame": line_frame_record,
         "success": termination_reason == "duration_complete" and not estop.tripped,
         "velocity_guard_ok": max_abs_qd <= monitor.limits.qd_max_radps,
         "max_abs_qd_radps": max_abs_qd,
@@ -378,8 +418,10 @@ def run_x_transport_velocity(
     }
     summary.update(
         summarize_move_hold_trace(
-            trace_rows,
-            initial_ee_pos=state0.tcp_pose[:3],
+            trace_rows
+            if line_frame is None
+            else [{**r, "ee_pos": r.get("line_pos", r["ee_pos"])} for r in trace_rows],
+            initial_ee_pos=start_pose[:3],
             move_duration_s=move_duration_s,
             total_duration_s=duration_s,
             transport_axis_index=0,

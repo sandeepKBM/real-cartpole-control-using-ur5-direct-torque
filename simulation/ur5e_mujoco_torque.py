@@ -29,6 +29,8 @@ from controller_core import (
     validated_task_rotation,
 )
 from controller_core.kinematics_utils import orientation_error_vec_wxyz, rotmat_to_quat
+from controller_core.line_frame import line_frame_from_section
+from controller_core.workspace_volume import XLineCylinderVolume, anchor_volume_from_points
 from controller_core.safety import guard_fields_from_section
 from controller_core.x_task_yz_corridor_qp import XTaskYZCorridorQPConfig, XTaskYZCorridorQPController
 
@@ -287,6 +289,10 @@ class MujocoUR5eState:
     # model (see ``build_mujoco_state(gravity_model=...)``). Never reaches the controller
     # (``as_robot_state`` does not copy it); the adapter reads it to refuse a silent no-op.
     gravity_model_kind: str = "live"
+    # Line frame (opt-in, ``build_mujoco_state(line_frame=...)``): when set, ``ee_pos``/``ee_quat``/
+    # ``ee_lin_vel``/``ee_ang_vel``/``jacobian`` (and the caller-supplied targets) are in the LINE frame
+    # and this holds the raw BASE-frame tool position (workspace volume points, logs). None = off.
+    ee_pos_base: np.ndarray | None = None
 
     def as_robot_state(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -530,7 +536,10 @@ def build_mujoco_state(
     gravity_compensation: bool = True,
     gravity_scratch_data: mujoco.MjData | None = None,
     gravity_model: mujoco.MjModel | None = None,
+    line_frame: Any = None,
 ) -> MujocoUR5eState:
+    # ``line_frame`` (default None = historical): a ``controller_core.line_frame.LineFrame``; the
+    # Cartesian parts of the state are then expressed in it (targets are the caller's, in the same frame).
     # ``gravity_model`` (default None = historical): evaluate the gravity feedforward on THIS model
     # (the nominal one) instead of ``model`` (the plant). Same joint/hinge positions, so a payload
     # perturbation applied to the plant only is NOT seen by the feedforward. ``gravity_scratch_data``
@@ -553,6 +562,14 @@ def build_mujoco_state(
     jacobian = np.vstack([jacp[:, :6], jacr[:, :6]]).astype(np.float64)
     ee_lin_vel = jacp[:, :6] @ qd
     ee_ang_vel = jacr[:, :6] @ qd
+    ee_pos_base = None
+    if line_frame is not None:
+        ee_pos_base = ee_pos.copy()
+        ee_pos = line_frame.pos_to_line(ee_pos)
+        ee_quat = line_frame.quat_to_line(ee_quat)
+        jacobian = line_frame.jacobian_to_line(jacobian)
+        ee_lin_vel = line_frame.vec_to_line(ee_lin_vel)
+        ee_ang_vel = line_frame.vec_to_line(ee_ang_vel)
     # gravity_scratch_data lets a hot-loop caller (e.g. GainSchedulingEnv,
     # called twice per RL training step, or the single-run experiment
     # engine's per-step loop) reuse one persistent scratch MjData instead of
@@ -593,6 +610,7 @@ def build_mujoco_state(
         reference_quat=None if reference_quat is None else np.asarray(reference_quat, dtype=np.float64).reshape(4),
         hold_current_pose=bool(hold_current_pose),
         transport_axis_index=int(transport_axis_index),
+        ee_pos_base=ee_pos_base,
     )
 
 
@@ -661,6 +679,10 @@ class MujocoUR5eTorqueAdapter:
         self._task_rotation: np.ndarray | None = None
         self._tracked_axes: Sequence[int] | None = None
         self._task_rotation_fn: Callable[[MujocoUR5eState], np.ndarray] | None = None
+        # Line frame (set by build_initial_state_and_adapter when controller.line_frame is enabled);
+        # callers building later states pass ``line_frame=adapter.line_frame``. None = off.
+        self.line_frame: Any = None
+        self.line_frame_record: dict[str, Any] | None = None
 
     def configure_task_frame(
         self,
@@ -1237,11 +1259,40 @@ def build_initial_state_and_adapter(
     gravity_scratch_data: mujoco.MjData | None = None,
     gravity_feedforward_model: str = "live",
     gravity_model: mujoco.MjModel | None = None,
+    allow_line_frame: bool = False,
 ) -> tuple["MujocoUR5eState", "MujocoUR5eTorqueAdapter"]:
+    # ``allow_line_frame`` is an explicit opt-in: a caller that builds its own later states with
+    # build_mujoco_state() must pass ``line_frame=adapter.line_frame`` there too, else its states would
+    # silently be base-frame against line-frame references. Only callers that do (the transport rollout
+    # in tools/ur5e_mujoco_torque_experiments.py) pass True; every other caller raises if the config
+    # enables the line frame.
+    if not allow_line_frame:
+        _lf_section = (controller_cfg or {}).get("line_frame")
+        if line_frame_from_section(_lf_section, (0.0, 1.0, 0.0), (1.0, 0.0))[0] is not None:
+            raise ValueError(
+                "controller.line_frame is enabled in the config but this caller did not opt in "
+                "(allow_line_frame=True); refusing, since its later states would be base-frame against "
+                "line-frame references"
+            )
     mujoco.mj_forward(model, data)
     ee_pos = np.asarray(data.site_xpos[site_id], dtype=np.float64).copy()
     ee_rot = np.asarray(data.site_xmat[site_id], dtype=np.float64).reshape(3, 3).copy()
     reference_quat = rotmat_to_quat(ee_rot)
+    # LINE FRAME (controller.line_frame, default off = everything below is the unchanged code path):
+    # the heading comes from the START q (reach direction = cross(z, shoulder_lift axis), +X outward).
+    # The state the controller sees, its targets and the drift guards are then in the line frame; the
+    # workspace volume points stay in the base frame (see the adapter wiring at the end).
+    line_frame, line_frame_record = line_frame_from_section(
+        controller_cfg.get("line_frame"),
+        np.asarray(data.xaxis[int(joint_ids[1])], dtype=np.float64).copy(),
+        ee_pos[:2],
+    )
+    if line_frame is not None and controller_cfg.get("task_rotation") is not None:
+        raise ValueError("controller.line_frame and controller.task_rotation are mutually exclusive")
+    ee_pos_base0 = ee_pos.copy()
+    if line_frame is not None:
+        ee_pos = line_frame.pos_to_line(ee_pos)
+        reference_quat = line_frame.quat_to_line(reference_quat)
     # target_x_delta is a displacement along the SELECTED transport axis, so it
     # belongs in that component -- not unconditionally in component 0. For the
     # default transport_axis_index=0 this is bit-identical to the previous
@@ -1270,6 +1321,7 @@ def build_initial_state_and_adapter(
         gravity_compensation=bool(gravity_mode == "gravity_comp"),
         gravity_scratch_data=gravity_scratch_data,
         gravity_model=gravity_model,
+        line_frame=line_frame,
     )
     # jacobian_fn is built unconditionally (one scratch MjData; nothing is
     # evaluated unless manipulability_cbf is actually on) so that enabling the
@@ -1324,6 +1376,20 @@ def build_initial_state_and_adapter(
             tracked_axes=controller_cfg.get("safety_tracked_axes"),
         )
     adapter.reset(state)
+    # Workspace volume. adapter.reset() cleared any x_line_cylinder anchor, so anchor it NOW on the
+    # measured start tool point (BASE frame), with the line heading when the line frame is on. Without
+    # this the sim refused an x_line_cylinder ("not anchored") that the real loops anchor at start.
+    # Lab planes are never rotated. With the line frame on, the points the volume checks stay base-frame.
+    _volume = getattr(adapter.safety_monitor.cfg, "workspace_volume", None)
+    if isinstance(_volume, XLineCylinderVolume):
+        anchor_volume_from_points(
+            _volume, {"tcp": ee_pos_base0}, force=True,
+            heading_rad=None if line_frame is None else line_frame.heading_rad,
+        )
+    if line_frame is not None:
+        adapter.line_frame = line_frame
+        adapter.line_frame_record = line_frame_record
+        adapter.workspace_points_fn = lambda st: {"tcp": st.ee_pos_base if st.ee_pos_base is not None else st.ee_pos}
     if _task_rot is not None and getattr(adapter.safety_monitor, "task_rotation", None) is None:
         # configure_task_frame's contract is "call before reset()", and reset()
         # is what hands the basis to set_initial_position. Assert the monitor
