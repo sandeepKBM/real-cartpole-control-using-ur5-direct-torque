@@ -31,6 +31,7 @@ import numpy as np
 from controller_core.workspace_volume import anchor_volume_from_points
 
 from .link import RTDEStateError, UR5eLink
+from .pendulum_sidecar import add_pendulum_trace_fields, attach_pendulum_summary
 from .startup import (
     StartupClockError,
     startup_refusal_summary,
@@ -222,6 +223,7 @@ def move_cartesian_bounded(
                     "speed_lowpass_alpha": float(monitor.limits.speed_lowpass_alpha),
                 },
             }
+            attach_pendulum_summary(summary, summary_path.parent)  # encoder block / "not available"
             summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
             result.summary_path = summary_path
         return result
@@ -353,6 +355,7 @@ def move_cartesian_bounded(
                     "axis_target_moving": bool(i < len(waypoints) - 1),
                 }
             )
+            add_pendulum_trace_fields(trace_rows[-1], state)  # encoder captured at the same read as q/qd
             if stale_reason:
                 link.safe_stop(stale_reason)
                 estop.trip(stale_reason)

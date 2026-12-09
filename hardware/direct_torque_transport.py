@@ -36,6 +36,7 @@ from .direct_torque_link import UR5eDirectTorqueLink
 from .joint_accel_estimator import JointAccelEstimator
 from .latency import PhaseLatencyRecorder
 from .link import RTDEStateError
+from .pendulum_sidecar import add_pendulum_trace_fields, attach_pendulum_summary
 from .local_dynamics import LocalPinocchioDynamics, LocalPinocchioFastDynamics, normalize_dynamics_source
 from .residual_observer_worker import (
     ResidualAsyncSummary,
@@ -1222,6 +1223,8 @@ def run_x_transport_direct_torque(
             if line_frame is not None:
                 trace_rows[-1]["line_pos"] = robot_state["ee_pos"].tolist()
                 trace_rows[-1]["line_quat"] = robot_state["ee_quat"].tolist()
+            # Pendulum encoder captured at the same read as q/qd (logging only; absent when no encoder).
+            add_pendulum_trace_fields(trace_rows[-1], link_state)
             if link_state.robot_timestamp_s is not None:  # robot clock, for jitter / stale-read analysis
                 trace_rows[-1]["robot_timestamp_s"] = float(link_state.robot_timestamp_s)
             if tube_advisory:
@@ -1383,6 +1386,7 @@ def run_x_transport_direct_torque(
         and termination_reason == "duration_complete"
     )
 
+    attach_pendulum_summary(summary, output_dir)  # encoder block (+ pendulum_encoder.jsonl) or "not available"
     trace_path = None
     if output_dir is not None:
         output_dir.mkdir(parents=True, exist_ok=True)

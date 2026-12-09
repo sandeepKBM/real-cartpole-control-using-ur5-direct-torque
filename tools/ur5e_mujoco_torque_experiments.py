@@ -800,6 +800,15 @@ def _run_zero_torque_gravity(
     return 0 if summary["success"] else 1
 
 
+
+def find_pendulum_hinge(model) -> tuple[int | None, int | None, str | None]:
+    """(qpos address, dof address, joint name) of the pendulum hinge, or (None, None, None) when the scene has none."""
+    for jid in range(int(model.njnt)):
+        name = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, jid) or ""
+        if name.split("/")[-1] == "pendulum_hinge":
+            return int(model.jnt_qposadr[jid]), int(model.jnt_dofadr[jid]), name
+    return None, None, None
+
 def run() -> int:
     args = parse_args()
     np.random.seed(int(args.seed))
@@ -974,6 +983,16 @@ def run() -> int:
         apply_start_q(model, data, start_q)
     summary["start_q_source"] = start_q_source
     summary["start_q_rad"] = start_q.tolist() if start_q is not None else None
+    # Pendulum in the scene? The hinge angle is part of the logged state whenever there is one; otherwise the
+    # summary says so explicitly (same contract as the real-hardware `pendulum_encoder` block).
+    pend_qadr, pend_dofadr, pend_name = find_pendulum_hinge(model)
+    summary["pendulum_in_scene"] = pend_qadr is not None
+    summary["pendulum_encoder"] = (
+        {"source": "sim_hinge_joint", "available": True, "joint": pend_name,
+         "message": f"pendulum hinge '{pend_name}' logged per cycle (pendulum_phi_rad / pendulum_phid_radps)"}
+        if pend_qadr is not None
+        else {"source": "sim_hinge_joint", "available": False, "message": "no pendulum in scene"}
+    )
 
     if args.mode == "model-load":
         summary["success"] = True
@@ -1613,6 +1632,9 @@ def run() -> int:
                 row["tube_advisory"] = tube_advisory
             if post_safety.workspace_min_clearance_m is not None:
                 row["workspace_min_clearance_m"] = post_safety.workspace_min_clearance_m
+            if pend_qadr is not None:  # hinge angle / rate, same instant as q/qd above
+                row["pendulum_phi_rad"] = float(data.qpos[pend_qadr])
+                row["pendulum_phid_radps"] = float(data.qvel[pend_dofadr])
             trace_rows.append(row)
             trace_writer.write_row(row)
             if not row_safety_ok:
@@ -1758,6 +1780,12 @@ def run() -> int:
     if args.mode == "safety-clipping":
         summary["success"] = bool(clip_observed) and not safety_violation
 
+    if pend_qadr is not None:
+        phis = [r["pendulum_phi_rad"] for r in trace_rows if "pendulum_phi_rad" in r]
+        if phis:
+            summary["pendulum_encoder"]["phi_rad_min"] = float(min(phis))
+            summary["pendulum_encoder"]["phi_rad_max"] = float(max(phis))
+            summary["pendulum_encoder"]["n_samples"] = len(phis)
     summary_path = run_dir / "summary.json"
     summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(json.dumps(summary, indent=2))

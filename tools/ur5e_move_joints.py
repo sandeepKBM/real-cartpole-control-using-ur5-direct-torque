@@ -26,6 +26,7 @@ from hardware.dashboard import power_on_and_release, query_remote_control  # noq
 from hardware.direct_torque_link import UR5eDirectTorqueLink  # noqa: E402
 from hardware.joint_motion import move_joints_to_pose, verify_joint_pose  # noqa: E402
 from hardware.link import RTDELinkError, RTDEStateError  # noqa: E402
+from hardware.pendulum_sidecar import attach_pendulum_summary  # noqa: E402
 from hardware.poses import HEIGHT_ALPHA_0_5_CLEARANCE_Q, q_for_height_alpha  # noqa: E402
 from hardware.safety import EStopLatch, WorkspaceVolumeRequiredError  # noqa: E402
 from hardware.startup import resolve_startup_clock_params  # noqa: E402
@@ -208,6 +209,7 @@ def main() -> int:
         "final_q_rad": None if final_q is None else [float(v) for v in final_q],
         "target_q_rad": target_q,
     }
+    attach_pendulum_summary(summary)  # encoder block / "not available (<reason>)" in the printed record
     print(json.dumps(summary, indent=2))
     return 0 if summary["ok"] else 1
 

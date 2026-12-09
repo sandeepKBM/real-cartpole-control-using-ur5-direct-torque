@@ -129,4 +129,8 @@ def write_refusal_summary(output_dir: Path | None, summary: Mapping[str, Any]) -
         return
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    (output_dir / "summary.json").write_text(json.dumps(dict(summary), indent=2), encoding="utf-8")
+    out = dict(summary)
+    from .pendulum_sidecar import attach_pendulum_summary  # local: startup.py is imported very early
+
+    attach_pendulum_summary(out, output_dir)  # encoder block / "not available (<reason>)"
+    (output_dir / "summary.json").write_text(json.dumps(out, indent=2), encoding="utf-8")

@@ -17,6 +17,12 @@ from controller_core.safety import ImpedanceSafetyConfig, ImpedanceSafetyMonitor
 
 from .line_frame_start import refuse_line_frame
 from .link import RTDELinkError, RTDEStateError, UR5eState, _load_rtde_classes
+from .pendulum_sidecar import (
+    PendulumHold,
+    add_pendulum_trace_fields,
+    attach_pendulum_summary,
+    current_pendulum_reading,
+)
 from .poses import HEIGHT_ALPHA_0_5_CLEARANCE_Q
 from .safety import (
     read_robot_safety_status,
@@ -116,6 +122,7 @@ def _read_state_from_receive(receive: Any) -> UR5eState:
         host_stamp_ns=host_stamp_ns,
         robot_timestamp_s=robot_timestamp_s,
         safety_status=safety_status,
+        pendulum=current_pendulum_reading(),  # same read as q/qd; None when no encoder (logging only)
     )
 
 
@@ -222,8 +229,15 @@ def run_urscript_x_transport(
         UR5eSafetyLimits(), safety_section_from_config(config_path)
     )
 
-    control = control_cls(robot_ip, 500.0)
-    receive = receive_cls(robot_ip, 500.0)
+    # Pendulum sidecar BEFORE any RTDE object exists (`require` refuses here); released in the finally below.
+    pendulum_hold = PendulumHold()
+    pendulum_hold._pendulum_start(RTDELinkError)
+    try:
+        control = control_cls(robot_ip, 500.0)
+        receive = receive_cls(robot_ip, 500.0)
+    except BaseException:
+        pendulum_hold._pendulum_stop()
+        raise
 
     trace_rows: list[dict[str, Any]] = []
     termination_reason = "duration_complete"
@@ -387,13 +401,16 @@ def run_urscript_x_transport(
                     return
                 elapsed = time.monotonic() - t0
                 trace_rows.append(
-                    {
-                        "time_s": elapsed,
-                        "q": st.q.tolist(),
-                        "qd": st.qd.tolist(),
-                        "tcp_pose": st.tcp_pose.tolist(),
-                        "achieved_x_delta_m": float(st.tcp_pose[transport_axis_index] - x0),
-                    }
+                    add_pendulum_trace_fields(
+                        {
+                            "time_s": elapsed,
+                            "q": st.q.tolist(),
+                            "qd": st.qd.tolist(),
+                            "tcp_pose": st.tcp_pose.tolist(),
+                            "achieved_x_delta_m": float(st.tcp_pose[transport_axis_index] - x0),
+                        },
+                        st,
+                    )
                 )
                 robot_state = {
                     "q": st.q,
@@ -515,6 +532,7 @@ def run_urscript_x_transport(
                 obj.disconnect()
             except Exception:
                 pass
+        pendulum_hold._pendulum_stop()
 
     final_state = trace_rows[-1] if trace_rows else {}
     achieved = float(final_state.get("achieved_x_delta_m", 0.0)) if final_state else 0.0
@@ -534,6 +552,7 @@ def run_urscript_x_transport(
         "success": termination_reason == "duration_complete" and not monitor_fault,
         **guard_profile_summary(safety_cfg, trace_rows),
     }
+    attach_pendulum_summary(summary, output_dir)  # encoder block (+ pendulum_encoder.jsonl) or "not available"
     if output_dir is not None:
         if trace_rows:
             trace_path = output_dir / "supervisor_trace.jsonl"

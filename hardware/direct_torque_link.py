@@ -17,6 +17,7 @@ import numpy as np
 from controller_core.kinematics_utils import rotvec_to_quat_wxyz
 
 from .link import RTDELinkError, RTDEStateError, UR5eState, _load_rtde_classes
+from .pendulum_sidecar import PendulumLinkMixin
 from .safety import ConnectionHealth, UR5eSafetyLimits, read_robot_safety_status
 
 #: Joint deceleration [rad/s^2] of the stopJ in ``safe_stop`` (user ruling 2026-12-08: 10 rad/s^2).
@@ -35,7 +36,7 @@ def _reshape_square_matrix(flat: Any, *, name: str) -> np.ndarray:
     return arr.reshape(n, n)
 
 
-class UR5eDirectTorqueLink:
+class UR5eDirectTorqueLink(PendulumLinkMixin):
     """Receive + direct-torque control over RTDE."""
 
     def __init__(
@@ -65,6 +66,15 @@ class UR5eDirectTorqueLink:
         self.stopj_failure: str | None = None
 
     def connect(self, *, with_control: bool = True) -> None:
+        """Start the pendulum sidecar (before any RTDE object; ``require`` refuses here), then open RTDE."""
+        self._pendulum_start(RTDELinkError)
+        try:
+            self._connect_rtde(with_control=with_control)
+        except BaseException:
+            self._pendulum_stop()
+            raise
+
+    def _connect_rtde(self, *, with_control: bool = True) -> None:
         """Open the receive socket, and the control socket too if
         ``with_control`` (default True, matching every existing call site's
         prior unconditional behavior exactly). Set ``with_control=False`` for
@@ -136,6 +146,7 @@ class UR5eDirectTorqueLink:
             host_stamp_ns=host_stamp_ns,
             robot_timestamp_s=robot_timestamp_s,
             safety_status=safety_status,
+            pendulum=self._pendulum_reading(),
         )
         self.health.record_success(host_stamp_ns)
         return state
@@ -221,7 +232,7 @@ class UR5eDirectTorqueLink:
             ee_quat = line_frame.quat_to_line(ee_quat)
             jacobian = line_frame.jacobian_to_line(jacobian)
         twist = jacobian @ qd
-        return {
+        state_dict = {
             "time": float(time_s),
             "q": q,
             "qd": qd,
@@ -237,6 +248,12 @@ class UR5eDirectTorqueLink:
             "transport_axis_index": int(transport_axis_index),
             "dt_s": float(dt_s) if dt_s is not None else None,
         }
+        # Pendulum encoder, captured at the same read as q/qd. Added ONLY when the link state carries one, so
+        # a run without an encoder gets a byte-identical dict. as_*_robot_state() whitelists keys: logging only.
+        pendulum = getattr(link_state, "pendulum", None)
+        if pendulum is not None:
+            state_dict["pendulum_encoder"] = pendulum.trace_fields()
+        return state_dict
 
     def build_robot_state(
         self,
@@ -310,6 +327,7 @@ class UR5eDirectTorqueLink:
         self.disconnect()
 
     def disconnect(self) -> None:
+        self._pendulum_stop()
         for attr in ("_control", "_receive"):
             obj = getattr(self, attr)
             if obj is not None:

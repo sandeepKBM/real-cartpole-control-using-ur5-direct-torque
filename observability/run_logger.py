@@ -332,7 +332,20 @@ class RunRecord:
     tube_advisory_first_reason: str | None = None
     tube_advisory_first_time_s: float | None = None
     workspace_min_clearance_m: float | None = None
+    # pendulum encoder (hardware.pendulum_sidecar / sim hinge): None = the summary has no such block
+    pendulum_encoder_available: bool | None = None
+    pendulum_encoder_note: str | None = None
     extra: dict[str, Any] = field(default_factory=dict)
+
+
+def _pendulum_encoder_record_fields(summary: Mapping[str, Any]) -> dict[str, Any]:
+    block = summary.get("pendulum_encoder")
+    if not isinstance(block, Mapping):
+        return {}
+    return {
+        "pendulum_encoder_available": bool(block.get("available")),
+        "pendulum_encoder_note": str(block.get("message") or block.get("reason") or "") or None,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -479,6 +492,7 @@ class RunLogger:
             ),
             tube_advisory_first_time_s=_as_float_or_none(summary.get("tube_advisory_first_time_s")),
             workspace_min_clearance_m=_as_float_or_none(summary.get("workspace_min_clearance_m")),
+            **_pendulum_encoder_record_fields(summary),
         )
         return record
 

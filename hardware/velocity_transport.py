@@ -37,6 +37,7 @@ from simulation.ur5e_mujoco_torque import x_profile_target
 from transport_metrics import compute_valid_move_hold_metrics, summarize_move_hold_trace
 
 from .link import RTDEStateError, UR5eLink
+from .pendulum_sidecar import add_pendulum_trace_fields, attach_pendulum_summary
 from .startup import (
     StartupClockError,
     startup_refusal_summary,
@@ -369,6 +370,7 @@ def run_x_transport_velocity(
                 row["xd_send_base"] = np.asarray(xd_send, dtype=np.float64).tolist()
             row["x_error"] = float(target_x - tcp[0])
             row["orientation_error_norm"] = float(np.linalg.norm(tcp[3:] - start_pose[3:]))
+            add_pendulum_trace_fields(row, link_state)  # encoder captured at the same read as q/qd (logging only)
             trace_rows.append(row)
             steps += 1
             t_s += dt_s
@@ -437,6 +439,7 @@ def run_x_transport_velocity(
         and termination_reason == "duration_complete"
     )
 
+    attach_pendulum_summary(summary, output_dir)  # encoder block (+ pendulum_encoder.jsonl) or "not available"
     trace_path = None
     if output_dir is not None:
         output_dir.mkdir(parents=True, exist_ok=True)

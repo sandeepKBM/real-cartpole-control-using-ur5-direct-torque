@@ -232,13 +232,15 @@ def main(argv=None) -> int:
 
     from hardware.direct_torque_link import UR5eDirectTorqueLink  # noqa: E402
     from hardware.link import RTDELinkError  # noqa: E402
-    from hardware.pendulum_encoder import PendulumEncoderReader  # noqa: E402  (WP-A)
+    from hardware.pendulum_sidecar import configure_sidecar  # noqa: E402
 
     output_dir = args.output_dir or (
         REPO_ROOT / "outputs" / "real_pendulum" / f"{stage}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
     )
     link = UR5eDirectTorqueLink(robot_ip, frequency_hz=config.frequency_hz)
-    sensor = PendulumEncoderReader(port=args.encoder_port)
+    # The cart-pole loop NEEDS the encoder: `require` refuses (from link.connect, before RTDE) if it is missing.
+    # The link starts the shared reader; this sensor is a view of that SAME reader (the port opens once).
+    sensor = configure_sidecar(mode="require", port=args.encoder_port).sensor()
     try:
         # SIGTERM/SIGHUP raise inside the loop so its finally runs (zero torque, stop, sensor close).
         with termination_signal_handlers():

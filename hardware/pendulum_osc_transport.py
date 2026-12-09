@@ -55,6 +55,7 @@ from controller_core.x_axis_cartesian_impedance import (
     CartesianImpedanceConfig,
     XAxisCartesianImpedanceController,
 )
+from hardware.pendulum_sidecar import attach_pendulum_summary
 from observability.run_logger import RunLogger
 
 from .joint_accel_estimator import JointAccelEstimator
@@ -1542,8 +1543,9 @@ def run_pendulum_osc(
     if phases is not None:
         summary["latency_phases"] = phases.summary()
 
-    trace_path = None
     out_dir = None if output_dir is None else Path(output_dir)
+    attach_pendulum_summary(summary, out_dir)  # shared sidecar block (+ pendulum_encoder.jsonl); osc guards unchanged
+    trace_path = None
     if out_dir is not None:
         out_dir.mkdir(parents=True, exist_ok=True)
         trace_path = out_dir / "trace.jsonl"

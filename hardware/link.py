@@ -24,6 +24,7 @@ from typing import Any, Callable
 
 import numpy as np
 
+from .pendulum_sidecar import PendulumLinkMixin
 from .safety import ConnectionHealth, UR5eSafetyLimits, read_robot_safety_status
 
 
@@ -76,9 +77,12 @@ class UR5eState:
     host_stamp_ns: int
     robot_timestamp_s: float | None
     safety_status: int | None
+    #: Latest pendulum-encoder reading captured at this same read (``hardware.pendulum_sidecar.PendulumReading``),
+    #: or None (no encoder / no sample yet). Logging only: never a controller or guard input.
+    pendulum: Any = None
 
 
-class UR5eLink:
+class UR5eLink(PendulumLinkMixin):
     """Thin, honest wrapper around one RTDE connection to a real UR5e.
 
     ``control_factory``/``receive_factory`` let tests inject fake RTDE
@@ -114,6 +118,15 @@ class UR5eLink:
         return self._control is not None
 
     def connect(self, *, with_control: bool) -> None:
+        """Start the pendulum sidecar (before any RTDE object; ``require`` refuses here), then open RTDE."""
+        self._pendulum_start(RTDELinkError)
+        try:
+            self._connect_rtde(with_control=with_control)
+        except BaseException:
+            self._pendulum_stop()
+            raise
+
+    def _connect_rtde(self, *, with_control: bool) -> None:
         """Open the receive socket, and the control socket too if
         ``with_control`` -- the receive-only default from the previous lane
         is preserved: nothing here ever opens control unless explicitly
@@ -212,6 +225,7 @@ class UR5eLink:
             host_stamp_ns=host_stamp_ns,
             robot_timestamp_s=robot_timestamp_s,
             safety_status=safety_status,
+            pendulum=self._pendulum_reading(),
         )
         self.health.record_success(host_stamp_ns)
         return state
@@ -349,6 +363,7 @@ class UR5eLink:
         self.disconnect()
 
     def disconnect(self) -> None:
+        self._pendulum_stop()
         for attr in ("_control", "_receive"):
             obj = getattr(self, attr)
             if obj is not None:

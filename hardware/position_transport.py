@@ -24,6 +24,7 @@ from transport_metrics import compute_valid_move_hold_metrics, summarize_move_ho
 from .line_frame_start import refuse_line_frame
 from .direct_torque_link import UR5eDirectTorqueLink
 from .link import RTDEStateError, UR5eLink
+from .pendulum_sidecar import add_pendulum_trace_fields, attach_pendulum_summary
 from .startup import (
     StartupClockError,
     startup_refusal_summary,
@@ -373,6 +374,7 @@ def run_x_transport_position(
             row["ee_quat"] = rotvec_to_quat_wxyz(tcp[3:6]).tolist()
             row["x_error"] = float(target_x - tcp[transport_axis_index])
             row["orientation_error_norm"] = float(np.linalg.norm(tcp[3:] - start_pose[3:]))
+            add_pendulum_trace_fields(row, link_state)  # encoder captured at the same read as q/qd (logging only)
             if controller is not None and local_dyn is not None:
                 robot_state = _robot_state_from_link(
                     link_state,
@@ -455,6 +457,7 @@ def run_x_transport_position(
         and termination_reason == "duration_complete"
     )
 
+    attach_pendulum_summary(summary, output_dir)  # encoder block (+ pendulum_encoder.jsonl) or "not available"
     trace_path = None
     if output_dir is not None:
         output_dir.mkdir(parents=True, exist_ok=True)
