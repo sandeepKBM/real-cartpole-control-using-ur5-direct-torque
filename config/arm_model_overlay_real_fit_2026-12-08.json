@@ -1,0 +1,39 @@
+{
+  "name": "arm_fit_real_2026-12-08",
+  "frictionloss_scale": {
+    "shoulder_pan_joint": 1.9917758423379406,
+    "shoulder_lift_joint": 1.1040203818902423,
+    "elbow_joint": 0.9682345039570519,
+    "wrist_1_joint": 2.5030313323330193
+  },
+  "damping_scale": {
+    "shoulder_pan_joint": 4.390722386287054,
+    "shoulder_lift_joint": 5.803104254398769,
+    "elbow_joint": 0.2970561885923494,
+    "wrist_1_joint": 1.4214327214992128
+  },
+  "armature_add": {
+    "shoulder_lift_joint": 2.9535253803611035,
+    "elbow_joint": 1.4133735639126805
+  },
+  "actuation_delay_steps": 0,
+  "provenance": {
+    "fit_runs": [
+      "shake1",
+      "F1_m20",
+      "F4_p30",
+      "L1b_minus20"
+    ],
+    "holdout_runs": [
+      "shake2",
+      "shake2_run1",
+      "F2_p20",
+      "F3_m30"
+    ],
+    "source": "tools/diagnostics/fit_arm_sim_to_real.py",
+    "seed": 0,
+    "popsize": 15,
+    "maxiter": 100,
+    "git_head": "5e719316ba4d752cc6d4d76b8ad1150dd61ff1be"
+  }
+}

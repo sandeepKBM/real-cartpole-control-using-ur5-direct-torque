@@ -55,6 +55,7 @@ from simulation.ur5e_mujoco_torque import (  # noqa: E402
     x_profile_accel,
     x_profile_target,
 )
+from simulation.arm_model_overlay import apply_overlay as apply_arm_model_overlay, load_overlay as load_arm_model_overlay  # noqa: E402
 from simulation.real_arm_noise import (  # noqa: E402
     RealArmNoise, episode_from_spec, graft_observation, make_fk, noise_spec_from_args,
 )
@@ -191,6 +192,19 @@ def parse_args() -> argparse.Namespace:
         help="Scale the per-joint torque limits before clipping. Default is 1.0.",
     )
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument(
+        "--arm-model-overlay",
+        type=Path,
+        default=None,
+        help=(
+            "SIM ONLY, default off (byte-identical). JSON overlay (simulation/arm_model_overlay.py) applied to the "
+            "PLANT after load: per-joint frictionloss/damping scales, per-joint armature ADD, and a pure controller-"
+            "torque actuation delay. Allowed together with controller.line_frame (none of it touches FK); the "
+            "FK-perturbing --noise-level proxy is still refused with the line frame. Extra armature is NOT seen by the "
+            "controller (it keeps the nominal mass matrix). A non-zero overlay delay must not be combined with a "
+            "different --actuation-delay-steps."
+        ),
+    )
     p.add_argument(
         "--actuation-delay-steps",
         type=int,
@@ -947,6 +961,16 @@ def run() -> int:
             model.dof_frictionloss[:6] = (model.dof_frictionloss[:6] * float(noise_ep.friction_scale)
                                           * np.asarray(noise_ep.friction_scale_joints, float))
             model.dof_damping[:6] = model.dof_damping[:6] * np.asarray(noise_ep.damping_scale_joints, float)
+        arm_overlay = None
+        arm_overlay_record = None
+        nominal_mass_model = None
+        nominal_mass_data = None
+        if args.arm_model_overlay is not None:
+            arm_overlay = load_arm_model_overlay(_resolve_path(args.arm_model_overlay))
+            arm_overlay_record = apply_arm_model_overlay(model, arm_overlay)
+            if arm_overlay.needs_nominal_mass():
+                nominal_mass_model = load_model(scene_xml)[0]
+                nominal_mass_data = mujoco.MjData(nominal_mass_model)
         # Reused by every build_mujoco_state()/build_initial_state_and_adapter()
         # call below with gravity_compensation active, instead of letting
         # compute_gravity_torque allocate a brand new mujoco.MjData (plus a
@@ -974,6 +998,8 @@ def run() -> int:
             "actuator_names": [mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_ACTUATOR, aid) for aid in actuator_ids],
         }
     )
+    if arm_overlay_record is not None:
+        summary["arm_model_overlay"] = arm_overlay_record
     summary["source_validation"] = validate_ur5e_torque_xml_source_tree(scene_xml)
     summary["compiled_model_diagnostics"] = get_compiled_ur5e_torque_model_diagnostics(model, site_name="attachment_site")
     summary["true_torque_verified"] = True
@@ -1051,8 +1077,15 @@ def run() -> int:
         torque_limit_scale=float(args.torque_limit_scale),
         gravity_scratch_data=gravity_scratch,
         allow_line_frame=True,
+        mass_model=nominal_mass_model,
+        mass_scratch_data=nominal_mass_data,
     )
     adapter.actuation_delay_steps = max(int(args.actuation_delay_steps), 0)
+    if arm_overlay is not None and arm_overlay.actuation_delay_steps > 0:
+        if adapter.actuation_delay_steps not in (0, arm_overlay.actuation_delay_steps):
+            raise SystemExit("--actuation-delay-steps conflicts with the arm-model overlay's actuation_delay_steps")
+        adapter.actuation_delay_steps = int(arm_overlay.actuation_delay_steps)
+        summary["actuation_delay_steps"] = int(adapter.actuation_delay_steps)
     if adapter.line_frame is not None:
         summary["line_frame"] = adapter.line_frame_record
         if noise_spec is not None:
@@ -1208,6 +1241,8 @@ def run() -> int:
                 gravity_compensation=bool(gravity_mode == "gravity_comp"),
                 gravity_scratch_data=gravity_scratch,
                 line_frame=adapter.line_frame,
+                mass_model=nominal_mass_model,
+                mass_scratch_data=nominal_mass_data,
             )
 
             # Sensor-noise proxy (default off = identical to pre_state): the

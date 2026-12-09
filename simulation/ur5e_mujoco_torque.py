@@ -537,7 +537,13 @@ def build_mujoco_state(
     gravity_scratch_data: mujoco.MjData | None = None,
     gravity_model: mujoco.MjModel | None = None,
     line_frame: Any = None,
+    mass_model: mujoco.MjModel | None = None,
+    mass_scratch_data: mujoco.MjData | None = None,
 ) -> MujocoUR5eState:
+    # ``mass_model`` (default None = historical): take the controller-facing joint-space mass matrix from THIS
+    # model (a NOMINAL copy of the plant) evaluated at the plant's current qpos, instead of from ``model``. Used
+    # by simulation.arm_model_overlay when extra armature is added to the plant only (the real controller's
+    # mass matrix is a nominal local model). ``mass_scratch_data`` (optional) is a reusable MjData of ``mass_model``.
     # ``line_frame`` (default None = historical): a ``controller_core.line_frame.LineFrame``; the
     # Cartesian parts of the state are then expressed in it (targets are the caller's, in the same frame).
     # ``gravity_model`` (default None = historical): evaluate the gravity feedforward on THIS model
@@ -585,7 +591,13 @@ def build_mujoco_state(
         if gravity_compensation
         else None
     )
-    mass_full = expand_mass_matrix(model, data)
+    if mass_model is None:
+        mass_full = expand_mass_matrix(model, data)
+    else:
+        _md = mass_scratch_data if mass_scratch_data is not None else mujoco.MjData(mass_model)
+        _md.qpos[:] = data.qpos
+        mujoco.mj_forward(mass_model, _md)
+        mass_full = expand_mass_matrix(mass_model, _md)
     mass_matrix = mass_full[:6, :6].copy()
     return MujocoUR5eState(
         time_s=float(time_s),
@@ -1404,6 +1416,8 @@ def build_initial_state_and_adapter(
     gravity_model: mujoco.MjModel | None = None,
     allow_line_frame: bool = False,
     time_varying_target: bool = False,
+    mass_model: mujoco.MjModel | None = None,
+    mass_scratch_data: mujoco.MjData | None = None,
 ) -> tuple["MujocoUR5eState", "MujocoUR5eTorqueAdapter"]:
     # ``allow_line_frame`` is an explicit opt-in: a caller that builds its own later states with
     # build_mujoco_state() must pass ``line_frame=adapter.line_frame`` there too, else its states would
@@ -1469,6 +1483,8 @@ def build_initial_state_and_adapter(
         gravity_scratch_data=gravity_scratch_data,
         gravity_model=gravity_model,
         line_frame=line_frame,
+        mass_model=mass_model,
+        mass_scratch_data=mass_scratch_data,
     )
     # jacobian_fn is built unconditionally (one scratch MjData; nothing is
     # evaluated unless manipulability_cbf is actually on) so that enabling the
