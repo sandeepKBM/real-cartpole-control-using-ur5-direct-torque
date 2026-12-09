@@ -284,6 +284,7 @@ def test_position_loader_reads_guard_keys():
 CYLINDER_GOAL1_CONFIGS = {
     "ur5e_real_pendulum_goal1_osc_tuned_v3n.yaml",
     "ur5e_real_pendulum_goal1_osc_tuned_v3n_linefrm.yaml",
+    "ur5e_real_pendulum_goal1_osc_tuned_v3n_linefrm_wristtask.yaml",
     "ur5e_real_pendulum_goal1_osc_tuned_v3n_lambdablock.yaml",
     "ur5e_real_pendulum_goal1_osc_tuned_v3n_lambdablock_proj.yaml",
     "ur5e_real_pendulum_goal1_osc_tuned_v3n_lambdablock_rescaled.yaml",
