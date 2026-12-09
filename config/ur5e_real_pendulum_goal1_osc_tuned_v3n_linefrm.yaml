@@ -5,8 +5,11 @@
 # volume checks stay in the base frame.
 # Gains and limits are copied from the source file. Sim check at Goal 1 with the line frame, +-20 cm, 1.5 s move, friction x1 and
 # x3: travel -19.1 / +18.1 cm (x1), sideways <= 2.3 mm, pan <= 0.3 deg, tool pitch ~11 deg.
-# The cart-pole stages (hardware/pendulum_osc_transport.py) REFUSE this file: the pendulum parameters (LQR, swing-up, damp)
-# assume base X and must be re-derived for line X first. It is for torque X-transport only.
+# Cart-pole stages: the pendulum law (LQR, swing-up, damp) keeps its base-X parameters and runs along line X through
+# k = c_ref,eff / c_L,eff, identified before connecting by a closed-loop sim (simulation/line_transform_model.py;
+# hinge held, 6 cm sinusoid at the pendulum's natural frequency). Goal 1: k = -0.811 (static pure translation -0.702).
+# Sim check, Goal 1 cascade with real-arm noise, 100 worlds per arm: line frame hold 100/100 vs base X 97/100,
+# travel max 0.126 m, no guard trips.
 #
 # Header of the source file follows.
 # Goal 1 real cart-pole OSC, tuned v3n (NOISE-AWARE catch), 2026-12-04: derived from ur5e_real_pendulum_goal1_osc_tuned_v2_modelrate.yaml.

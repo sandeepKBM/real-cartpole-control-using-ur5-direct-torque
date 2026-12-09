@@ -262,12 +262,21 @@ class _RecordingLink:
         raise AssertionError(f"link.{name} touched before the line-frame refusal")
 
 
-@pytest.mark.parametrize("stage", ["r0_receive", "r1_shadow", "r2_damp", "r3_catch", "r3_flip_hold"])
-def test_pendulum_stages_refuse_the_line_frame_before_any_connection(tmp_path, stage):
+@pytest.mark.parametrize("stage", ["r1_shadow", "r2_damp", "r3_catch", "r3_flip_hold"])
+def test_pendulum_stages_accept_the_line_frame_but_refuse_before_any_connection_without_a_bundle_pose(tmp_path, stage):
+    """The line frame is ACCEPTED (identification, tests/hardware/test_pendulum_line_identification.py); a
+    bundle without arm_q (the pose the law was fitted at) is still refused before the link is touched."""
     assert yaml.safe_load(V3N_LF.read_text())["controller"]["line_frame"] == {"enabled": True, "heading": "start_reach"}
-    with pytest.raises(ValueError, match="pendulum parameters .* must be re-derived for line X first"):
-        pot.run_pendulum_osc(_RecordingLink(), _RecordingLink(), stage=stage, config_path=V3N_LF, duration_s=1.0, motion_opt_in=True,
-                             output_dir=tmp_path)
+    from controller_core.cartpole.real_contracts import PendulumCalibration
+
+    cal = PendulumCalibration(zero_counts=0, sign=1, hanging_angle_sim=0.0, inverted_angle_sim=math.pi, asset="realrod",
+                              arm_q=list(GOAL1_Q), source="test", omega_measured_radps=10.8334)
+    with pytest.raises(ValueError, match="params bundle's arm_q"):
+        pot.run_pendulum_osc(_RecordingLink(), _RecordingLink(), stage=stage, config_path=V3N_LF, duration_s=1.0,
+                             motion_opt_in=True, output_dir=tmp_path, calibration=cal,
+                             cascade_factory=lambda mode: object(), estimator=object(),
+                             params_bundle={"constants": {"omega": 10.8334}, "flip_hold_validated_robust": True},
+                             expected_payload_kg=0.5)
 
 
 def test_pendulum_stage_still_validates_a_malformed_line_frame_section_first(tmp_path):

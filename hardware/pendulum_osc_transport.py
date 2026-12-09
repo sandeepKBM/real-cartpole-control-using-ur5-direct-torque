@@ -853,6 +853,7 @@ def run_pendulum_osc(
     expected_payload_kg: Optional[float] = None,
     payload_unverifiable_ok: bool = False,
     tcp_offset_in_flange_m=None,
+    line_transform_provider: Optional[Callable[[np.ndarray, float], Any]] = None,
 ) -> PendulumOscResult:
     if stage not in STAGES:
         raise ValueError(f"stage must be one of {STAGES}; got {stage!r}")
@@ -873,16 +874,8 @@ def run_pendulum_osc(
     # derived from the measured start q below. transport_axis 0 then means LINE X.
     line_frame_section = line_frame_section_from_cfg(config.raw)
     _, _lf_probe_record = line_frame_from_section(line_frame_section, (0.0, 1.0, 0.0), (1.0, 0.0))  # raises on a bad section
-    if _lf_probe_record["enabled"]:
-        # The cart->pole coupling flips sign between base X and line X (measure_pivot_coupling, realrod,
-        # Goal 1: base X c0=-0.001993, line X c0=+0.002840) and the LQR / swing-up / damp parameters
-        # and cartpole/real_contracts.py assume base X. The wiring below is therefore unreachable.
-        raise ValueError(
-            f"controller.line_frame is enabled in {config_path} but the pendulum stages refuse it: the "
-            "pendulum parameters (LQR, swing-up, damp) must be re-derived for line X first; "
-            "refusing before any connection"
-        )
     line_frame = None
+    line_transform = None
     line_frame_record = line_frame_from_section(None)[1]
     lf_kw: dict[str, Any] = {}
     payload_expected = check_motion_prerequisites(
@@ -942,6 +935,45 @@ def run_pendulum_osc(
         except Exception as exc:  # noqa: BLE001 - diagnostic only
             print(f"[pendulum_osc] WARNING: residual observer disabled ({exc!r})", flush=True)
             residual_dynamics = residual_est = None
+
+    # ---- line frame: identify the cart->pole transform BEFORE any connection --------------------------
+    # k = Re(c_ref,eff / c_L,eff): c_ref = base-X coupling at the pose the LAW WAS FITTED AT (the params
+    # bundle's arm_q), c_L = line X at the start pose. Run offline in the sim at pendulum.arm_q (which must
+    # match the bundle's arm_q); after connecting, the measured q is pose-checked against that same arm_q
+    # (POSE_TOL_RAD) and the measured line heading against the identified one, so the identified k belongs to
+    # the pose the run actually starts at. Nothing here connects to anything. r0_receive needs no k.
+    identified_heading_rad: Optional[float] = None
+    if _lf_probe_record["enabled"] and needs_control_law:
+        bundle_q = None if params_bundle is None else params_bundle.get("arm_q")
+        if bundle_q is None:
+            raise ValueError("line frame needs the params bundle's arm_q (the pose the law was fitted at); "
+                             "refusing before any connection")
+        bundle_q = np.asarray(bundle_q, dtype=np.float64).reshape(-1)
+        if bundle_q.shape[0] != 6 or float(np.max(np.abs(bundle_q - config.arm_q))) > POSE_TOL_RAD:
+            raise ValueError(
+                f"line frame: config pendulum.arm_q differs from the params bundle's arm_q by "
+                f"{float(np.max(np.abs(bundle_q - config.arm_q))):.4f} rad (> {POSE_TOL_RAD}); the law was fitted "
+                "at the bundle pose; refusing before any connection")
+        if line_transform_provider is None:
+            def line_transform_provider(q, heading_rad, _cfg=Path(config_path), _bq=bundle_q,
+                                        _w=(params_bundle.get("constants") or {}).get("omega"),
+                                        _asset=None if calibration is None else calibration.asset):
+                from simulation.line_transform_model import identify_line_transform_at_start
+                return identify_line_transform_at_start(q, heading_rad, config_path=_cfg, ref_arm_q=_bq,
+                                                        omega=None if _w is None else float(_w), asset=_asset)
+        _q_id = np.asarray(config.arm_q, dtype=np.float64)
+        _pose_id = np.concatenate([np.asarray(fk_fn(_q_id), dtype=np.float64).reshape(3), np.zeros(3)])
+        _frame_id, _ = resolve_line_frame(line_frame_section, _q_id, _pose_id, dyn=local_dynamics)
+        identified_heading_rad = float(_frame_id.heading_rad)
+        print("[pendulum_osc] identifying the line-frame cart-pole transform in the sim (offline, no connection)...",
+              flush=True)
+        line_transform = line_transform_provider(_q_id, identified_heading_rad)
+        print(f"[pendulum_osc] {line_transform.describe()}", flush=True)
+        if getattr(line_transform, "heading_rad", None) is not None:   # the heading k was identified at
+            identified_heading_rad = float(line_transform.heading_rad)
+        from controller_core.cartpole.line_transform import LineFrameLaw
+
+        cascade = LineFrameLaw(cascade, line_transform)
 
     safety = ImpedanceSafetyMonitor(envelope.safety_cfg)
     move_monitor = CartesianMoveMonitor(envelope.move_limits)
@@ -1026,6 +1058,14 @@ def run_pendulum_osc(
             line_frame_section, fresh.q, fresh.tcp_pose, dyn=local_dynamics
         )
         lf_kw = {} if line_frame is None else {"line_frame": line_frame}
+        if line_frame is not None and needs_control_law and identified_heading_rad is not None:
+            # the identified k belongs to the identified heading; refuse a start pose whose line heading moved
+            _dh = math.degrees(abs((float(line_frame.heading_rad) - identified_heading_rad + math.pi) % (2 * math.pi)
+                                   - math.pi))
+            if _dh > 2.0:
+                raise ValueError(f"line heading at the measured start q ({math.degrees(line_frame.heading_rad):.2f} deg) "
+                                 f"differs by {_dh:.2f} deg from the heading the transform was identified at "
+                                 f"({math.degrees(identified_heading_rad):.2f} deg); refusing")
         if ws_volume is not None:
             theta_now, _ = feed.theta_thetadot()
             ws_start_set = ws_model.point_set(fresh.q, theta_now)
@@ -1472,6 +1512,7 @@ def run_pendulum_osc(
         "max_abs_y_drift_m": float(np.max(np.abs(tcp_arr[:, 1] - drift_ref[1]))) if qd_arr.size else 0.0,
         "max_abs_z_drift_m": float(np.max(np.abs(tcp_arr[:, 2] - drift_ref[2]))) if qd_arr.size else 0.0,
         "line_frame": line_frame_record,
+        "line_transform": None if line_transform is None else line_transform.record(),
         "max_abs_orientation_error_rad": float(
             max([r.get("orientation_error_norm") or 0.0 for r in trace_rows] or [0.0])
         ),

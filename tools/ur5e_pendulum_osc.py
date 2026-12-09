@@ -131,6 +131,14 @@ def describe_plan(stage: str, config, envelope, duration_s: float, robot_ip: str
             "run start; the controller, drift guards and drive travel use line axes; the workspace volume "
             "points and lab planes stay in the base frame."
         )
+        lines.append(
+            "  CART-POLE LAW TRANSFORM (line X): x_law = x_L/k, v_law = v_L/k, a_L = k*a_cmd with "
+            "k = Re(c_ref,eff / c_L,eff) IDENTIFIED in a closed-loop sim (base X at the params bundle's arm_q = the pose "
+            "the law was fitted at, line X at pendulum.arm_q; 0.06 m sinusoid at the bundle omega; about -0.87 at "
+            "Goal 1; refused if |k| > 1, wrong sign / phase, or far from the static c_X/c_L). It runs at the START of "
+            "the run, BEFORE any connection (about 15-30 s, offline) and is recorded as line_transform in summary.json. "
+            "NOT run by --dry-run or r0_receive."
+        )
     lines += [
         f"  guard profile: {sc.guard_profile}",
         f"  guards [{mode}]:",

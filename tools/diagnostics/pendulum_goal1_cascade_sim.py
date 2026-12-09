@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import copy
+import dataclasses
 import json
 import math
 import os
@@ -567,7 +568,7 @@ class SimRateGuard:
     rate / integrity guards stop the rollout; tube checks are advisories under the workspace
     profile, exactly as on the real arm."""
 
-    def __init__(self, limits, *, state0, hard: bool = True):
+    def __init__(self, limits, *, state0, hard: bool = True, line_frame=None):
         import types
         import hardware.safety as hs
         self._hs = hs
@@ -575,6 +576,9 @@ class SimRateGuard:
         self._fake = types.SimpleNamespace(monotonic_ns=lambda: self._clock["ns"])
         self.hard = bool(hard)
         self.limits = limits
+        # Line frame (opt-in): the monitor's tcp_pose / Jacobian are line-frame, but the workspace volume
+        # (cylinder heading aside) is checked on BASE-frame points, as the real loops do.
+        self.line_frame = line_frame
         self.n_checks = 0
         self.first_trip = None
         self.max = {"tcp_speed_mps": 0.0, "tcp_accel_mps2": 0.0, "qd_hf_rms_radps": 0.0,
@@ -592,7 +596,9 @@ class SimRateGuard:
         # loop does before its first command; no-op for plane volumes.
         vol = getattr(limits, "workspace_volume", None)
         if vol is not None:
-            anchor_volume_from_points(vol, {"tcp": np.asarray(state0.ee_pos, float)}, force=True)
+            _p0 = state0.ee_pos_base if (line_frame is not None and state0.ee_pos_base is not None) else state0.ee_pos
+            anchor_volume_from_points(vol, {"tcp": np.asarray(_p0, float)}, force=True,
+                                      heading_rad=None if line_frame is None else line_frame.heading_rad)
         self.pose0 = pose0
 
     @contextlib.contextmanager
@@ -620,7 +626,9 @@ class SimRateGuard:
                                tcp_pose=self._pose(state), target_tcp_pose=target,
                                orientation_error_rad=float(orientation_error_rad),
                                axis_target_moving=bool(abs(float(target_x_vel)) > 1e-9),
-                               dt_s=CONTROL_DT, jacobian=np.asarray(state.jacobian, float))
+                               dt_s=CONTROL_DT, jacobian=np.asarray(state.jacobian, float),
+                               **({} if self.line_frame is None or state.ee_pos_base is None else
+                                  {"workspace_points": {"tcp": np.asarray(state.ee_pos_base, float)}}))
         self.n_checks += 1
         for k in ("tcp_speed_mps", "tcp_accel_mps2", "qd_hf_rms_radps", "model_measured_mismatch_m"):
             v = d.details.get(k)
@@ -690,6 +698,21 @@ def run_goal1_cascade_sim(model, *, frictionloss_scale: float = 1.0, rod_scale: 
     if gff not in ("live", "nominal"):
         raise ValueError(f"gravity_feedforward_model must be 'live' or 'nominal'; got {gff!r}")
     nom_out = {} if gff == "nominal" else None
+    if kwargs.get("line_frame"):
+        # Line mode: the transform is IDENTIFIED (closed loop, nominal plant, no noise / delay) on the
+        # UNPERTURBED model, before perturbed_model() below changes friction / rod; cached per process.
+        # None -> identified, "static" -> pure translation, a LineTransform -> as given.
+        lt_sel = kwargs.get("line_transform")
+        if lt_sel is None:
+            from simulation.line_transform_model import (identify_effective_line_transform_cached,
+                                                         start_reach_heading_rad)
+            cc_ = kwargs.get("cascade_constants")
+            _model_arm_q = np.asarray(kwargs.get("arm_q", ARM_Q_W2NEG90), dtype=np.float64).reshape(6)
+            kwargs["line_transform"] = identify_effective_line_transform_cached(
+                model, _model_arm_q, kwargs["hanging_angle"], start_reach_heading_rad(model, _model_arm_q),
+                inverted_angle=kwargs["inverted_angle"], constants=kwargs["constants"],
+                config_path=kwargs.get("config_path", STOCK_CONFIG),
+                omega=None if cc_ is None else float(cc_["omega"]))
     nspec = kwargs.pop("noise", None)
     if nspec is not None:
         # Real-arm noise model (simulation/real_arm_noise.py), opt-in: ``noise`` is a spec dict
@@ -736,6 +759,7 @@ def _run_goal1_cascade_sim(
     rate_guard: dict | None = None, extra_metrics: bool = False,
     switch_hook=None, fall_abort_rad: float | None = None,
     noise_episode=None, observed_state_hook=None, gravity_model=None,
+    line_frame: bool = False, line_transform=None,
 ) -> dict:
     """``noise_episode`` (EpisodeParams from simulation/real_arm_noise.py, None = off = bit-identical):
     the cascade, the adapter's safety monitor and the production rate-guard replay read the CORRUPTED
@@ -765,6 +789,18 @@ def _run_goal1_cascade_sim(
     many catch candidates. ``fall_abort_rad``: end the rollout once |phi| from inverted exceeds
     it in the LQR phase (the real r3 stage aborts at ``fall_phi_rad``); such a rollout cannot be
     'held' anyway (held needs max|phi| <= max(hold_tol, entry)), so the outcome is unchanged.
+
+    ``line_frame`` (default False = bit-identical; explicit opt-in, passed to the adapter builder as
+    ``allow_line_frame``): the config must enable ``controller.line_frame``. Every cartesian quantity the
+    controller, the guards and the cascade read is then in the line frame (line X = the start reach
+    direction), and the law is wrapped in ``controller_core.cartpole.line_transform.LineFrameLaw`` with
+    ``k = c_X / c_L`` measured on the model at the start pose, so its fitted parameters are unchanged.
+    ``max_abs_x_dev_m`` / ``max_abs_y_dev_m`` / ``max_abs_z_dev_m`` are then line travel / sideways /
+    vertical. ``result["line_frame"]`` carries the transform record. Not combinable with
+    ``start["cart_vel_mps"]``. ``line_transform`` (only with ``line_frame``): a ``LineTransform`` instance
+    (used as given); ``run_goal1_cascade_sim`` resolves ``None`` (default) to the CLOSED-LOOP IDENTIFIED k at
+    the start pose (``simulation.line_transform_model.identify_effective_line_transform``, cached per
+    process) and ``"static"`` to the pure-translation ``k = c_X / c_L``.
 
     ``start``: optional {"phi_up_rad", "thetadot"} (catch_only: from inverted) or
     {"phi_sw_rad", "thetadot"} (damp: from hanging) hand-placed pendulum state.
@@ -850,7 +886,30 @@ def _run_goal1_cascade_sim(
         torque_limit_scale=1.0,
         gravity_feedforward_model="live" if gravity_model is None else "nominal",
         gravity_model=gravity_model,
-        gravity_scratch_data=None if gravity_model is None else mujoco.MjData(gravity_model))
+        gravity_scratch_data=None if gravity_model is None else mujoco.MjData(gravity_model),
+        allow_line_frame=bool(line_frame))
+    lf = adapter.line_frame
+    line_transform_arg, line_transform = line_transform, None
+    if line_frame:
+        if lf is None:
+            raise ValueError("line_frame=True but the config does not enable controller.line_frame")
+        if start_cart_vel is not None and float(start_cart_vel) != 0.0:
+            raise ValueError("line_frame=True is not combinable with start['cart_vel_mps']")
+        from simulation.line_transform_model import compute_line_transform
+        from controller_core.cartpole.line_transform import LineFrameLaw
+        if line_transform_arg is None or isinstance(line_transform_arg, str):
+            if line_transform_arg not in (None, "static"):
+                raise ValueError(f"line_transform must be a LineTransform, 'static' or None; got {line_transform_arg!r}")
+            line_transform = compute_line_transform(model, arm_q, hanging_angle, lf.heading_rad)
+        else:
+            line_transform = line_transform_arg
+            if lf.heading_rad is not None and getattr(line_transform, "heading_rad", None) is not None and abs(
+                    float(line_transform.heading_rad) - float(lf.heading_rad)) > 1e-6:
+                raise ValueError(f"line_transform heading {line_transform.heading_rad} != the config's line heading "
+                                 f"{lf.heading_rad}")
+        cascade = LineFrameLaw(cascade, line_transform)
+    elif lf is not None:
+        raise ValueError("config enables controller.line_frame but line_frame=False was requested")
     x0 = float(state0.ee_pos[0]); y0 = float(state0.ee_pos[1]); z0 = float(state0.ee_pos[2])
     # reused by every build_mujoco_state() tick; an MjData OF the gravity model when one is given
     grav_scratch = mujoco.MjData(model if gravity_model is None else gravity_model)
@@ -861,7 +920,14 @@ def _run_goal1_cascade_sim(
     nrt = None
     if noise_episode is not None and noise_episode.level != "off":
         from simulation.real_arm_noise import RealArmNoise, make_fk
-        nrt = RealArmNoise(noise_episode, fk=make_fk(model, site_id, joint_ids))
+        _fk = make_fk(model, site_id, joint_ids)
+        if lf is not None:   # the noise model's FK is base-frame; the observed state must be line-frame
+            def _fk_line(q6, _fk=_fk):
+                _p, _qt, _j = _fk(q6)
+                return lf.pos_to_line(_p), lf.quat_to_line(_qt), lf.jacobian_to_line(_j)
+            nrt = RealArmNoise(noise_episode, fk=_fk_line)
+        else:
+            nrt = RealArmNoise(noise_episode, fk=_fk)
     eff_safety = adapter.safety_monitor.cfg
     # Same body/tool point code as the real loops (controller_core.workspace_points): FK of the
     # arm joints plus the pendulum at the angle the LAW SEES (encoder emulator output when one is
@@ -872,7 +938,8 @@ def _run_goal1_cascade_sim(
     if eff_safety.workspace_volume is not None:
         adapter.workspace_points_fn = lambda st: ws_model.point_set(st.q, ws_seen["theta"])
         # x_line_cylinder: centre it on the start tool point before the first step (no-op for planes).
-        anchor_volume_from_points(eff_safety.workspace_volume, ws_model.point_set(state0.q, ws_seen["theta"]), force=True)
+        anchor_volume_from_points(eff_safety.workspace_volume, ws_model.point_set(state0.q, ws_seen["theta"]), force=True,
+                                  heading_rad=None if lf is None else lf.heading_rad)
     ws_min_clearance = float("inf"); advisory_steps = 0; first_advisory = None
 
     # ---- WP7 (all None unless asked for) ----
@@ -882,7 +949,7 @@ def _run_goal1_cascade_sim(
         lim = rate_guard.get("limits")
         if lim is None:
             lim = stage_rate_limits(rate_guard["config"], rate_guard.get("stage", "r3_flip_hold"))
-        rguard = SimRateGuard(lim, state0=state0, hard=bool(rate_guard.get("hard", True)))
+        rguard = SimRateGuard(lim, state0=state0, hard=bool(rate_guard.get("hard", True)), line_frame=lf)
     wp7 = bool(extra_metrics or sched is not None or rguard is not None)
     tau_cmd_hist = [] if wp7 else None
     phi_hold_hist = [] if wp7 else None
@@ -930,6 +997,9 @@ def _run_goal1_cascade_sim(
     history = [] if track_history else None
     hold_target_steps = int(hold_s * RATE_HZ)
 
+    def _ee_line(p):   # base-frame site position -> the frame the metrics / references live in
+        return np.asarray(p, dtype=np.float64) if lf is None else lf.pos_to_line(p)
+
     late_hold_left = 0
     for step in range(n_steps):
         t = step * CONTROL_DT
@@ -966,10 +1036,13 @@ def _run_goal1_cascade_sim(
             model, data, site_id=site_id, joint_ids=joint_ids, time_s=t, dt_s=CONTROL_DT,
             target_x=x0, target_x_vel=0.0, target_x_accel=0.0,
             reference_quat=state0.ee_quat, transport_axis_index=0, gravity_compensation=True,
-            gravity_scratch_data=grav_scratch, gravity_model=gravity_model)
+            gravity_scratch_data=grav_scratch, gravity_model=gravity_model,
+            **({} if lf is None else {"line_frame": lf}))
         state_true = state
         if nrt is not None:
             state = nrt.observe(state)   # what the cascade, the adapter and the guards read
+            if lf is not None:   # the base-frame point the workspace volume sees follows the observed pose
+                state = dataclasses.replace(state, ee_pos_base=lf.vec_to_base(state.ee_pos))
         if observed_state_hook is not None:
             observed_state_hook(state)
         cascade_pre = (copy.deepcopy(cascade)
@@ -1007,7 +1080,11 @@ def _run_goal1_cascade_sim(
         state.target_x_vel = out.target_x_vel
         state.target_x_accel = out.target_x_accel
         if pred is not None:
-            pred.record_accel(t, out.target_x_accel)
+            # The predictor's c_cart is the BASE-X coupling c_X (law units). In line mode the wrapper's
+            # target_x_accel is PHYSICAL (a_L = k * a_cmd), so feed it a_L / k = a_cmd, as the real path does
+            # (there the predictor sits inside Goal1Cascade, in law units).
+            pred.record_accel(t, out.target_x_accel if line_transform is None
+                              else out.target_x_accel / line_transform.k)
         phase = out.phase
         max_u = max(max_u, abs(out.target_x_accel))
         if phase == "swingup":
@@ -1023,7 +1100,7 @@ def _run_goal1_cascade_sim(
                 "unstable_mode_s": s_true,
                 "seen_phi_from_inverted_rad": out.phi_up,
                 "seen_unstable_mode_s": out.s,
-                "cart_x_dev_m": float(data.site_xpos[site_id][0]) - x0,
+                "cart_x_dev_m": float(_ee_line(data.site_xpos[site_id])[0]) - x0,
                 "target_x_vel_mps": out.target_x_vel,
             }
             if sched is not None:
@@ -1096,7 +1173,7 @@ def _run_goal1_cascade_sim(
         if cond_j_start is None:
             cond_j_start = cond_j
         max_cond_j = max(max_cond_j, cond_j)
-        ee = data.site_xpos[site_id]
+        ee = _ee_line(data.site_xpos[site_id])
         max_dx = max(max_dx, abs(float(ee[0]) - x0))
         max_dy = max(max_dy, abs(float(ee[1]) - y0))
         max_dz = max(max_dz, abs(float(ee[2]) - z0))
@@ -1221,6 +1298,8 @@ def _run_goal1_cascade_sim(
             controller=(adapter.controller if sched is None else sched.live_controller()))
         result["wp7"]["phase_envelope"] = {
             k: {"swingup": v[0], "after_switch": v[1]} for k, v in phase_env.items()}
+    if line_transform is not None:   # key absent with the line frame off, so the legacy dict is unchanged
+        result["line_frame"] = {**adapter.line_frame_record, "transform": line_transform.record()}
     if nrt is not None:   # key absent with noise off, so the off result is the legacy dict bit-for-bit
         result["noise"] = nrt.summary()
     return result
