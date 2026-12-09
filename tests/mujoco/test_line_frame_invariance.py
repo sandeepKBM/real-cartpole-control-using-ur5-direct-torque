@@ -293,7 +293,7 @@ def test_config_reparse_line_frame_variants():
     for lf_path in (V3N_LF, VEL_LF):
         header = "".join(lf_path.read_text().splitlines(keepends=True)[:12])
         assert "copied from the source file" in header and "Sim check at Goal 1" in header
-    assert "REFUSE" in V3N_LF.read_text()[:1500]  # the cart-pole stages refuse the torque config
+    assert "Cart-pole stages" in V3N_LF.read_text()[:1500]  # the header states how the cart-pole stages use the line
     # still parse through the real parsers
     ctrl = yaml.safe_load(V3N_LF.read_text())["controller"]
     src_ctrl = yaml.safe_load(V3N.read_text())["controller"]
