@@ -21,7 +21,15 @@ from controller_core.x_axis_cartesian_impedance import (
     CartesianImpedanceConfig,
     XAxisCartesianImpedanceController,
 )
-from simulation.ur5e_mujoco_torque import accel_duration_displacement, x_profile_accel, x_profile_target
+from simulation.ur5e_mujoco_torque import (
+    accel_duration_displacement,
+    check_oscillate_plan_against_limits,
+    oscillate_plan,
+    summarize_oscillation_trace,
+    validate_oscillate_params,
+    x_profile_accel,
+    x_profile_target,
+)
 from transport_metrics import compute_valid_move_hold_metrics, summarize_move_hold_trace
 
 from .direct_torque_link import UR5eDirectTorqueLink
@@ -277,6 +285,9 @@ def validate_direct_torque_args(
     transport_axis_index: int = 0,
     trajectory_profile: str = "min_jerk_move_hold",
     target_accel_mps2: float | None = None,
+    osc_amplitude_m: float | None = None,
+    osc_period_s: float | None = None,
+    osc_cycles: int | None = None,
     dynamics_source: str = "rtde",
     coriolis_feedforward: bool = False,
     gain_overrides: dict[str, float] | None = None,
@@ -344,8 +355,17 @@ def validate_direct_torque_args(
         raise ValueError(
             f"direct_torque transport expects ~500 Hz RTDE; config requested {frequency_hz} Hz"
         )
-    move_duration_s = float(move_duration_s)
     duration_s = float(duration_s)
+    osc_plan = None
+    if trajectory_profile == "oscillate":
+        _a, _t, _n = validate_oscillate_params(osc_amplitude_m, osc_period_s, osc_cycles, duration_s)
+        osc_plan = oscillate_plan(_a, _t, _n)
+        move_duration_s = _n * _t
+        if target_accel_mps2 is not None:
+            raise ValueError("target_accel_mps2 is not meaningful for the oscillate profile")
+    elif any(v is not None for v in (osc_amplitude_m, osc_period_s, osc_cycles)):
+        raise ValueError(f"osc_* parameters are only meaningful for trajectory_profile='oscillate', not {trajectory_profile!r}")
+    move_duration_s = float(move_duration_s)
     if move_duration_s <= 0.0 or duration_s <= 0.0:
         raise ValueError("move_duration_s and duration_s must be positive")
     if move_duration_s > duration_s:
@@ -378,6 +398,22 @@ def validate_direct_torque_args(
     move_limits = replace(move_limits, **rate_fields)
     move_limits.validate()
     CartesianMoveMonitor(move_limits, jacobian_available=dynamics_source in ("local", "local_pinocchio"))
+    if osc_plan is not None:
+        # Planned peaks vs the ACTIVE monitor limits (flag overrides, else config/monitor defaults), and the
+        # X-line cylinder half length when the config has one -- all before any connection.
+        print(
+            f"oscillate plan: A={osc_plan['amplitude_m']} T={osc_plan['period_s']} N={osc_plan['cycles']} "
+            f"peak_speed={osc_plan['peak_abs_v_mps']:.4f} m/s (nominal A*omega={osc_plan['nominal_peak_speed_mps']:.4f}) "
+            f"peak_accel={osc_plan['peak_abs_a_mps2']:.4f} m/s^2 "
+            f"(limits: speed {move_limits.max_tcp_speed_mps}/1.5, accel {move_limits.max_tcp_accel_mps2})",
+            flush=True,
+        )
+        check_oscillate_plan_against_limits(
+            osc_plan,
+            max_tcp_speed_mps=move_limits.max_tcp_speed_mps,
+            max_tcp_accel_mps2=move_limits.max_tcp_accel_mps2,
+            cylinder_half_length_m=getattr(safety_cfg.workspace_volume, "x_half_length_m", None),
+        )
     if telemetry_gap_bridge:
         TelemetryGapBridge(max_bridge_cycles=telemetry_gap_bridge_max_cycles)
     # Local dynamics constructors (the loop builds exactly these): a missing model/dependency fails here.
@@ -399,6 +435,9 @@ def run_x_transport_direct_torque(
     transport_axis_index: int = 0,
     trajectory_profile: str = "min_jerk_move_hold",
     target_accel_mps2: float | None = None,
+    osc_amplitude_m: float | None = None,
+    osc_period_s: float | None = None,
+    osc_cycles: int | None = None,
     record_latency: bool = True,
     dynamics_source: str = "rtde",
     coriolis_feedforward: bool = False,
@@ -522,8 +561,18 @@ def run_x_transport_direct_torque(
             f"direct_torque transport expects ~500 Hz RTDE; config requested {frequency_hz} Hz"
         )
     dt_s = 1.0 / frequency_hz
-    move_duration_s = float(move_duration_s)
     duration_s = float(duration_s)
+    osc_plan = None
+    if trajectory_profile == "oscillate":
+        _a, _t, _n = validate_oscillate_params(osc_amplitude_m, osc_period_s, osc_cycles, duration_s)
+        osc_plan = oscillate_plan(_a, _t, _n)
+        move_duration_s = _n * _t  # the active (moving) window; the rest is the hold at x0
+        target_x_delta_m = 0.0  # ends at the start point
+        if target_accel_mps2 is not None:
+            raise ValueError("target_accel_mps2 is not meaningful for the oscillate profile")
+    elif any(v is not None for v in (osc_amplitude_m, osc_period_s, osc_cycles)):
+        raise ValueError(f"osc_* parameters are only meaningful for trajectory_profile='oscillate', not {trajectory_profile!r}")
+    move_duration_s = float(move_duration_s)
     if move_duration_s <= 0.0 or duration_s <= 0.0:
         raise ValueError("move_duration_s and duration_s must be positive")
     if move_duration_s > duration_s:
@@ -854,6 +903,9 @@ def run_x_transport_direct_torque(
                 duration_s,
                 move_duration_s=move_duration_s,
                 target_accel_mps2=target_accel_mps2,
+                osc_amplitude_m=osc_amplitude_m,
+                osc_period_s=osc_period_s,
+                osc_cycles=osc_cycles,
             )
             target_x_accel = x_profile_accel(
                 trajectory_profile,
@@ -862,6 +914,9 @@ def run_x_transport_direct_torque(
                 duration_s,
                 move_duration_s=move_duration_s,
                 target_accel_mps2=target_accel_mps2,
+                osc_amplitude_m=osc_amplitude_m,
+                osc_period_s=osc_period_s,
+                osc_cycles=osc_cycles,
             )
 
             t_jac = monotonic_ns()
@@ -1284,6 +1339,17 @@ def run_x_transport_direct_torque(
     }
     if phases is not None:
         summary["latency_phases"] = phases.summary()
+    if osc_plan is not None:
+        summary.update(
+            summarize_oscillation_trace(
+                trace_rows
+                if line_frame is None
+                else [{**r, "ee_pos": r.get("line_pos", r["ee_pos"])} for r in trace_rows],
+                float(tcp_start_line[transport_axis_index]),
+                transport_axis_index,
+                osc_plan,
+            )
+        )
     if residual_async_summary is not None:
         # Diagnostic-only lifecycle/coverage bookkeeping for the async
         # residual observer -- see

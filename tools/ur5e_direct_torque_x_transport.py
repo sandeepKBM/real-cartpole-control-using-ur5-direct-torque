@@ -129,7 +129,7 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument(
         "--trajectory-profile",
-        choices=("min_jerk_move_hold", "accel_duration_triangular", "accel_duration_scurve"),
+        choices=("min_jerk_move_hold", "accel_duration_triangular", "accel_duration_scurve", "oscillate"),
         default="min_jerk_move_hold",
         help=(
             "min_jerk_move_hold (default): --target-x-delta is the commanded displacement. "
@@ -139,9 +139,16 @@ def parse_args() -> argparse.Namespace:
             "accel*move_duration^2/(2*pi) (scurve)). triangular switches acceleration instantly "
             "+a -> -a at the midpoint (real jerk discontinuity); scurve ramps acceleration smoothly "
             "via a(t)=accel*sin(2*pi*t/move_duration) -- start with scurve if you're specifically "
-            "trying to avoid a TCP-acceleration/speed guard trip."
+            "trying to avoid a TCP-acceleration/speed guard trip. "
+            "oscillate (direct_torque only): x-x0 = A*w(t)*sin(2*pi*t/T) for N periods (raised-cosine "
+            "envelope w ramping 0->1 over the first period and 1->0 over the last), then hold at x0 "
+            "until --duration. Takes --osc-amplitude-m/--osc-period-s/--osc-cycles; --target-x-delta, "
+            "--move-duration and --target-accel are ignored; --duration must be >= N*T + 0.5 s."
         ),
     )
+    p.add_argument("--osc-amplitude-m", type=float, default=None, help="oscillate: amplitude A in m, (0, 0.30].")
+    p.add_argument("--osc-period-s", type=float, default=None, help="oscillate: period T in s, >= 0.4.")
+    p.add_argument("--osc-cycles", type=int, default=None, help="oscillate: integer number of cycles N, 2..10.")
     p.add_argument(
         "--target-accel",
         type=float,
@@ -475,8 +482,62 @@ def _default_output_dir(control_mode: str) -> Path:
     return REPO_ROOT / "outputs" / "hardware_transport" / f"{control_mode}_{stamp}"
 
 
+def preflight_oscillate(args: argparse.Namespace) -> None:
+    """Host-side refusals for ``--trajectory-profile oscillate``; offline (config parse only), so it runs
+    BEFORE any dashboard/RTDE connection. Raises ValueError. No-op for the other profiles."""
+    has_osc = any(v is not None for v in (args.osc_amplitude_m, args.osc_period_s, args.osc_cycles))
+    if args.trajectory_profile != "oscillate":
+        if has_osc:
+            raise ValueError("--osc-* flags are only meaningful with --trajectory-profile oscillate")
+        return
+    if args.control_mode != "direct_torque":
+        raise ValueError(
+            f"--trajectory-profile oscillate is only supported for --control-mode direct_torque "
+            f"(got {args.control_mode!r})"
+        )
+    from hardware.direct_torque_transport import validate_direct_torque_args
+
+    overrides = resolve_move_limit_overrides(args)
+    validate_direct_torque_args(
+        config_path=args.config,
+        target_x_delta_m=0.0,
+        move_duration_s=1.0,  # replaced by osc_cycles*osc_period_s inside
+        duration_s=float(args.duration),
+        motion_opt_in=True,
+        transport_axis_index=int(args.transport_axis_index),
+        trajectory_profile="oscillate",
+        osc_amplitude_m=args.osc_amplitude_m,
+        osc_period_s=args.osc_period_s,
+        osc_cycles=args.osc_cycles,
+        dynamics_source=str(args.dynamics_source),
+        coriolis_feedforward=bool(args.coriolis_feedforward),
+        max_tcp_accel_mps2_override=overrides.get("max_tcp_accel_mps2"),
+        max_tcp_speed_mps_override=overrides.get("max_tcp_speed_mps"),
+        accel_gap_cycles_override=overrides.get("accel_gap_cycles"),
+        speed_lowpass_alpha_override=overrides.get("speed_lowpass_alpha"),
+        speed_limit_gap_cycles_override=overrides.get("speed_limit_gap_cycles"),
+        speed_limit_lowpass_alpha_override=overrides.get("speed_limit_lowpass_alpha"),
+        accel_max_consecutive_violations_override=overrides.get("accel_max_consecutive_violations"),
+        accel_hard_multiple_override=overrides.get("accel_hard_multiple"),
+        speed_max_consecutive_violations_override=overrides.get("speed_max_consecutive_violations"),
+        speed_hard_multiple_override=overrides.get("speed_hard_multiple"),
+        accel_variable_tolerance_override=overrides.get("accel_variable_tolerance"),
+        speed_variable_tolerance_override=overrides.get("speed_variable_tolerance"),
+        enable_residual_observer=not bool(args.disable_residual_observer),
+        residual_observer_async=bool(args.residual_observer_async),
+        telemetry_gap_bridge=bool(args.telemetry_gap_bridge),
+        telemetry_gap_bridge_max_cycles=int(args.telemetry_gap_bridge_max_cycles),
+    )
+
+
 def main() -> int:
     args = parse_args()
+    if not args.probe_only:
+        try:
+            preflight_oscillate(args)
+        except ValueError as exc:
+            print(f"Refusing: {exc}", file=sys.stderr)
+            return 2
     # Opt-in check moved before dashboard power-on / connect (matches
     # tools/ur5e_direct_torque_height_latency_test.py's already-correct
     # order) -- previously power_on_and_release() ran unconditionally, and
@@ -579,6 +640,9 @@ def main() -> int:
             speed_variable_tolerance_override=move_limit_overrides.get("speed_variable_tolerance"),
             trajectory_profile=str(args.trajectory_profile),
             target_accel_mps2=None if args.target_accel is None else float(args.target_accel),
+            osc_amplitude_m=args.osc_amplitude_m,
+            osc_period_s=args.osc_period_s,
+            osc_cycles=args.osc_cycles,
         )
     except (RTDELinkError, ValueError) as exc:
         print(f"RTDE/start-pose failed: {exc}", file=sys.stderr)

@@ -44,9 +44,13 @@ from simulation.ur5e_mujoco_torque import (  # noqa: E402
     build_mujoco_state,
     compute_joint_limit_proximity,
     accel_duration_displacement,
+    check_oscillate_plan_against_limits,
     compute_reward_terms,
     load_model,
+    oscillate_plan,
     resolve_start_q,
+    summarize_oscillation_trace,
+    validate_oscillate_params,
     write_trace_plot,
     x_profile_accel,
     x_profile_target,
@@ -77,7 +81,7 @@ _HOLD_MODES = {"gravity-comp-hold", "gravity-comp-hold-long", "impedance-hold", 
 # Profiles needing move_duration_s (same as min_jerk_move_hold) and, for the
 # accel_duration_* pair, --target-accel instead of --target-x-delta -- see
 # simulation/ur5e_mujoco_torque.py::x_profile_target's docstring comments.
-_MOVE_DURATION_PROFILES = {"min_jerk_move_hold", "accel_duration_triangular", "accel_duration_scurve"}
+_MOVE_DURATION_PROFILES = {"min_jerk_move_hold", "accel_duration_triangular", "accel_duration_scurve", "oscillate"}
 _ACCEL_DURATION_PROFILES = {"accel_duration_triangular", "accel_duration_scurve"}
 _GRAVITY_COMP_MODES = {"gravity-comp-hold", "gravity-comp-hold-long", "impedance-hold", "residual-impedance-hold", "x-transport-minjerk"}
 
@@ -122,15 +126,19 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--transport-axis-index", type=int, default=0)
     p.add_argument(
         "--trajectory-profile",
-        choices=("step", "ramp", "min_jerk", "min_jerk_move_hold", "accel_duration_triangular", "accel_duration_scurve"),
+        choices=("step", "ramp", "min_jerk", "min_jerk_move_hold", "accel_duration_triangular", "accel_duration_scurve", "oscillate"),
         default=None,
         help=(
             "Time profile for the world-X target during controller-rollout experiments. "
             "accel_duration_triangular/accel_duration_scurve take --target-accel (peak m/s^2) "
             "instead of --target-x-delta -- displacement becomes an OUTPUT, computed from "
-            "accel and --move-duration."
+            "accel and --move-duration. oscillate takes --osc-amplitude-m/--osc-period-s/--osc-cycles "
+            "(move duration is set to cycles*period; --duration must be >= that + 0.5 s)."
         ),
     )
+    p.add_argument("--osc-amplitude-m", type=float, default=None, help="oscillate: amplitude A in m, (0, 0.30].")
+    p.add_argument("--osc-period-s", type=float, default=None, help="oscillate: period T in s, >= 0.4.")
+    p.add_argument("--osc-cycles", type=int, default=None, help="oscillate: integer number of cycles N, 2..10.")
     p.add_argument(
         "--move-duration",
         type=float,
@@ -826,6 +834,36 @@ def run() -> int:
     asym_friction_cfg = _choose_asymmetric_friction_cfg(bool(args.asymmetric_coulomb_friction), mujoco_cfg)
     trajectory_profile = _choose_trajectory_profile(args.mode, args.trajectory_profile, mujoco_cfg)
     move_duration_s, move_duration_source = _resolve_move_duration(mujoco_cfg, args.move_duration)
+    osc_plan = None
+    osc_error = None
+    if trajectory_profile == "oscillate":
+        try:
+            _a, _t, _n = validate_oscillate_params(
+                args.osc_amplitude_m, args.osc_period_s, args.osc_cycles, float(args.duration)
+            )
+            osc_plan = oscillate_plan(_a, _t, _n)
+            move_duration_s, move_duration_source = _n * _t, "oscillate:cycles*period"
+            if (
+                args.max_tcp_speed_mps is not None
+                or args.max_tcp_accel_mps2 is not None
+                or bool(args.enable_tcp_accel_guard)
+            ):
+                _lim = _resolve_tcp_accel_guard_limits(args)
+                check_oscillate_plan_against_limits(
+                    osc_plan,
+                    max_tcp_speed_mps=_lim.max_tcp_speed_mps,
+                    max_tcp_accel_mps2=_lim.max_tcp_accel_mps2,
+                )
+            print(
+                f"oscillate plan: A={_a} T={_t} N={_n} peak_speed={osc_plan['peak_abs_v_mps']:.4f} m/s "
+                f"(nominal A*omega={osc_plan['nominal_peak_speed_mps']:.4f}) "
+                f"peak_accel={osc_plan['peak_abs_a_mps2']:.4f} m/s^2",
+                flush=True,
+            )
+        except ValueError as exc:
+            osc_error = str(exc)
+    elif any(v is not None for v in (args.osc_amplitude_m, args.osc_period_s, args.osc_cycles)):
+        osc_error = "--osc-* flags are only meaningful with --trajectory-profile oscillate"
     run_dir = _make_run_dir(output_dir, args.mode, controller_kind if args.mode != "model-load" else None)
 
     summary: dict[str, Any] = {
@@ -849,6 +887,11 @@ def run() -> int:
         "guard_profile_source": guard_profile_source,
     }
 
+    if osc_error is not None:
+        summary["failure_reason"] = f"oscillate_refused: {osc_error}"
+        (run_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        print(json.dumps(summary, indent=2))
+        return 2
     if trajectory_profile in _MOVE_DURATION_PROFILES:
         if move_duration_s is None:
             summary["failure_reason"] = f"move_duration_required_for_{trajectory_profile}"
@@ -955,6 +998,8 @@ def run() -> int:
 
     if args.mode in _HOLD_MODES:
         target_x_delta = 0.0
+    elif trajectory_profile == "oscillate":
+        target_x_delta = 0.0  # ends at the start point
     elif trajectory_profile in _ACCEL_DURATION_PROFILES:
         # Displacement is an OUTPUT for these profiles, not an input --
         # computed once upfront via the same closed form x_profile_target()
@@ -980,6 +1025,7 @@ def run() -> int:
         target_x_delta=target_x_delta,
         controller_kind=controller_kind,
         force_hold_current_pose=bool(args.mode in _HOLD_MODES),
+        time_varying_target=bool(trajectory_profile == "oscillate"),
         gravity_mode=gravity_mode,
         gravity_source=gravity_source,
         coriolis_feedforward=coriolis_feedforward,
@@ -1030,13 +1076,23 @@ def run() -> int:
             guard_profile=adapter.safety_monitor.cfg.guard_profile,
             workspace_volume=adapter.safety_monitor.cfg.workspace_volume,
         )
+        if trajectory_profile == "oscillate":
+            # Match the real direct_torque path (CartesianMoveLimits.from_impedance_safety_config): the qd trip
+            # point is the config's max_joint_velocity_radps, not the class default 1.5 rad/s.
+            move_limits = dataclasses.replace(
+                move_limits, qd_max_radps=adapter.safety_monitor.cfg.max_joint_velocity_radps
+            )
         move_monitor = CartesianMoveMonitor(move_limits)
         tcp_pose0 = np.concatenate(
             [np.asarray(state0.ee_pos, dtype=np.float64).reshape(3), np.zeros(3, dtype=np.float64)]
         )
         move_monitor.set_start(tcp_pose0, move_axis_index=int(args.transport_axis_index))
         summary["tcp_accel_guard_enabled"] = True
-        summary["tcp_accel_guard_limits"] = dataclasses.asdict(move_limits)
+        _lim_dict = dataclasses.asdict(move_limits)
+        _vol = getattr(move_limits, "workspace_volume", None)
+        if _vol is not None:  # asdict() deep-copies the volume object, which is not JSON serializable
+            _lim_dict["workspace_volume"] = _vol.to_dict()
+        summary["tcp_accel_guard_limits"] = _lim_dict
     total_effort = 0.0
     total_energy_proxy = 0.0
     max_abs_tau_controller = 0.0
@@ -1089,6 +1145,9 @@ def run() -> int:
                 float(args.duration),
                 move_duration_s=move_duration_s if trajectory_profile in _MOVE_DURATION_PROFILES else None,
                 target_accel_mps2=float(args.target_accel) if trajectory_profile in _ACCEL_DURATION_PROFILES else None,
+                osc_amplitude_m=args.osc_amplitude_m if trajectory_profile == "oscillate" else None,
+                osc_period_s=args.osc_period_s if trajectory_profile == "oscillate" else None,
+                osc_cycles=args.osc_cycles if trajectory_profile == "oscillate" else None,
             )
             target_x_accel_now = x_profile_accel(
                 trajectory_profile,
@@ -1097,6 +1156,9 @@ def run() -> int:
                 float(args.duration),
                 move_duration_s=move_duration_s if trajectory_profile in _MOVE_DURATION_PROFILES else None,
                 target_accel_mps2=float(args.target_accel) if trajectory_profile in _ACCEL_DURATION_PROFILES else None,
+                osc_amplitude_m=args.osc_amplitude_m if trajectory_profile == "oscillate" else None,
+                osc_period_s=args.osc_period_s if trajectory_profile == "oscillate" else None,
+                osc_cycles=args.osc_cycles if trajectory_profile == "oscillate" else None,
             )
             target_ee_pos = np.asarray(state0.ee_pos, dtype=np.float64).reshape(3).copy()
             target_ee_pos[axis_index] = target_x_now
@@ -1675,6 +1737,13 @@ def run() -> int:
                 )
             )
             summary.update(compute_valid_move_hold_metrics(summary))
+        if osc_plan is not None:
+            summary.update(
+                summarize_oscillation_trace(
+                    analysis_rows, float(state0.ee_pos[int(args.transport_axis_index)]),
+                    int(args.transport_axis_index), osc_plan,
+                )
+            )
         if failure_time_s is None and not summary["success"]:
             summary["failure_time_s"] = float(trace_rows[-1]["time_s"])
     if not summary["success"]:

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Literal, Sequence
+from typing import Any, Callable, Literal, Mapping, Sequence
 
 import mujoco
 import numpy as np
@@ -1043,6 +1043,136 @@ def accel_duration_displacement(profile: str, target_accel_mps2: float, move_dur
     raise ValueError(f"Unsupported accel/duration profile: {profile!r}")
 
 
+OSC_MAX_AMPLITUDE_M = 0.30
+OSC_MIN_PERIOD_S = 0.4
+OSC_MIN_CYCLES = 2
+OSC_MAX_CYCLES = 10
+OSC_MIN_HOLD_AFTER_S = 0.5
+OSC_CYLINDER_MARGIN_M = 0.05
+
+
+def validate_oscillate_params(
+    amplitude_m: float | None,
+    period_s: float | None,
+    cycles: int | None,
+    duration_s: float | None = None,
+) -> tuple[float, float, int]:
+    """Validate the ``oscillate`` profile parameters (raises ``ValueError``); returns (A, T, N)."""
+    if amplitude_m is None or period_s is None or cycles is None:
+        raise ValueError("oscillate requires osc_amplitude_m, osc_period_s and osc_cycles")
+    a, t = float(amplitude_m), float(period_s)
+    if isinstance(cycles, bool) or float(cycles) != int(cycles):
+        raise ValueError(f"osc_cycles must be an integer; got {cycles!r}")
+    n = int(cycles)
+    if not np.isfinite(a) or not (0.0 < a <= OSC_MAX_AMPLITUDE_M):
+        raise ValueError(f"osc_amplitude_m must be in (0, {OSC_MAX_AMPLITUDE_M}]; got {amplitude_m!r}")
+    if not np.isfinite(t) or t < OSC_MIN_PERIOD_S:
+        raise ValueError(f"osc_period_s must be >= {OSC_MIN_PERIOD_S}; got {period_s!r}")
+    if not (OSC_MIN_CYCLES <= n <= OSC_MAX_CYCLES):
+        raise ValueError(f"osc_cycles must be an integer in [{OSC_MIN_CYCLES}, {OSC_MAX_CYCLES}]; got {cycles!r}")
+    if duration_s is not None and float(duration_s) < n * t + OSC_MIN_HOLD_AFTER_S - 1.0e-9:
+        raise ValueError(
+            f"oscillate needs duration >= osc_cycles*osc_period_s + {OSC_MIN_HOLD_AFTER_S} s "
+            f"= {n * t + OSC_MIN_HOLD_AFTER_S:.3f} s; got {float(duration_s):.3f} s"
+        )
+    return a, t, n
+
+
+def _osc_envelope(t_s: float, period_s: float, cycles: int) -> tuple[float, float, float]:
+    """Raised-cosine envelope w(t) and its first/second derivatives: 0->1 over the first period,
+    1->0 over the last; w and w' are continuous (w'(0)=w'(N*T)=0). Zero outside [0, N*T]."""
+    t_end = cycles * period_s
+    if t_s <= 0.0 or t_s >= t_end:
+        return 0.0, 0.0, 0.0
+    u = np.pi / period_s
+    if t_s < period_s:
+        c, s = np.cos(u * t_s), np.sin(u * t_s)
+        return 0.5 * (1.0 - c), 0.5 * u * s, 0.5 * u * u * c
+    if t_s > t_end - period_s:
+        tau = t_s - (t_end - period_s)
+        c, s = np.cos(u * tau), np.sin(u * tau)
+        return 0.5 * (1.0 + c), -0.5 * u * s, -0.5 * u * u * c
+    return 1.0, 0.0, 0.0
+
+
+def oscillate_state(t_s: float, amplitude_m: float, period_s: float, cycles: int) -> tuple[float, float, float]:
+    """(x - x0, xdot, xddot) of x - x0 = A*w(t)*sin(2*pi*t/T) on [0, N*T]; zero after."""
+    t_s = float(t_s)
+    if t_s <= 0.0 or t_s >= cycles * period_s:
+        return 0.0, 0.0, 0.0
+    om = 2.0 * np.pi / period_s
+    w, w1, w2 = _osc_envelope(t_s, period_s, cycles)
+    s, c = np.sin(om * t_s), np.cos(om * t_s)
+    x = amplitude_m * w * s
+    v = amplitude_m * (w1 * s + w * om * c)
+    a = amplitude_m * (w2 * s + 2.0 * w1 * om * c - w * om * om * s)
+    return float(x), float(v), float(a)
+
+
+def oscillate_plan(amplitude_m: float, period_s: float, cycles: int, samples_per_s: float = 2000.0) -> dict[str, float]:
+    """Peak commanded |x|, |v|, |a| (including the envelope) by dense sampling of the analytic profile."""
+    ts = np.arange(0.0, cycles * period_s, 1.0 / samples_per_s)
+    st = np.array([oscillate_state(t, amplitude_m, period_s, cycles) for t in ts])
+    om = 2.0 * np.pi / period_s
+    return {
+        "amplitude_m": float(amplitude_m),
+        "period_s": float(period_s),
+        "cycles": int(cycles),
+        "peak_abs_x_m": float(np.max(np.abs(st[:, 0]))),
+        "peak_abs_v_mps": float(np.max(np.abs(st[:, 1]))),
+        "peak_abs_a_mps2": float(np.max(np.abs(st[:, 2]))),
+        "nominal_peak_speed_mps": float(amplitude_m * om),
+        "active_duration_s": float(cycles * period_s),
+    }
+
+
+def check_oscillate_plan_against_limits(
+    plan: dict[str, float],
+    *,
+    max_tcp_speed_mps: float,
+    max_tcp_accel_mps2: float,
+    cylinder_half_length_m: float | None = None,
+) -> None:
+    """Refuse (``ValueError``) a plan whose peak speed exceeds max_tcp_speed/1.5, whose peak accel
+    exceeds max_tcp_accel, or whose amplitude exceeds the X-line cylinder half length - 5 cm."""
+    if plan["peak_abs_v_mps"] > float(max_tcp_speed_mps) / 1.5:
+        raise ValueError(
+            f"oscillate refused: planned peak speed {plan['peak_abs_v_mps']:.4f} m/s > "
+            f"max_tcp_speed {float(max_tcp_speed_mps):.4f} / 1.5 = {float(max_tcp_speed_mps) / 1.5:.4f} m/s"
+        )
+    if plan["peak_abs_a_mps2"] > float(max_tcp_accel_mps2):
+        raise ValueError(
+            f"oscillate refused: planned peak accel {plan['peak_abs_a_mps2']:.4f} m/s^2 > "
+            f"max_tcp_accel {float(max_tcp_accel_mps2):.4f} m/s^2"
+        )
+    if cylinder_half_length_m is not None:
+        lim = float(cylinder_half_length_m) - OSC_CYLINDER_MARGIN_M
+        if plan["peak_abs_x_m"] > lim:
+            raise ValueError(
+                f"oscillate refused: amplitude {plan['peak_abs_x_m']:.4f} m exceeds the X-line cylinder half "
+                f"length {float(cylinder_half_length_m):.3f} m minus {OSC_CYLINDER_MARGIN_M} m = {lim:.3f} m"
+            )
+
+
+def summarize_oscillation_trace(
+    rows: Sequence[Mapping[str, Any]], x0: float, axis_index: int, plan: dict[str, float]
+) -> dict[str, Any]:
+    """Planned parameters/peaks plus achieved peak excursion each side of x0 (trace ``ee_pos`` axis)."""
+    xs = np.asarray([float(r["ee_pos"][axis_index]) - float(x0) for r in rows], dtype=np.float64)
+    out: dict[str, Any] = {
+        "osc_amplitude_m": plan["amplitude_m"],
+        "osc_period_s": plan["period_s"],
+        "osc_cycles": plan["cycles"],
+        "osc_commanded_peak_abs_x_m": plan["peak_abs_x_m"],
+        "osc_commanded_peak_abs_v_mps": plan["peak_abs_v_mps"],
+        "osc_commanded_peak_abs_a_mps2": plan["peak_abs_a_mps2"],
+    }
+    if xs.size:
+        out["osc_achieved_peak_plus_m"] = float(max(np.max(xs), 0.0))
+        out["osc_achieved_peak_minus_m"] = float(max(-np.min(xs), 0.0))
+    return out
+
+
 def x_profile_target(
     profile: str,
     x0: float,
@@ -1051,9 +1181,16 @@ def x_profile_target(
     duration_s: float,
     move_duration_s: float | None = None,
     target_accel_mps2: float | None = None,
+    osc_amplitude_m: float | None = None,
+    osc_period_s: float | None = None,
+    osc_cycles: int | None = None,
 ) -> tuple[float, float]:
     duration_s = max(float(duration_s), 1.0e-9)
     a = float(np.clip(float(t_s) / duration_s, 0.0, 1.0))
+    if profile == "oscillate":
+        amp, per, n = validate_oscillate_params(osc_amplitude_m, osc_period_s, osc_cycles)
+        x_rel, x_vel, _ = oscillate_state(t_s, amp, per, n)
+        return float(x0 + x_rel), x_vel
     if profile == "step":
         return float(x0 + target_x_delta), 0.0
     if profile == "ramp":
@@ -1129,6 +1266,9 @@ def x_profile_accel(
     duration_s: float,
     move_duration_s: float | None = None,
     target_accel_mps2: float | None = None,
+    osc_amplitude_m: float | None = None,
+    osc_period_s: float | None = None,
+    osc_cycles: int | None = None,
 ) -> float:
     """Closed-form reference X acceleration for the same trajectory family as
     ``x_profile_target`` above -- added 2026-08-01 for
@@ -1166,6 +1306,9 @@ def x_profile_accel(
     duration_s = max(float(duration_s), 1.0e-9)
     t_s = float(t_s)
     target_x_delta = float(target_x_delta)
+    if profile == "oscillate":
+        amp, per, n = validate_oscillate_params(osc_amplitude_m, osc_period_s, osc_cycles)
+        return oscillate_state(t_s, amp, per, n)[2]
     if profile in ("step", "ramp"):
         return 0.0
     if profile == "min_jerk":
@@ -1260,6 +1403,7 @@ def build_initial_state_and_adapter(
     gravity_feedforward_model: str = "live",
     gravity_model: mujoco.MjModel | None = None,
     allow_line_frame: bool = False,
+    time_varying_target: bool = False,
 ) -> tuple["MujocoUR5eState", "MujocoUR5eTorqueAdapter"]:
     # ``allow_line_frame`` is an explicit opt-in: a caller that builds its own later states with
     # build_mujoco_state() must pass ``line_frame=adapter.line_frame`` there too, else its states would
@@ -1316,7 +1460,10 @@ def build_initial_state_and_adapter(
         target_ee_pos=target_ee_pos,
         target_ee_vel=np.zeros(3, dtype=np.float64),
         reference_quat=reference_quat,
-        hold_current_pose=bool(force_hold_current_pose or (controller_kind == "impedance" and abs(target_x_delta) < 1e-12)),
+        hold_current_pose=bool(
+            force_hold_current_pose
+            or (controller_kind == "impedance" and abs(target_x_delta) < 1e-12 and not time_varying_target)
+        ),
         transport_axis_index=transport_axis_index,
         gravity_compensation=bool(gravity_mode == "gravity_comp"),
         gravity_scratch_data=gravity_scratch_data,
