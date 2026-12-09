@@ -8,6 +8,7 @@ the control socket and streams joint torques via ``ur_rtde``'s
 
 from __future__ import annotations
 
+import logging
 import time
 from typing import Any, Callable
 
@@ -22,6 +23,8 @@ from .safety import ConnectionHealth, UR5eSafetyLimits, read_robot_safety_status
 #: Measured on the real arm at 2.0: a trip at 0.226 m/s TCP / 0.736 rad/s peak joint speed coasted 4.1 cm;
 #: stopping distance ~ v_tcp * qd_max / (2 * decel), so 0.75 m/s at 2 rad/s stops in ~7.5 cm here.
 STOPJ_DECEL_RAD_S2 = 10.0
+
+logger = logging.getLogger(__name__)
 
 
 def _reshape_square_matrix(flat: Any, *, name: str) -> np.ndarray:
@@ -57,6 +60,9 @@ class UR5eDirectTorqueLink:
         self._receive_factory = receive_factory
         self._control: Any | None = None
         self._receive: Any | None = None
+        #: None, or why the last safe_stop()'s stopJ failed (exception text / 'returned False').
+        #: Survives disconnect(); the transport copies it into summary.json as ``stopj_failed``.
+        self.stopj_failure: str | None = None
 
     def connect(self, *, with_control: bool = True) -> None:
         """Open the receive socket, and the control socket too if
@@ -281,6 +287,10 @@ class UR5eDirectTorqueLink:
         if result is False:
             raise RTDEStateError("moveJ() returned false")
 
+    def _record_stopj_failure(self, why: str, stop_reason: str) -> None:
+        self.stopj_failure = why if self.stopj_failure is None else f"{self.stopj_failure}; {why}"
+        logger.error("safe_stop(%r): stopJ failed (%s); still calling servoStop/stopScript", stop_reason, why)
+
     def safe_stop(self, reason: str) -> None:
         if self._control is not None:
             for method_name in ("stopJ", "stopj", "servoStop", "stopScript"):
@@ -289,11 +299,14 @@ class UR5eDirectTorqueLink:
                     continue
                 try:
                     if method_name in ("stopJ", "stopj"):
-                        method(STOPJ_DECEL_RAD_S2)
+                        result = method(STOPJ_DECEL_RAD_S2)
+                        if result is False:
+                            self._record_stopj_failure(f"{method_name} returned False", reason)
                     else:
                         method()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    if method_name in ("stopJ", "stopj"):
+                        self._record_stopj_failure(f"{method_name} raised {type(exc).__name__}: {exc}", reason)
         self.disconnect()
 
     def disconnect(self) -> None:

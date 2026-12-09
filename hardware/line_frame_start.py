@@ -7,6 +7,7 @@ cross(z, lift axis), +X outward), so it is fixed for the whole run. Default (key
 
 from __future__ import annotations
 
+import difflib
 from typing import Any, Mapping
 
 import numpy as np
@@ -50,12 +51,46 @@ def resolve_line_frame(
     return frame, record
 
 
-def line_frame_enabled_in_config(config_path: Any) -> bool:
-    """True when the YAML at ``config_path`` enables ``controller.line_frame``. The section is validated
-    through ``line_frame_from_section`` (types, unknown keys), so a malformed one raises here."""
+def check_line_frame_misspelling(cfg: Mapping[str, Any] | None) -> None:
+    """Refuse a ``controller`` sibling key that looks like a misspelling of ``line_frame``
+    (``lineframe``, ``line_frames``, ``linefrm``...): it would be ignored and the run would silently
+    stay on base X."""
+    ctrl = (cfg or {}).get("controller", {}) or {}
+    if not isinstance(ctrl, Mapping):
+        return
+    for key in ctrl:
+        if key == "line_frame" or not isinstance(key, str):
+            continue
+        norm = key.lower().replace("_", "").replace("-", "")
+        if difflib.get_close_matches(norm, ["lineframe"], n=1, cutoff=0.8):
+            raise ValueError(
+                f"controller.{key} looks like a misspelling of controller.line_frame and would be silently "
+                f"ignored (the run would stay on base X); rename it to 'line_frame' or remove it"
+            )
+
+
+def validate_line_frame_config(config_path: Any) -> bool:
+    """Syntax-only check of ``controller.line_frame`` of the YAML at ``config_path`` (types, unknown
+    keys, misspelled sibling keys); raises ``ValueError``. Heading resolution needs the start q and is
+    NOT done here. Safe to call before any connection. Returns whether the frame is enabled."""
     from .workspace_guard import load_config_dict
 
     cfg = load_config_dict(config_path)
+    cfg = cfg if isinstance(cfg, dict) else None
+    check_line_frame_misspelling(cfg)
+    section = line_frame_section_from_cfg(cfg)
+    frame, record = line_frame_from_section(section, lift_axis_world=(0.0, 1.0, 0.0), outward_hint_xy=(1.0, 0.0))
+    return bool(record["enabled"])
+
+
+def line_frame_enabled_in_config(config_path: Any) -> bool:
+    """True when the YAML at ``config_path`` enables ``controller.line_frame``. The section is validated
+    through ``line_frame_from_section`` (types, unknown keys) and for misspelled sibling keys, so a
+    malformed one raises here."""
+    from .workspace_guard import load_config_dict
+
+    cfg = load_config_dict(config_path)
+    check_line_frame_misspelling(cfg if isinstance(cfg, dict) else None)
     section = line_frame_section_from_cfg(cfg if isinstance(cfg, dict) else None)
     frame, record = line_frame_from_section(section, lift_axis_world=(0.0, 1.0, 0.0), outward_hint_xy=(1.0, 0.0))
     return bool(record["enabled"])

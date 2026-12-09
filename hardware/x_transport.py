@@ -17,7 +17,7 @@ from .direct_torque_transport import (
     run_x_transport_direct_torque,
     validate_direct_torque_args,
 )
-from .line_frame_start import refuse_line_frame
+from .line_frame_start import refuse_line_frame, validate_line_frame_config
 from .link import RTDEStateError, UR5eLink
 from .position_transport import PositionTransportResult, run_x_transport_position
 from .safety import UR5eSafetyLimits
@@ -225,6 +225,11 @@ def run_x_transport(
     # modes rather than silently running them on base X.
     if mode not in ("direct_torque", "velocity"):
         refuse_line_frame(config_path, where=f"control_mode={mode!r} (only 'direct_torque' and 'velocity' do)")
+    else:
+        # Section syntax / misspelled key checked here, BEFORE the velocity branch builds its link and
+        # moves the arm to the start pose (the direct_torque branch also re-checks in
+        # validate_direct_torque_args). Heading resolution needs the start q and happens later.
+        validate_line_frame_config(config_path)
     from .poses import HEIGHT_ALPHA_0_5_CLEARANCE_Q
 
     joint_move_target = None if skip_joint_move else (

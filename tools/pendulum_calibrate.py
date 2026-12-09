@@ -34,7 +34,7 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 from controller_core.cartpole.pendulum_sysid import (  # noqa: E402
-    COUNTS_PER_REV, RAD_PER_COUNT, absolute_friction, decide_sign, fit_free_swing,
+    COUNTS_PER_REV, RAD_PER_COUNT, absolute_friction, decide_sign_push, fit_free_swing,
     segment_releases, zero_counts_from_fit,
 )
 from controller_core.cartpole.real_contracts import PendulumCalibration  # noqa: E402
@@ -175,9 +175,14 @@ def cmd_fit(args) -> int:
 
     ts, cs, _, _ = load_encoder_jsonl(args.sign_jsonl, args.time_base)
     cs, _ = align_turns(ref, cs)
-    # the push is the first large excursion from the starting position
-    push = cs[: max(10, int(np.searchsorted(ts, ts[0] + args.sign_window_s)))]
-    sign = decide_sign(push, ref_sim["d_tipx_dtheta_sim"])
+    # the push: first HELD excursion (slow push toward base +X, held), see decide_sign_push
+    n_push = max(10, int(np.searchsorted(ts, ts[0] + args.sign_window_s)))
+    try:
+        sign_push = decide_sign_push(ts[:n_push], cs[:n_push], ref_sim["d_tipx_dtheta_sim"])
+    except ValueError as e:
+        print(f"ERROR: cannot decide sign from {args.sign_jsonl}: {e}", file=sys.stderr)
+        return 2
+    sign = sign_push["sign"]
 
     zero = zero_counts_from_fit(fit)
     inv = ref_sim["inverted_angle_sim"]
@@ -206,7 +211,7 @@ def cmd_fit(args) -> int:
         "b_nms_per_rad": fr["b_nms_per_rad"], "mu_nm": fr["mu_nm"],
         "deadband_deg": fr["deadband_deg"], "friction_with_asset_inertia": fr_sim,
         "time_base": args.time_base, "turn_shifts_vs_first_file": shifts, "seq_gaps": gap_info,
-        "sign_push_excursion_counts": float(push[np.argmax(np.abs(push - push[0]))] - push[0]),
+        "sign_push_excursion_counts": sign_push["counts"],
     }
     cal = PendulumCalibration(
         zero_counts=zero, sign=int(sign), hanging_angle_sim=hang, inverted_angle_sim=inv,
@@ -214,6 +219,7 @@ def cmd_fit(args) -> int:
         source=f"logs={[str(p) for p in args.encoder_jsonl]} sign={args.sign_jsonl} "
                f"date={_dt.date.today().isoformat()}",
         omega_measured_radps=float(fit.omega0_radps), fit=fit_dict,
+        sign_push={k: v for k, v in sign_push.items() if k != "sign"},
     )
     cal.to_json(Path(args.out))
     if args.report:
@@ -230,6 +236,9 @@ def cmd_fit(args) -> int:
         print("WARNING: omega_meas differs from omega_sim by >5% -> pose / hinge tilt / asset mismatch")
     print("per-segment omega:", ", ".join(f"{w:.3f}" for w in fit.segment_omega_radps),
           "| amplitudes (rad):", ", ".join(f"{a:.2f}" for a in fit.segment_amplitudes_rad))
+    print(f"SIGN ASSUMES: the rod tip was pushed toward base-frame +X ({sign_push['note']}) and held; "
+          f"held push at t={sign_push['t_start_s']:.2f} s for {sign_push['held_s']:.2f} s, "
+          f"{sign_push['counts']:+.0f} counts -> sign {sign:+d}. If you pushed the other way, redo the sign log.")
     print(f"phi0 (hanging zero) = {fit.phi0_rad:.5f} rad -> zero_counts {zero} (pos14 {zero % COUNTS_PER_REV}); "
           f"sign {sign:+d}; residual RMS {fit.residual_rms_rad:.2e} rad")
     print(f"friction/I: b/I = {fit.b_over_I:.4g} +- {fit.b_over_I_sigma:.2g} 1/s, "
@@ -248,6 +257,14 @@ def cmd_fit(args) -> int:
 def cmd_check(args) -> int:
     cal = PendulumCalibration.from_json(Path(args.calibration))
     t, c, pos, _ = load_encoder_jsonl(args.encoder_jsonl, args.time_base)
+    sp = cal.sign_push
+    if sp:
+        print(f"sign {cal.sign:+d} was decided from a push toward {sp.get('direction')} "
+              f"({sp.get('note')}), t={sp.get('t_start_s')} s, held {sp.get('held_s')} s, "
+              f"{sp.get('counts')} counts")
+    else:
+        print(f"sign {cal.sign:+d}: calibration has NO sign_push record (decided by the old "
+              f"largest-excursion rule; re-run fit to record the push direction)")
     c2, k = align_turns(float(cal.zero_counts), c)
     if k:
         print(f"WARNING: log unwrap frame differs from the calibration by {k:+d} turn(s) "

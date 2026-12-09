@@ -4,7 +4,7 @@ import pytest
 from scipy.integrate import solve_ivp
 
 from controller_core.cartpole.pendulum_sysid import (
-    RAD_PER_COUNT, decide_sign, fit_free_swing, segment_releases, zero_counts_from_fit,
+    RAD_PER_COUNT, decide_sign, decide_sign_push, fit_free_swing, segment_releases, zero_counts_from_fit,
 )
 
 W0 = 10.8334
@@ -121,13 +121,74 @@ def test_segmentation_with_hand_held_periods_between():
     assert fit.omega0_radps == pytest.approx(W0, rel=0.01)
 
 
+def _sign_log(segments, base=5000.0, dt=1e-3):
+    """segments: list of (duration_s, from_counts, to_counts) linear pieces; 1 kHz."""
+    parts = [np.linspace(a, b, max(2, int(d / dt)), endpoint=False) for d, a, b in segments]
+    c = base + np.concatenate(parts)
+    return np.arange(len(c)) * dt, c
+
+
+def _held_push(direction):
+    # 1 s rest, 1 s slow push to 900, 1.5 s hold (small wobble), release
+    d = direction
+    return _sign_log([(1.0, 0, 0), (1.0, 0, 900 * d), (1.5, 900 * d, 880 * d), (1.0, 880 * d, 0)])
+
+
 @pytest.mark.parametrize("d_tipx,push_dir,expected", [
     (+0.1, +1, +1), (+0.1, -1, -1), (-0.1, +1, -1), (-0.1, -1, +1)])
 def test_decide_sign_both_ways(d_tipx, push_dir, expected):
-    c = 5000 + push_dir * np.r_[np.zeros(20), np.linspace(0, 900, 50), np.linspace(900, 300, 50)]
-    assert decide_sign(c, d_tipx) == expected
+    t, c = _held_push(push_dir)
+    r = decide_sign_push(t, c, d_tipx)
+    assert r["sign"] == expected == decide_sign(c, d_tipx, t_s=t)
+    assert r["direction"] == "base_+X" and "base" in r["note"]
+    assert r["held_s"] >= 0.5 and abs(r["counts"]) > 150 and 1.0 <= r["t_start_s"] < 2.2
 
 
-def test_decide_sign_rejects_tiny_push():
+@pytest.mark.parametrize("push_dir", [+1, -1])
+def test_decide_sign_first_held_push_beats_bigger_later_swing(push_dir):
+    d = push_dir
+    # held push to 400, release, then a bigger, fast opposite swing to -2500 and back
+    t, c = _sign_log([(1.0, 0, 0), (0.5, 0, 400 * d), (1.5, 400 * d, 390 * d), (0.3, 390 * d, 0),
+                      (0.4, 0, -2500 * d), (0.4, -2500 * d, 0), (1.0, 0, 0)])
+    assert decide_sign(c, +0.1, t_s=t) == push_dir  # old rule: largest excursion -> -push_dir
+
+
+def test_decide_sign_refuses_opposite_excursion_before_hold():
+    t, c = _sign_log([(1.0, 0, 0), (0.3, 0, -600), (0.3, -600, 0), (0.5, 0, 900), (1.5, 900, 890)])
+    with pytest.raises(ValueError, match="ambiguous"):
+        decide_sign_push(t, c, 0.1)
+
+
+def test_decide_sign_refuses_held_on_both_sides():
+    t, c = _sign_log([(1.0, 0, 0), (0.5, 0, 900), (1.0, 900, 900), (0.5, 900, -900), (1.0, -900, -900)])
+    with pytest.raises(ValueError, match="BOTH"):
+        decide_sign_push(t, c, 0.1)
+
+
+def test_decide_sign_refuses_no_push_and_unheld_swing():
+    t, c = _sign_log([(2.0, 0, 100)])
+    with pytest.raises(ValueError, match="no push"):
+        decide_sign_push(t, c, 0.1)
+    # fast swing through 900 and back, never held
+    t, c = _sign_log([(1.0, 0, 0), (0.3, 0, 900), (0.3, 900, 0), (1.0, 0, 0)])
+    with pytest.raises(ValueError, match="HELD"):
+        decide_sign_push(t, c, 0.1)
     with pytest.raises(ValueError):
-        decide_sign(np.full(100, 7.0) + np.arange(100) * 0.1, 0.1)
+        decide_sign(c, 0.1, t_s=t)
+
+
+def test_decide_sign_refuses_when_not_at_rest_at_start():
+    t, c = _sign_log([(0.5, 0, 200), (0.5, 200, 200), (1.5, 200, 1100), (1.5, 1100, 1090)])
+    with pytest.raises(ValueError, match="not at rest"):
+        decide_sign_push(t, c, 0.1)
+
+
+def test_calibration_sign_push_roundtrips_json(tmp_path):
+    from controller_core.cartpole.real_contracts import PendulumCalibration
+    import math
+    cal = PendulumCalibration(zero_counts=1, sign=1, hanging_angle_sim=0.0, inverted_angle_sim=math.pi,
+                              asset="a", arm_q=[0.0] * 6, source="s",
+                              sign_push={"direction": "base_+X", "note": "n", "t_start_s": 1.0,
+                                         "held_s": 1.5, "counts": 900.0})
+    cal.to_json(tmp_path / "c.json")
+    assert PendulumCalibration.from_json(tmp_path / "c.json").sign_push["direction"] == "base_+X"

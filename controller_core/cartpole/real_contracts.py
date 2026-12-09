@@ -110,6 +110,7 @@ class PendulumCalibration:
     omega_measured_radps: Optional[float] = None
     fit: dict = field(default_factory=dict)
     schema_version: int = 1
+    sign_push: Optional[dict] = None  # how the sign was decided (direction, t_start_s, held_s, counts)
 
     def __post_init__(self) -> None:
         if self.sign not in (1, -1):

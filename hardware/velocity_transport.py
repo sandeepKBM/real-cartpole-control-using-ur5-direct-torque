@@ -56,7 +56,9 @@ from .safety import (
 )
 from .transport_common import max_abs_qd_from_trace, safety_section_from_config
 from .workspace_guard import preflight_workspace, require_start_state_inside
-from .line_frame_start import apply_heading_to_volume, line_frame_section_from_cfg, resolve_line_frame
+from .line_frame_start import (
+    apply_heading_to_volume, check_line_frame_misspelling, line_frame_section_from_cfg, resolve_line_frame,
+)
 from controller_core.line_frame import line_frame_from_section
 
 
@@ -121,6 +123,7 @@ def run_x_transport_velocity(
     cfg = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     velocity_cfg = CartesianVelocityConfig.from_controller_yaml_section(cfg.get("controller", {}) or {})
     # Line frame (controller.line_frame, default off): validated before any connection.
+    check_line_frame_misspelling(cfg)
     line_frame_section = line_frame_section_from_cfg(cfg)
     line_frame_from_section(line_frame_section, (0.0, 1.0, 0.0), (1.0, 0.0))  # raises on a bad section
     if line_frame_section is not None and bool(line_frame_section.get("enabled", False)):

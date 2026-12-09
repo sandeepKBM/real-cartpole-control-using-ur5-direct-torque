@@ -55,7 +55,10 @@ from .safety import (
 from .telemetry_gap_bridge import TelemetryGapBridge
 from .timing import TimingTracker, monotonic_ns
 from .workspace_guard import load_config_dict, preflight_workspace, require_start_state_inside
-from .line_frame_start import apply_heading_to_volume, line_frame_section_from_cfg, resolve_line_frame
+from .line_frame_start import (
+    apply_heading_to_volume, check_line_frame_misspelling, line_frame_section_from_cfg,
+    resolve_line_frame, validate_line_frame_config,
+)
 from controller_core.line_frame import line_frame_from_section
 from .transport_common import (
     impedance_safety_config_from_section,
@@ -157,6 +160,26 @@ def _load_impedance_bundle(config_path: Path) -> tuple[CartesianImpedanceConfig,
     return impedance_cfg, safety_cfg, frequency_hz
 
 
+#: Largest accepted --accel-max-consecutive-violations: 50 cycles = 100 ms at 500 Hz. A larger
+#: value lets a real TCP-accel excursion run for >100 ms before the guard trips.
+MAX_ACCEL_CONSECUTIVE_VIOLATIONS = 50
+
+#: CartesianMoveLimits fields recorded in summary.json as the limits ACTUALLY applied.
+EFFECTIVE_MOVE_LIMIT_FIELDS = (
+    "max_tcp_speed_mps", "max_tcp_accel_mps2", "accel_max_consecutive_violations",
+    "accel_hard_multiple", "speed_max_consecutive_violations", "speed_hard_multiple",
+    "tcp_rate_source", "accel_gap_cycles", "speed_lowpass_alpha", "speed_limit_gap_cycles",
+    "speed_limit_lowpass_alpha", "accel_variable_tolerance", "speed_variable_tolerance",
+)
+
+
+def effective_move_limits(monitor) -> dict:
+    """The limits the CartesianMoveMonitor object is really using (read from the monitor,
+    not from argv or YAML)."""
+    lim = monitor.limits
+    return {k: getattr(lim, k) for k in EFFECTIVE_MOVE_LIMIT_FIELDS if hasattr(lim, k)}
+
+
 def _apply_move_limit_overrides(
     move_limits: CartesianMoveLimits,
     *,
@@ -176,6 +199,15 @@ def _apply_move_limit_overrides(
     """Apply the explicit CartesianMoveMonitor overrides. Shared by the loop and by
     ``validate_direct_torque_args`` so a bad value is refused before connecting. Behaviour is
     unchanged from the previous inline code."""
+    if (
+        accel_max_consecutive_violations_override is not None
+        and int(accel_max_consecutive_violations_override) > MAX_ACCEL_CONSECUTIVE_VIOLATIONS
+    ):
+        raise ValueError(
+            f"accel_max_consecutive_violations={accel_max_consecutive_violations_override} refused: above "
+            f"{MAX_ACCEL_CONSECUTIVE_VIOLATIONS} (= 100 ms at 500 Hz) the TCP-accel guard would tolerate a "
+            "real excursion for more than 100 ms"
+        )
     if max_tcp_accel_mps2_override is not None:
         # See the identical override in hardware/position_transport.py for
         # the full rationale (real-hardware noise-amplification finding,
@@ -285,6 +317,7 @@ def validate_direct_torque_args(
         raise ValueError("telemetry_gap_bridge requires enable_residual_observer=True")
     if telemetry_gap_bridge and residual_observer_async:
         raise ValueError("telemetry_gap_bridge requires residual_observer_async=False")
+    validate_line_frame_config(config_path)  # section syntax + misspelled sibling key, before any connect/moveJ
     impedance_cfg, safety_cfg, frequency_hz = _load_impedance_bundle(config_path)
     rate_fields = rate_fields_from_section(safety_section_from_config(config_path))
     require_jacobian_for_model_rate(
@@ -471,6 +504,7 @@ def run_x_transport_direct_torque(
     # Line frame (controller.line_frame, default off): parsed + validated BEFORE any connection; the
     # heading itself is derived from the measured start q below.
     _cfg_dict = load_config_dict(config_path)
+    check_line_frame_misspelling(_cfg_dict)
     line_frame_section = line_frame_section_from_cfg(_cfg_dict)
     line_frame_from_section(line_frame_section, (0.0, 1.0, 0.0), (1.0, 0.0))  # raises on a bad section
     if line_frame_section is not None and bool(line_frame_section.get("enabled", False)) and transport_axis_index != 0:
@@ -1243,6 +1277,8 @@ def run_x_transport_direct_torque(
         "torque_saturation_percentage": 0.0,
         "dynamics_source": dynamics_source,
         "telemetry_gap_bridge_active": gap_bridge is not None,
+        "effective_move_limits": effective_move_limits(move_monitor),
+        "stopj_failed": (lambda v: v if isinstance(v, str) else None)(getattr(link, "stopj_failure", None)),
         "timing": tracker.summary(),
         **guard_profile_summary(safety_cfg, trace_rows),
     }

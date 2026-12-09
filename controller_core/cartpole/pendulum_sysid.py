@@ -421,19 +421,92 @@ def zero_counts_from_fit(fit_or_phi0) -> int:
     return int(round(phi0 / RAD_PER_COUNT))
 
 
-def decide_sign(push_counts: np.ndarray, d_tipx_dtheta_sim: float, *,
-                min_counts: float = 150.0) -> int:
-    """+1 if the encoder count change on a push toward world +X has the same sign as
-    the sim's d(tip_x)/d(theta) at hanging, else -1. The push response is its largest
-    excursion from the first sample (the rod may swing back after release)."""
+SIGN_PUSH_DIRECTION = "base_+X"
+SIGN_PUSH_NOTE = "at Goal 1 this is toward the robot base"
+
+
+def decide_sign_push(t_s, push_counts, d_tipx_dtheta_sim: float, *,
+                     min_counts: float = 150.0, hold_s: float = 0.5,
+                     hold_ptp_counts: float = 100.0,
+                     rest_s: float = 0.5, rest_ptp_counts: float = 30.0) -> dict:
+    """Decide the encoder sign from a slow push of the rod tip toward base-frame +X
+    that the operator HOLDS.
+
+    Uses the FIRST excursion beyond ``min_counts`` that is held (stays on that side
+    above the threshold for >= ``hold_s`` with counts p-p <= ``hold_ptp_counts``,
+    i.e. low angular rate). Refuses (ValueError) if: the rod was not at rest for the
+    first ``rest_s`` seconds; no held excursion exists; an excursion above threshold
+    on the OPPOSITE side occurs before the hold, or the opposite side is itself held
+    (ambiguous push direction). A bigger swing AFTER the held push is ignored.
+    Returns dict(sign, direction, note, t_start_s, held_s, counts)."""
+    t = np.asarray(t_s, dtype=float)
     c = np.asarray(push_counts, dtype=float)
-    d = c - c[0]
-    delta = float(d[int(np.argmax(np.abs(d)))])
-    if abs(delta) < min_counts:
-        raise ValueError(f"push excursion {delta:.0f} counts < {min_counts:.0f}: too small to decide sign")
+    if len(t) != len(c) or len(c) < 10:
+        raise ValueError("sign log too short / time and counts differ in length")
     if d_tipx_dtheta_sim == 0.0:
         raise ValueError("d(tip_x)/d(theta) is zero in sim: hinge is perpendicular to world X")
-    return 1 if (delta > 0) == (d_tipx_dtheta_sim > 0) else -1
+    t = t - t[0]
+    n_rest = int(np.searchsorted(t, rest_s))
+    if t[-1] < rest_s or n_rest < 2:
+        raise ValueError("sign log shorter than the rest window; cannot confirm the rod started at rest")
+    rest = c[:n_rest]
+    if float(np.ptp(rest)) > rest_ptp_counts:
+        raise ValueError(f"rod not at rest at the start of the sign log (first {rest_s:.1f} s spans "
+                         f"{np.ptp(rest):.0f} counts > {rest_ptp_counts:.0f}); let it hang still, then push")
+    d = c - float(np.median(rest))
+    above = np.abs(d) >= min_counts
+    side = np.sign(d)
+    if not above.any():
+        raise ValueError(f"no push: max excursion {np.abs(d).max():.0f} counts < {min_counts:.0f}")
+    runs, i, n = [], 0, len(d)
+    while i < n:
+        if above[i]:
+            j = i
+            while j + 1 < n and above[j + 1] and side[j + 1] == side[i]:
+                j += 1
+            runs.append((i, j, int(side[i])))
+            i = j + 1
+        else:
+            i += 1
+
+    def held_window(i0, i1):
+        for j in range(i0, i1 + 1):
+            k = int(np.searchsorted(t, t[j] + hold_s))
+            if k > i1:
+                return None
+            if np.ptp(c[j:k + 1]) <= hold_ptp_counts:
+                e = k
+                while e + 1 <= i1 and np.ptp(c[j:e + 2]) <= hold_ptp_counts:
+                    e += 1
+                return j, e
+        return None
+
+    for idx, (i0, i1, sd) in enumerate(runs):
+        w = held_window(i0, i1)
+        if w is None:
+            continue
+        if any(r[2] != sd for r in runs[:idx]):
+            raise ValueError("ambiguous push: the log shows an excursion above threshold on the "
+                             "opposite side BEFORE the hold; push slowly one way (toward base +X) and hold")
+        if any(r[2] != sd and held_window(r[0], r[1]) is not None for r in runs[idx + 1:]):
+            raise ValueError("ambiguous push: held excursions on BOTH sides; push only toward base +X")
+        j, e = w
+        delta = float(np.median(d[j:e + 1]))
+        sign = 1 if (delta > 0) == (d_tipx_dtheta_sim > 0) else -1
+        return {"sign": sign, "direction": SIGN_PUSH_DIRECTION, "note": SIGN_PUSH_NOTE,
+                "t_start_s": float(t[i0]), "held_s": float(t[e] - t[j]), "counts": delta}
+    raise ValueError(f"no HELD push: no excursion beyond {min_counts:.0f} counts stayed on one side "
+                     f"for >= {hold_s:.1f} s with low rate; push the rod tip toward base +X and hold it")
+
+
+def decide_sign(push_counts: np.ndarray, d_tipx_dtheta_sim: float, *, t_s=None,
+                min_counts: float = 150.0, **kw) -> int:
+    """+1 if the encoder count change on a held push toward world +X has the same sign as
+    the sim's d(tip_x)/d(theta) at hanging, else -1. See ``decide_sign_push``."""
+    if t_s is None:  # assume the 1 kHz encoder stream
+        t_s = np.arange(len(push_counts)) * 1e-3
+    return int(decide_sign_push(t_s, push_counts, d_tipx_dtheta_sim,
+                                min_counts=min_counts, **kw)["sign"])
 
 
 def absolute_friction(fit: FitResult, i_pivot_kgm2: float) -> dict:
