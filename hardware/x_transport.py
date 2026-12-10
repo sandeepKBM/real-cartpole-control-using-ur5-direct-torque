@@ -189,6 +189,7 @@ def run_x_transport(
     osc_amplitude_m: float | None = None,
     osc_period_s: float | None = None,
     osc_cycles: int | None = None,
+    table_json: str | Path | None = None,
     telemetry_gap_bridge: bool = False,
     telemetry_gap_bridge_max_cycles: int = 2,
 ) -> XTransportResult:
@@ -248,6 +249,8 @@ def run_x_transport(
         raise ValueError(
             f"trajectory_profile={trajectory_profile!r} is only supported for control_mode='direct_torque'"
         )
+    if table_json is not None and mode != "direct_torque":
+        raise ValueError(f"table_json is only supported for control_mode='direct_torque' (got {mode!r})")
 
     if mode == "urscript":
         raw: UrscriptTransportResult = run_urscript_x_transport(
@@ -375,6 +378,7 @@ def run_x_transport(
         osc_amplitude_m=osc_amplitude_m,
         osc_period_s=osc_period_s,
         osc_cycles=osc_cycles,
+        table_json=table_json,
         dynamics_source=dynamics_source,
         coriolis_feedforward=coriolis_feedforward,
         gain_overrides=gain_overrides,
@@ -466,6 +470,7 @@ def run_x_transport(
             osc_amplitude_m=osc_amplitude_m,
             osc_period_s=osc_period_s,
             osc_cycles=osc_cycles,
+            table_json=table_json,
             residual_observer_async=residual_observer_async,
             telemetry_gap_bridge=telemetry_gap_bridge,
             telemetry_gap_bridge_max_cycles=telemetry_gap_bridge_max_cycles,

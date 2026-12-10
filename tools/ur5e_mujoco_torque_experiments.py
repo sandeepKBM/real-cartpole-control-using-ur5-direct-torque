@@ -55,6 +55,14 @@ from simulation.ur5e_mujoco_torque import (  # noqa: E402
     x_profile_accel,
     x_profile_target,
 )
+from simulation.line_table import (  # noqa: E402
+    check_table_plan_against_limits,
+    format_table_plan,
+    load_line_table,
+    summarize_table_trace,
+    table_plan,
+    validate_table_duration,
+)
 from simulation.arm_model_overlay import apply_overlay as apply_arm_model_overlay, load_overlay as load_arm_model_overlay  # noqa: E402
 from simulation.real_arm_noise import (  # noqa: E402
     RealArmNoise, episode_from_spec, graft_observation, make_fk, noise_spec_from_args,
@@ -82,7 +90,9 @@ _HOLD_MODES = {"gravity-comp-hold", "gravity-comp-hold-long", "impedance-hold", 
 # Profiles needing move_duration_s (same as min_jerk_move_hold) and, for the
 # accel_duration_* pair, --target-accel instead of --target-x-delta -- see
 # simulation/ur5e_mujoco_torque.py::x_profile_target's docstring comments.
-_MOVE_DURATION_PROFILES = {"min_jerk_move_hold", "accel_duration_triangular", "accel_duration_scurve", "oscillate"}
+_MOVE_DURATION_PROFILES = {
+    "min_jerk_move_hold", "accel_duration_triangular", "accel_duration_scurve", "oscillate", "table"
+}
 _ACCEL_DURATION_PROFILES = {"accel_duration_triangular", "accel_duration_scurve"}
 _GRAVITY_COMP_MODES = {"gravity-comp-hold", "gravity-comp-hold-long", "impedance-hold", "residual-impedance-hold", "x-transport-minjerk"}
 
@@ -127,7 +137,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--transport-axis-index", type=int, default=0)
     p.add_argument(
         "--trajectory-profile",
-        choices=("step", "ramp", "min_jerk", "min_jerk_move_hold", "accel_duration_triangular", "accel_duration_scurve", "oscillate"),
+        choices=("step", "ramp", "min_jerk", "min_jerk_move_hold", "accel_duration_triangular", "accel_duration_scurve", "oscillate", "table"),
         default=None,
         help=(
             "Time profile for the world-X target during controller-rollout experiments. "
@@ -140,6 +150,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--osc-amplitude-m", type=float, default=None, help="oscillate: amplitude A in m, (0, 0.30].")
     p.add_argument("--osc-period-s", type=float, default=None, help="oscillate: period T in s, >= 0.4.")
     p.add_argument("--osc-cycles", type=int, default=None, help="oscillate: integer number of cycles N, 2..10.")
+    p.add_argument(
+        "--table-json", type=Path, default=None,
+        help='table profile: JSON {"version": 1, "t_s": [...], "x_m": [...], optional "v_mps"/"a_mps2"/'
+        '"provenance"}; x_m = line-X offset from the run start (m). Move duration is the table duration; '
+        "--duration must be >= that + 0.5 s.",
+    )
     p.add_argument(
         "--move-duration",
         type=float,
@@ -887,6 +903,40 @@ def run() -> int:
             osc_error = str(exc)
     elif any(v is not None for v in (args.osc_amplitude_m, args.osc_period_s, args.osc_cycles)):
         osc_error = "--osc-* flags are only meaningful with --trajectory-profile oscillate"
+    line_table = None
+    table_plan_d = None
+    table_error = None
+    if trajectory_profile == "table":
+        try:
+            if args.table_json is None:
+                raise ValueError("--trajectory-profile table requires --table-json")
+            if any(v is not None for v in (args.osc_amplitude_m, args.osc_period_s, args.osc_cycles)):
+                raise ValueError("--osc-* flags are not meaningful with --trajectory-profile table")
+            if args.target_accel is not None:
+                raise ValueError("--target-accel is not meaningful with --trajectory-profile table")
+            _vol = (ctrl_cfg.get("safety") or {}).get("workspace_volume")
+            _cyl = _vol.get("x_half_length_m") if isinstance(_vol, dict) else None
+            line_table = load_line_table(args.table_json, cylinder_half_length_m=_cyl)
+            validate_table_duration(line_table, float(args.duration))
+            table_plan_d = table_plan(line_table)
+            move_duration_s, move_duration_source = line_table.duration_s, "table:duration"
+            if (
+                args.max_tcp_speed_mps is not None
+                or args.max_tcp_accel_mps2 is not None
+                or bool(args.enable_tcp_accel_guard)
+            ):
+                _lim = _resolve_tcp_accel_guard_limits(args)
+                check_table_plan_against_limits(
+                    table_plan_d,
+                    max_tcp_speed_mps=_lim.max_tcp_speed_mps,
+                    max_tcp_accel_mps2=_lim.max_tcp_accel_mps2,
+                    cylinder_half_length_m=_cyl,
+                )
+            print(format_table_plan(table_plan_d), flush=True)
+        except ValueError as exc:
+            table_error = str(exc)
+    elif args.table_json is not None:
+        table_error = "--table-json is only meaningful with --trajectory-profile table"
     run_dir = _make_run_dir(output_dir, args.mode, controller_kind if args.mode != "model-load" else None)
 
     summary: dict[str, Any] = {
@@ -912,6 +962,11 @@ def run() -> int:
 
     if osc_error is not None:
         summary["failure_reason"] = f"oscillate_refused: {osc_error}"
+        (run_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        print(json.dumps(summary, indent=2))
+        return 2
+    if table_error is not None:
+        summary["failure_reason"] = f"table_refused: {table_error}"
         (run_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
         print(json.dumps(summary, indent=2))
         return 2
@@ -1043,7 +1098,7 @@ def run() -> int:
 
     if args.mode in _HOLD_MODES:
         target_x_delta = 0.0
-    elif trajectory_profile == "oscillate":
+    elif trajectory_profile in ("oscillate", "table"):
         target_x_delta = 0.0  # ends at the start point
     elif trajectory_profile in _ACCEL_DURATION_PROFILES:
         # Displacement is an OUTPUT for these profiles, not an input --
@@ -1070,7 +1125,7 @@ def run() -> int:
         target_x_delta=target_x_delta,
         controller_kind=controller_kind,
         force_hold_current_pose=bool(args.mode in _HOLD_MODES),
-        time_varying_target=bool(trajectory_profile == "oscillate"),
+        time_varying_target=bool(trajectory_profile in ("oscillate", "table")),
         gravity_mode=gravity_mode,
         gravity_source=gravity_source,
         coriolis_feedforward=coriolis_feedforward,
@@ -1128,7 +1183,7 @@ def run() -> int:
             guard_profile=adapter.safety_monitor.cfg.guard_profile,
             workspace_volume=adapter.safety_monitor.cfg.workspace_volume,
         )
-        if trajectory_profile == "oscillate":
+        if trajectory_profile in ("oscillate", "table"):
             # Match the real direct_torque path (CartesianMoveLimits.from_impedance_safety_config): the qd trip
             # point is the config's max_joint_velocity_radps, not the class default 1.5 rad/s.
             move_limits = dataclasses.replace(
@@ -1200,6 +1255,7 @@ def run() -> int:
                 osc_amplitude_m=args.osc_amplitude_m if trajectory_profile == "oscillate" else None,
                 osc_period_s=args.osc_period_s if trajectory_profile == "oscillate" else None,
                 osc_cycles=args.osc_cycles if trajectory_profile == "oscillate" else None,
+                table=line_table,
             )
             target_x_accel_now = x_profile_accel(
                 trajectory_profile,
@@ -1211,6 +1267,7 @@ def run() -> int:
                 osc_amplitude_m=args.osc_amplitude_m if trajectory_profile == "oscillate" else None,
                 osc_period_s=args.osc_period_s if trajectory_profile == "oscillate" else None,
                 osc_cycles=args.osc_cycles if trajectory_profile == "oscillate" else None,
+                table=line_table,
             )
             target_ee_pos = np.asarray(state0.ee_pos, dtype=np.float64).reshape(3).copy()
             target_ee_pos[axis_index] = target_x_now
@@ -1801,6 +1858,15 @@ def run() -> int:
                     int(args.transport_axis_index), osc_plan,
                 )
             )
+        if table_plan_d is not None:
+            summary.update(
+                summarize_table_trace(
+                    analysis_rows, float(state0.ee_pos[int(args.transport_axis_index)]),
+                    int(args.transport_axis_index), table_plan_d,
+                )
+            )
+            if line_table is not None and line_table.provenance is not None:
+                summary["table_provenance"] = dict(line_table.provenance)
         if failure_time_s is None and not summary["success"]:
             summary["failure_time_s"] = float(trace_rows[-1]["time_s"])
     if not summary["success"]:

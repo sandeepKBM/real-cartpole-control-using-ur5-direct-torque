@@ -31,6 +31,7 @@ from controller_core import (
 from controller_core.kinematics_utils import orientation_error_vec_wxyz, rotmat_to_quat
 from controller_core.line_frame import line_frame_from_section
 from controller_core.workspace_volume import XLineCylinderVolume, anchor_volume_from_points
+from simulation.line_table import LineTable
 from controller_core.safety import guard_fields_from_section
 from controller_core.x_task_yz_corridor_qp import XTaskYZCorridorQPConfig, XTaskYZCorridorQPController
 
@@ -1196,9 +1197,15 @@ def x_profile_target(
     osc_amplitude_m: float | None = None,
     osc_period_s: float | None = None,
     osc_cycles: int | None = None,
+    table: LineTable | None = None,
 ) -> tuple[float, float]:
     duration_s = max(float(duration_s), 1.0e-9)
     a = float(np.clip(float(t_s) / duration_s, 0.0, 1.0))
+    if profile == "table":
+        if table is None:
+            raise ValueError("table profile requires a validated LineTable")
+        x_rel, x_vel, _ = table.state(t_s)
+        return float(x0 + x_rel), x_vel
     if profile == "oscillate":
         amp, per, n = validate_oscillate_params(osc_amplitude_m, osc_period_s, osc_cycles)
         x_rel, x_vel, _ = oscillate_state(t_s, amp, per, n)
@@ -1281,6 +1288,7 @@ def x_profile_accel(
     osc_amplitude_m: float | None = None,
     osc_period_s: float | None = None,
     osc_cycles: int | None = None,
+    table: LineTable | None = None,
 ) -> float:
     """Closed-form reference X acceleration for the same trajectory family as
     ``x_profile_target`` above -- added 2026-08-01 for
@@ -1318,6 +1326,10 @@ def x_profile_accel(
     duration_s = max(float(duration_s), 1.0e-9)
     t_s = float(t_s)
     target_x_delta = float(target_x_delta)
+    if profile == "table":
+        if table is None:
+            raise ValueError("table profile requires a validated LineTable")
+        return table.state(t_s)[2]
     if profile == "oscillate":
         amp, per, n = validate_oscillate_params(osc_amplitude_m, osc_period_s, osc_cycles)
         return oscillate_state(t_s, amp, per, n)[2]

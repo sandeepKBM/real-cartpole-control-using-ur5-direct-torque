@@ -129,7 +129,7 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument(
         "--trajectory-profile",
-        choices=("min_jerk_move_hold", "accel_duration_triangular", "accel_duration_scurve", "oscillate"),
+        choices=("min_jerk_move_hold", "accel_duration_triangular", "accel_duration_scurve", "oscillate", "table"),
         default="min_jerk_move_hold",
         help=(
             "min_jerk_move_hold (default): --target-x-delta is the commanded displacement. "
@@ -143,8 +143,20 @@ def parse_args() -> argparse.Namespace:
             "oscillate (direct_torque only): x-x0 = A*w(t)*sin(2*pi*t/T) for N periods (raised-cosine "
             "envelope w ramping 0->1 over the first period and 1->0 over the last), then hold at x0 "
             "until --duration. Takes --osc-amplitude-m/--osc-period-s/--osc-cycles; --target-x-delta, "
-            "--move-duration and --target-accel are ignored; --duration must be >= N*T + 0.5 s."
+            "--move-duration and --target-accel are ignored; --duration must be >= N*T + 0.5 s. "
+            "table (direct_torque only): the line-X offset from the run start follows the JSON file given "
+            "by --table-json (C2 cubic spline through its samples), then holds offset 0 until --duration "
+            "(must be >= table duration + 0.5 s); --target-x-delta, --move-duration and --target-accel "
+            "are ignored. Planned peak speed/accel are checked against the active TCP limits before any "
+            "connection."
         ),
+    )
+    p.add_argument(
+        "--table-json",
+        type=Path,
+        default=None,
+        help='table: JSON {"version": 1, "t_s": [...], "x_m": [...], optional "v_mps", "a_mps2", "provenance"}; '
+        "x_m is the line-X offset from the run start in metres (see tools/diagnostics/make_line_table.py).",
     )
     p.add_argument("--osc-amplitude-m", type=float, default=None, help="oscillate: amplitude A in m, (0, 0.30].")
     p.add_argument("--osc-period-s", type=float, default=None, help="oscillate: period T in s, >= 0.4.")
@@ -530,11 +542,63 @@ def preflight_oscillate(args: argparse.Namespace) -> None:
     )
 
 
+def preflight_table(args: argparse.Namespace) -> None:
+    """Host-side refusals for ``--trajectory-profile table``; offline (config + table file parse only), so it
+    runs BEFORE any dashboard/RTDE connection. Raises ValueError. No-op when neither the profile nor
+    --table-json is given."""
+    if args.trajectory_profile != "table":
+        if args.table_json is not None:
+            raise ValueError("--table-json is only meaningful with --trajectory-profile table")
+        return
+    if args.control_mode != "direct_torque":
+        raise ValueError(
+            f"--trajectory-profile table is only supported for --control-mode direct_torque "
+            f"(got {args.control_mode!r})"
+        )
+    if args.table_json is None:
+        raise ValueError("--trajectory-profile table requires --table-json")
+    if any(v is not None for v in (args.osc_amplitude_m, args.osc_period_s, args.osc_cycles)):
+        raise ValueError("--osc-* flags are not meaningful with --trajectory-profile table")
+    from hardware.direct_torque_transport import validate_direct_torque_args
+
+    overrides = resolve_move_limit_overrides(args)
+    validate_direct_torque_args(
+        config_path=args.config,
+        target_x_delta_m=0.0,
+        move_duration_s=1.0,  # replaced by the table duration inside
+        duration_s=float(args.duration),
+        motion_opt_in=True,
+        transport_axis_index=int(args.transport_axis_index),
+        trajectory_profile="table",
+        target_accel_mps2=None if args.target_accel is None else float(args.target_accel),
+        table_json=args.table_json,
+        dynamics_source=str(args.dynamics_source),
+        coriolis_feedforward=bool(args.coriolis_feedforward),
+        max_tcp_accel_mps2_override=overrides.get("max_tcp_accel_mps2"),
+        max_tcp_speed_mps_override=overrides.get("max_tcp_speed_mps"),
+        accel_gap_cycles_override=overrides.get("accel_gap_cycles"),
+        speed_lowpass_alpha_override=overrides.get("speed_lowpass_alpha"),
+        speed_limit_gap_cycles_override=overrides.get("speed_limit_gap_cycles"),
+        speed_limit_lowpass_alpha_override=overrides.get("speed_limit_lowpass_alpha"),
+        accel_max_consecutive_violations_override=overrides.get("accel_max_consecutive_violations"),
+        accel_hard_multiple_override=overrides.get("accel_hard_multiple"),
+        speed_max_consecutive_violations_override=overrides.get("speed_max_consecutive_violations"),
+        speed_hard_multiple_override=overrides.get("speed_hard_multiple"),
+        accel_variable_tolerance_override=overrides.get("accel_variable_tolerance"),
+        speed_variable_tolerance_override=overrides.get("speed_variable_tolerance"),
+        enable_residual_observer=not bool(args.disable_residual_observer),
+        residual_observer_async=bool(args.residual_observer_async),
+        telemetry_gap_bridge=bool(args.telemetry_gap_bridge),
+        telemetry_gap_bridge_max_cycles=int(args.telemetry_gap_bridge_max_cycles),
+    )
+
+
 def main() -> int:
     args = parse_args()
     if not args.probe_only:
         try:
             preflight_oscillate(args)
+            preflight_table(args)
         except ValueError as exc:
             print(f"Refusing: {exc}", file=sys.stderr)
             return 2
@@ -643,6 +707,7 @@ def main() -> int:
             osc_amplitude_m=args.osc_amplitude_m,
             osc_period_s=args.osc_period_s,
             osc_cycles=args.osc_cycles,
+            table_json=args.table_json,
         )
     except (RTDELinkError, ValueError) as exc:
         print(f"RTDE/start-pose failed: {exc}", file=sys.stderr)

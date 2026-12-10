@@ -30,6 +30,15 @@ from simulation.ur5e_mujoco_torque import (
     x_profile_accel,
     x_profile_target,
 )
+from simulation.line_table import (
+    LineTable,
+    check_table_plan_against_limits,
+    format_table_plan,
+    load_line_table,
+    summarize_table_trace,
+    table_plan,
+    validate_table_duration,
+)
 from transport_metrics import compute_valid_move_hold_metrics, summarize_move_hold_trace
 
 from .direct_torque_link import UR5eDirectTorqueLink
@@ -276,6 +285,35 @@ def _apply_move_limit_overrides(
     return move_limits
 
 
+def _prepare_table_profile(
+    *,
+    trajectory_profile: str,
+    table_json: str | Path | None,
+    osc_given: bool,
+    target_accel_mps2: float | None,
+    duration_s: float,
+    safety_cfg: Any,
+) -> tuple[LineTable | None, dict[str, Any] | None]:
+    """Load + validate the ``table`` profile's file (offline). Returns (None, None) for other profiles.
+    Raises ``ValueError`` for every table rule, for a table path given with another profile, and for
+    osc/accel parameters given with the table profile."""
+    if trajectory_profile != "table":
+        if table_json is not None:
+            raise ValueError(f"table_json is only meaningful for trajectory_profile='table', not {trajectory_profile!r}")
+        return None, None
+    if table_json is None:
+        raise ValueError("trajectory_profile='table' requires table_json")
+    if osc_given:
+        raise ValueError("osc_* parameters are not meaningful for the table profile")
+    if target_accel_mps2 is not None:
+        raise ValueError("target_accel_mps2 is not meaningful for the table profile")
+    table = load_line_table(
+        table_json, cylinder_half_length_m=getattr(safety_cfg.workspace_volume, "x_half_length_m", None)
+    )
+    validate_table_duration(table, duration_s)
+    return table, table_plan(table)
+
+
 def validate_direct_torque_args(
     *,
     config_path: Path,
@@ -289,6 +327,7 @@ def validate_direct_torque_args(
     osc_amplitude_m: float | None = None,
     osc_period_s: float | None = None,
     osc_cycles: int | None = None,
+    table_json: str | Path | None = None,
     dynamics_source: str = "rtde",
     coriolis_feedforward: bool = False,
     gain_overrides: dict[str, float] | None = None,
@@ -366,6 +405,16 @@ def validate_direct_torque_args(
             raise ValueError("target_accel_mps2 is not meaningful for the oscillate profile")
     elif any(v is not None for v in (osc_amplitude_m, osc_period_s, osc_cycles)):
         raise ValueError(f"osc_* parameters are only meaningful for trajectory_profile='oscillate', not {trajectory_profile!r}")
+    line_table, line_table_plan = _prepare_table_profile(
+        trajectory_profile=trajectory_profile,
+        table_json=table_json,
+        osc_given=any(v is not None for v in (osc_amplitude_m, osc_period_s, osc_cycles)),
+        target_accel_mps2=target_accel_mps2,
+        duration_s=duration_s,
+        safety_cfg=safety_cfg,
+    )
+    if line_table is not None:
+        move_duration_s = line_table.duration_s
     move_duration_s = float(move_duration_s)
     if move_duration_s <= 0.0 or duration_s <= 0.0:
         raise ValueError("move_duration_s and duration_s must be positive")
@@ -415,6 +464,18 @@ def validate_direct_torque_args(
             max_tcp_accel_mps2=move_limits.max_tcp_accel_mps2,
             cylinder_half_length_m=getattr(safety_cfg.workspace_volume, "x_half_length_m", None),
         )
+    if line_table_plan is not None:
+        print(
+            format_table_plan(line_table_plan)
+            + f" (limits: speed {move_limits.max_tcp_speed_mps}/1.5, accel {move_limits.max_tcp_accel_mps2})",
+            flush=True,
+        )
+        check_table_plan_against_limits(
+            line_table_plan,
+            max_tcp_speed_mps=move_limits.max_tcp_speed_mps,
+            max_tcp_accel_mps2=move_limits.max_tcp_accel_mps2,
+            cylinder_half_length_m=getattr(safety_cfg.workspace_volume, "x_half_length_m", None),
+        )
     if telemetry_gap_bridge:
         TelemetryGapBridge(max_bridge_cycles=telemetry_gap_bridge_max_cycles)
     # Local dynamics constructors (the loop builds exactly these): a missing model/dependency fails here.
@@ -439,6 +500,7 @@ def run_x_transport_direct_torque(
     osc_amplitude_m: float | None = None,
     osc_period_s: float | None = None,
     osc_cycles: int | None = None,
+    table_json: str | Path | None = None,
     record_latency: bool = True,
     dynamics_source: str = "rtde",
     coriolis_feedforward: bool = False,
@@ -573,6 +635,43 @@ def run_x_transport_direct_torque(
             raise ValueError("target_accel_mps2 is not meaningful for the oscillate profile")
     elif any(v is not None for v in (osc_amplitude_m, osc_period_s, osc_cycles)):
         raise ValueError(f"osc_* parameters are only meaningful for trajectory_profile='oscillate', not {trajectory_profile!r}")
+    line_table, line_table_plan = _prepare_table_profile(
+        trajectory_profile=trajectory_profile,
+        table_json=table_json,
+        osc_given=any(v is not None for v in (osc_amplitude_m, osc_period_s, osc_cycles)),
+        target_accel_mps2=target_accel_mps2,
+        duration_s=duration_s,
+        safety_cfg=safety_cfg,
+    )
+    if line_table is not None:
+        move_duration_s = line_table.duration_s  # the active (moving) window; the rest is the hold at x0
+        target_x_delta_m = 0.0  # ends at the start point
+        # Defence in depth for direct callers (x_transport / the CLI already ran validate_direct_torque_args):
+        # planned peaks vs the ACTIVE monitor limits, still before link.connect().
+        _plan_limits = replace(
+            _apply_move_limit_overrides(
+                CartesianMoveLimits.from_impedance_safety_config(safety_cfg),
+                max_tcp_accel_mps2_override=max_tcp_accel_mps2_override,
+                max_tcp_speed_mps_override=max_tcp_speed_mps_override,
+                accel_gap_cycles_override=accel_gap_cycles_override,
+                speed_lowpass_alpha_override=speed_lowpass_alpha_override,
+                speed_limit_gap_cycles_override=speed_limit_gap_cycles_override,
+                speed_limit_lowpass_alpha_override=speed_limit_lowpass_alpha_override,
+                accel_max_consecutive_violations_override=accel_max_consecutive_violations_override,
+                accel_hard_multiple_override=accel_hard_multiple_override,
+                speed_max_consecutive_violations_override=speed_max_consecutive_violations_override,
+                speed_hard_multiple_override=speed_hard_multiple_override,
+                accel_variable_tolerance_override=accel_variable_tolerance_override,
+                speed_variable_tolerance_override=speed_variable_tolerance_override,
+            ),
+            **rate_fields,
+        )
+        check_table_plan_against_limits(
+            line_table_plan,
+            max_tcp_speed_mps=_plan_limits.max_tcp_speed_mps,
+            max_tcp_accel_mps2=_plan_limits.max_tcp_accel_mps2,
+            cylinder_half_length_m=getattr(safety_cfg.workspace_volume, "x_half_length_m", None),
+        )
     move_duration_s = float(move_duration_s)
     if move_duration_s <= 0.0 or duration_s <= 0.0:
         raise ValueError("move_duration_s and duration_s must be positive")
@@ -907,6 +1006,7 @@ def run_x_transport_direct_torque(
                 osc_amplitude_m=osc_amplitude_m,
                 osc_period_s=osc_period_s,
                 osc_cycles=osc_cycles,
+                table=line_table,
             )
             target_x_accel = x_profile_accel(
                 trajectory_profile,
@@ -918,6 +1018,7 @@ def run_x_transport_direct_torque(
                 osc_amplitude_m=osc_amplitude_m,
                 osc_period_s=osc_period_s,
                 osc_cycles=osc_cycles,
+                table=line_table,
             )
 
             t_jac = monotonic_ns()
@@ -1353,6 +1454,19 @@ def run_x_transport_direct_torque(
                 osc_plan,
             )
         )
+    if line_table_plan is not None:
+        summary.update(
+            summarize_table_trace(
+                trace_rows
+                if line_frame is None
+                else [{**r, "ee_pos": r.get("line_pos", r["ee_pos"])} for r in trace_rows],
+                float(tcp_start_line[transport_axis_index]),
+                transport_axis_index,
+                line_table_plan,
+            )
+        )
+        if line_table is not None and line_table.provenance is not None:
+            summary["table_provenance"] = dict(line_table.provenance)
     if residual_async_summary is not None:
         # Diagnostic-only lifecycle/coverage bookkeeping for the async
         # residual observer -- see
